@@ -24,8 +24,7 @@ A learning app that takes the learning loop of [LearnHarness](https://github.com
 
 **Next:** an iOS app for learning on the go. Every MVP decision must keep that path open (see "Bridges to mobile").
 
-**License:** open source, in a public GitHub repo (decided 2026-11-28). License not picked yet.
-- Until one is added, the code is "all rights reserved" by default.
+**License:** open source under MIT, in a public GitHub repo (decided 2026-11-28).
 - LearnHarness is AGPL. We take only its ideas, not its code, so its license doesn't bind us.
 
 ## Who it's for

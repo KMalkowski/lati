@@ -30,7 +30,7 @@ class RouteProvider implements ProviderAdapter {
 
 // Stand-in for the Keychain: reversible, but never the plain token.
 const flip = (s: string) => Array.from(s).toReversed().join("");
-const secrets = { encrypt: (s: string) => `enc:${flip(s)}`, decrypt: (s: string) => flip(s.slice(4)) };
+const secrets = { encrypt: async (s: string) => `enc:${flip(s)}`, decrypt: async (s: string) => flip(s.slice(4)) };
 
 function setup() {
   const dir = mkdtempSync(path.join(tmpdir(), "lati-conn-"));

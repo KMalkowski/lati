@@ -178,11 +178,11 @@ if (isPrimary) app.whenReady().then(async () => {
       homeDir: app.getPath("home"),
       // The proxy token is kept encrypted with the macOS Keychain.
       secrets: {
-        encrypt: (plain) => {
-          if (!safeStorage.isEncryptionAvailable()) throw new Error("The Keychain isn't available to store the token.");
-          return safeStorage.encryptString(plain).toString("base64");
+        encrypt: async (plain) => {
+          if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error("The Keychain isn't available to store the token.");
+          return (await safeStorage.encryptStringAsync(plain)).toString("base64");
         },
-        decrypt: (cipher) => safeStorage.decryptString(Buffer.from(cipher, "base64")),
+        decrypt: async (cipher) => (await safeStorage.decryptStringAsync(Buffer.from(cipher, "base64"))).result,
       },
       pickFolder: async (title, defaultPath) => {
         const res = await dialog.showOpenDialog(mainWindow!, {

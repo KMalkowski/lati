@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDb } from "./db.ts";
 import { Repo } from "./repo.ts";
-import { graphView } from "./views.ts";
+import { goalView, graphView } from "./views.ts";
 
 function freshRepo(): Repo {
   return new Repo(openDb(path.join(mkdtempSync(path.join(tmpdir(), "lati-views-")), "lati.db")));
@@ -15,6 +15,70 @@ function claim(repo: Repo, name: string, session?: string) {
   if (session) repo.addSource(c.id, "lh_session", `chat-${session}`, session, null);
   return c.id;
 }
+
+describe("goalView burndown", () => {
+  it("shows a check as soon as the tutor's turn commits it", () => {
+    const repo = freshRepo();
+    const chat = repo.insertChat("goal", "G");
+    const goal = repo.insertGoal(chat.id, "G");
+    const a = claim(repo, "A");
+    const t = claim(repo, "T");
+    repo.insertEdge(a, t, null);
+    repo.addGoalClaim(goal.id, a, "draft", 1, null);
+    repo.addGoalClaim(goal.id, t, "target", 0, null);
+    repo.updateGoal(goal.id, { stage: "teach", startDate: new Date(Date.now() - 60_000).toISOString(), endDate: null });
+    expect(goalView(repo, goal.id)!.burndown!.left).toBe(2);
+    // A turn grades A correct: pending until it commits, and a view fetched meanwhile doesn't count it yet.
+    const jobId = repo.insertJob(chat.id, "teach" as never, {}, {});
+    repo.insertEvidence({ claimId: a, type: "checked_correct", confidence: "sure", chatId: chat.id, goalId: goal.id, note: null, jobId });
+    expect(goalView(repo, goal.id)!.burndown!.left).toBe(2);
+    repo.commitJob(jobId);
+    expect(goalView(repo, goal.id)!.burndown!.left).toBe(1);
+  });
+
+  it("stamps a job's history rows with when they commit, so a goal's past never gains rows", () => {
+    const repo = freshRepo();
+    const chat = repo.insertChat("goal", "G");
+    const a = claim(repo, "A");
+    const jobId = repo.insertJob(chat.id, "teach" as never, {}, {});
+    repo.insertEvidence({ claimId: a, type: "checked_correct", confidence: "sure", chatId: chat.id, goalId: null, note: null, jobId });
+    repo.db.prepare("UPDATE evidence SET created_at = '2020-01-01T00:00:00.000Z' WHERE job_id = ?").run(jobId);
+    const before = new Date().toISOString();
+    repo.commitJob(jobId);
+    expect(repo.evidence(a)[0]!.createdAt >= before).toBe(true);
+  });
+});
+
+describe("goalView statuses", () => {
+  it("shows an idea parked here but checked elsewhere as known, not still to crack", () => {
+    const repo = freshRepo();
+    const chat = repo.insertChat("goal", "G");
+    const goal = repo.insertGoal(chat.id, "G");
+    const p = claim(repo, "P");
+    const t = claim(repo, "T");
+    repo.insertEdge(p, t, null);
+    repo.addGoalClaim(goal.id, p, "draft", 1, null);
+    repo.addGoalClaim(goal.id, t, "target", 0, null);
+    repo.logGoalChange(goal.id, p, "parked", null);
+    repo.insertEvidence({ claimId: p, type: "checked_correct", confidence: "sure", chatId: null, goalId: null, note: null, jobId: null });
+    const view = goalView(repo, goal.id)!;
+    const item = view.plan.find((i) => i.claim.id === p)!;
+    expect(item.status).toBe("known");
+    expect(item.setAside).toBe(false);
+    expect(view.counts.parked).toBe(0);
+  });
+
+  it("undoes an 'I know this' made in another goal", () => {
+    const repo = freshRepo();
+    const a = claim(repo, "A");
+    const chatA = repo.insertChat("goal", "GA");
+    const goalA = repo.insertGoal(chatA.id, "GA");
+    repo.insertEvidence({ claimId: a, type: "self_reported", confidence: null, chatId: chatA.id, goalId: goalA.id, note: null, jobId: null });
+    expect(repo.knownSet([a]).has(a)).toBe(true);
+    repo.revokeSelfReports(a);
+    expect(repo.knownSet([a]).has(a)).toBe(false);
+  });
+});
 
 describe("graphView topics", () => {
   it("groups imported claims into one island per session title", () => {

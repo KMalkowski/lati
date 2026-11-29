@@ -47,6 +47,7 @@ import {
   type GoalClaimState,
   type ToolInput,
   type ToolName,
+  setAsideCount,
 } from "@lati/learning-core";
 import type { ProviderAdapter, ProviderEvent, ToolResult, TurnTool } from "@lati/providers";
 import { newId, nowIso, transaction } from "./db.ts";
@@ -163,11 +164,13 @@ export class Engine {
 
   // ─── Public actions ────────────────────────────────────────────────────
 
-  createGoal(text: string): string {
+  createGoal(text: string, endDate: string | null = null): string {
     const title = text.length > 80 ? `${text.slice(0, 77)}…` : text;
     const chat = transaction(this.repo.db, () => {
       const created = this.repo.insertChat("goal", title);
       const goal = this.repo.insertGoal(created.id, text);
+      // "By when" asked up front; teaching starts (and the line begins) when the plan is confirmed.
+      if (endDate) this.repo.updateGoal(goal.id, { endDate });
       this.repo.setChatGoal(created.id, goal.id);
       this.repo.insertMessage(created.id, "user", [{ type: "text", text }]);
       return created;
@@ -243,14 +246,22 @@ export class Engine {
    */
   claimRetired(chatId: string, claimId: string): void {
     const open = this.repo.openCard(chatId);
+    const goalId = this.repo.chat(chatId)?.goalId;
+    const current = goalId ? this.repo.goal(goalId)?.currentClaimId : null;
+    // Marking an idea known or setting it aside can take others off the path too (its premises, or everything
+    // if it was the last target): whatever is being taught now must still be on the path.
+    const order = goalId ? (() => {
+      const { states, edges } = this.goalState(goalId, null);
+      return new Set(planOrder(states, edges));
+    })() : null;
+    const offPath = (ids: readonly string[]) => order !== null && !ids.some((id) => order.has(id));
     let retired = false;
-    if (open && open.claimIds.includes(claimId) && (open.kind === "check" || open.kind === "predict")) {
+    if (open && (open.kind === "check" || open.kind === "predict") && (open.claimIds.includes(claimId) || offPath(open.claimIds))) {
       this.repo.removeCard(chatId, open.id);
       retired = true;
     }
-    const goalId = this.repo.chat(chatId)?.goalId;
-    const current = goalId ? this.repo.goal(goalId)?.currentClaimId : null;
-    if ((retired || current === claimId) && !this.rt(chatId).running) this.enqueue(chatId, { type: "continue" });
+    const currentGone = current !== null && current !== undefined && (current === claimId || offPath([current]));
+    if ((retired || currentGone) && !this.rt(chatId).running) this.enqueue(chatId, { type: "continue" });
   }
 
   /** A Teach card whose claim was set aside or marked known after it was asked. */
@@ -258,9 +269,16 @@ export class Engine {
     if (card.kind !== "check" && card.kind !== "predict") return false;
     const goalId = this.repo.chat(chatId)?.goalId;
     if (!goalId) return false;
+    const goal = this.repo.goal(goalId);
+    if (goal && goal.stage !== "teach") return true;
     const parked = this.repo.parkedSet(goalId, null);
     const known = card.answer === null ? this.repo.knownSet(card.claimIds, null) : new Set<string>();
-    return card.claimIds.some((id) => parked.has(id) || known.has(id));
+    if (card.claimIds.some((id) => parked.has(id) || known.has(id))) return true;
+    // An unanswered card about an idea that has left the path (its dependent known or set aside) is stale too.
+    if (card.answer !== null) return false;
+    const { states, edges } = this.goalState(goalId, null);
+    const onPath = new Set(planOrder(states, edges));
+    return !card.claimIds.some((id) => onPath.has(id));
   }
 
   /** For the renderer: the one card the learner may answer now (server-side rules). */
@@ -284,7 +302,12 @@ export class Engine {
     const goal = this.repo.goal(goalId);
     if (!goal) throw new Error("Goal not found.");
     if (goal.stage !== "plan") throw new Error("This goal isn't at the plan step.");
-    this.repo.updateGoal(goalId, { stage: "teach", startDate: nowIso().slice(0, 10), endDate });
+    // The plan should be settled before its line starts. (Turns in other chats are fine: their writes are
+    // stamped when they commit, so they land after the start, as scope or progress.)
+    const rt = this.runtimes.get(goal.chatId);
+    if (rt?.running || (rt?.queue.length ?? 0) > 0) throw new Error("Wait for the tutor to finish, then start.");
+    // The exact start time, so the line's starting count is what was left at that moment.
+    this.repo.updateGoal(goalId, { stage: "teach", startDate: nowIso(), endDate });
     this.repo.insertMessage(goal.chatId, "system", [{ type: "notice", tone: "progress", text: "Plan confirmed. Teaching starts." }]);
     this.deps.emit({ type: "chats.changed" });
     this.enqueue(goal.chatId, { type: "continue" });
@@ -541,7 +564,8 @@ export class Engine {
     }
     if (kind === "teach" && planOrder(states, edges).length === 0) {
       this.repo.updateGoal(chat.goalId, { stage: "done", currentClaimId: null });
-      this.notice(chat.id, "progress", "Goal reached: you already hold everything it needs.");
+      const aside = setAsideCount(states, edges);
+      this.notice(chat.id, "progress", aside > 0 ? `Goal reached, with ${aside} still to crack.` : "Goal reached: you already hold everything it needs.");
       return true;
     }
     return false;
@@ -803,7 +827,7 @@ export class Engine {
           id: c.id,
           name: c.name,
           statement: c.statement,
-          status: parked.has(c.id) ? "parked" : known.has(c.id) ? "known" : "unknown",
+          status: known.has(c.id) ? "known" : parked.has(c.id) ? "parked" : "unknown",
           target: roles.get(c.id) === "target",
           premiseIds: edges.filter((e) => e.claimId === c.id).map((e) => e.premiseId),
         },
@@ -1050,9 +1074,12 @@ export class Engine {
       throw new ToolError("They've just made a prediction. Resolve it and explain, then ask a check.");
     }
     if ((input.kind === "predict" || input.kind === "check") && ctx.goalId && ctx.currentClaimId) {
+      // Retired: set aside, known, or off the path (say the learner marked what it supports known).
+      const { states, edges } = this.goalState(ctx.goalId, ctx.jobId);
       const retired =
         this.repo.parkedSet(ctx.goalId, ctx.jobId).has(ctx.currentClaimId) ||
-        this.repo.knownSet([ctx.currentClaimId], ctx.jobId).has(ctx.currentClaimId);
+        this.repo.knownSet([ctx.currentClaimId], ctx.jobId).has(ctx.currentClaimId) ||
+        !planOrder(states, edges).includes(ctx.currentClaimId);
       if (retired) {
         const next = this.nextTeachClaim(ctx.goalId, ctx.jobId, ctx.currentClaimId);
         if (!next) {
@@ -1299,12 +1326,15 @@ export class Engine {
       }
     }
     if (goal.stage === "teach") {
-      const { states } = this.goalState(goal.id, null);
+      const { states, edges } = this.goalState(goal.id, null);
       // A Teach job that commits with no card waiting (say the learner set its claim aside mid-job) needs a next step.
       if (ctx.kind === "teach" && !this.openCard(ctx.chat.id) && !goalDone(states)) ctx.continueAfter = true;
       if (goalDone(states)) {
         this.repo.updateGoal(goal.id, { stage: "done", currentClaimId: null });
-        this.repo.insertMessage(ctx.chat.id, "system", [{ type: "notice", tone: "progress", text: "Goal reached." }]);
+        // Setting work aside isn't learning it: say what's still to crack, counted as the card counts it.
+        const parked = setAsideCount(states, edges);
+        const text = parked > 0 ? `Goal reached, with ${parked} still to crack.` : "Goal reached.";
+        this.repo.insertMessage(ctx.chat.id, "system", [{ type: "notice", tone: "progress", text }]);
       }
     }
   }

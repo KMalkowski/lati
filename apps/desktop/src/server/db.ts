@@ -242,6 +242,8 @@ const MIGRATIONS: Migration[] = [
   // 7: when each chat was last read, for the sidebar's unread dot. Existing chats start out read.
   `ALTER TABLE chats ADD COLUMN read_at TEXT;
    UPDATE chats SET read_at = updated_at;`,
+  // 8: undoing "I know this" revokes the tap instead of deleting it, so a goal's burndown keeps its history.
+  `ALTER TABLE evidence ADD COLUMN revoked_at TEXT;`,
 ];
 
 function changeLogTriggers(table: string): string {

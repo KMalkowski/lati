@@ -31,7 +31,17 @@ export interface AppHost {
   pickSaveFile(title: string, defaultName: string): Promise<string | null>;
   homeDir: string;
   /** Encrypts and decrypts secrets at rest (Electron safeStorage, backed by the Keychain). Absent in tests. */
-  secrets?: { encrypt(plain: string): string; decrypt(cipher: string): string };
+  secrets?: { encrypt(plain: string): Promise<string>; decrypt(cipher: string): Promise<string> };
+}
+
+/** A goal's date: from today, and no later than three years out. */
+function checkEndDate(endDate: string | null): void {
+  if (endDate === null) return;
+  const today = new Date();
+  const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  if (endDate < todayKey) throw new Error("Pick a date from today on.");
+  const ceiling = new Date(today.getFullYear() + 3, today.getMonth(), today.getDate());
+  if (new Date(`${endDate}T00:00:00`) > ceiling) throw new Error("Pick a date within the next three years.");
 }
 
 /** The local server: one per app. The Electron main process wires it to IPC. */
@@ -80,12 +90,12 @@ export class LatiApp {
   }
 
   /** The configured proxy, token decrypted, or null. */
-  private proxy(): { url: string; token: string } | null {
+  private async proxy(): Promise<{ url: string; token: string } | null> {
     const raw = this.repo.settings(DEFAULT_SETTINGS) as Settings & Record<string, unknown>;
     const cipher = raw[PROXY_TOKEN_KEY];
     if (!raw.claudeProxyUrl || typeof cipher !== "string" || !this.host.secrets) return null;
     try {
-      return { url: raw.claudeProxyUrl, token: this.host.secrets.decrypt(cipher) };
+      return { url: raw.claudeProxyUrl, token: await this.host.secrets.decrypt(cipher) };
     } catch {
       return null; // the Keychain refused (another user, or a moved database)
     }
@@ -94,13 +104,13 @@ export class LatiApp {
   /** The environment a turn runs with: the shell's (keys stripped), plus the proxy when that's the route. */
   private async turnEnv(): Promise<Record<string, string | undefined>> {
     const env = await this.env;
-    const proxy = this.providers[0]?.via === "proxy" ? this.proxy() : null;
+    const proxy = this.providers[0]?.via === "proxy" ? await this.proxy() : null;
     return proxy ? { ...env, ANTHROPIC_BASE_URL: proxy.url.replace(/\/+$/, ""), ANTHROPIC_AUTH_TOKEN: proxy.token } : env;
   }
 
   async refreshProviders(): Promise<ProviderStatus[]> {
     const settings = this.settings();
-    this.providers = [await this.provider.detect(await this.env, { mode: settings.claudeConnection, proxy: this.proxy() })];
+    this.providers = [await this.provider.detect(await this.env, { mode: settings.claudeConnection, proxy: await this.proxy() })];
     this.emit({ type: "providers.changed" });
     return this.providers;
   }
@@ -134,7 +144,8 @@ export class LatiApp {
         return chatView(repo, engine, chatId);
       }
       case "chats.createGoal":
-        return { chatId: engine.createGoal((input as RpcInput<"chats.createGoal">).text) };
+        checkEndDate((input as RpcInput<"chats.createGoal">).endDate ?? null);
+        return { chatId: engine.createGoal((input as RpcInput<"chats.createGoal">).text, (input as RpcInput<"chats.createGoal">).endDate ?? null) };
       case "chats.createFree":
         return { chatId: engine.createFree() };
       case "chats.createPractice":
@@ -206,7 +217,7 @@ export class LatiApp {
         } else if (action === "unknow") {
           // Undo "I know this": remove the tap itself, and its Practice slot unless something verified it.
           transaction(repo.db, () => {
-            repo.deleteSelfReports(goalId, claimId);
+            repo.revokeSelfReports(claimId);
             repo.unscheduleIfUnverified(claimId);
           });
         } else {
@@ -218,8 +229,18 @@ export class LatiApp {
         this.emit({ type: "graph.changed" });
         return { ok: true };
       }
+      case "goals.setEndDate": {
+        const { goalId, endDate } = input as RpcInput<"goals.setEndDate">;
+        const goal = repo.goal(goalId);
+        if (!goal) throw new Error("Goal not found.");
+        checkEndDate(endDate);
+        repo.updateGoal(goalId, { endDate });
+        this.emit({ type: "chat.changed", chatId: goal.chatId });
+        return { ok: true };
+      }
       case "goals.start": {
         const { goalId, endDate } = input as RpcInput<"goals.start">;
+        checkEndDate(endDate);
         engine.startTeaching(goalId, endDate);
         return { ok: true };
       }
@@ -252,12 +273,17 @@ export class LatiApp {
         return this.prompts.reset((input as RpcInput<"prompts.reset">).id);
       case "settings.save": {
         const { claudeProxyToken, ...rest } = input as RpcInput<"settings.save">;
-        for (const [k, v] of Object.entries(rest)) if (v !== undefined) repo.saveSetting(k, v);
-        if (claudeProxyToken === null) repo.deleteSetting(PROXY_TOKEN_KEY);
-        else if (claudeProxyToken !== undefined && claudeProxyToken.trim()) {
+        // Encrypt first, then write the address and token together, so a turn never pairs a new address with an old token.
+        let cipher: string | undefined;
+        if (claudeProxyToken !== undefined && claudeProxyToken !== null && claudeProxyToken.trim()) {
           if (!this.host.secrets) throw new Error("Can't store the token securely on this system.");
-          repo.saveSetting(PROXY_TOKEN_KEY, this.host.secrets.encrypt(claudeProxyToken.trim()));
+          cipher = await this.host.secrets.encrypt(claudeProxyToken.trim());
         }
+        transaction(repo.db, () => {
+          for (const [k, v] of Object.entries(rest)) if (v !== undefined) repo.saveSetting(k, v);
+          if (claudeProxyToken === null) repo.deleteSetting(PROXY_TOKEN_KEY);
+          else if (cipher !== undefined) repo.saveSetting(PROXY_TOKEN_KEY, cipher);
+        });
         // A connection change takes effect at once: re-check which route works.
         if (rest.claudeConnection !== undefined || rest.claudeProxyUrl !== undefined || claudeProxyToken !== undefined) await this.refreshProviders();
         return this.settings();

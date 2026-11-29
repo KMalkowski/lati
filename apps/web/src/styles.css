@@ -67,6 +67,9 @@
   --color-topic-x: #8a8983;
   --color-map-due: #e0861b;
   --map-edge-opacity: 0.6;
+  /* Burndown chart: your line and the still-to-crack band (validated against the surface). */
+  --chart-left: #3a5bd9;
+  --chart-parked: #b7791f;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -81,6 +84,8 @@
     --color-topic-x: #9d9c96;
     --color-map-due: #f0a050;
     --map-edge-opacity: 0.42;
+    --chart-left: #7b93ff;
+    --chart-parked: #c98d3a;
   }
 }
 

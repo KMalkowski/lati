@@ -54,6 +54,13 @@ packages/providers      Provider interface + the Claude Code adapter (Claude Age
 - Imported claims count as *taught*, not verified.
 - Multi-premise chains become one edge per premise.
 
+**Goals and the burndown.** A new goal asks what to learn and by when.
+- Draft and Measure size it: the ideas it rests on, minus what you already know.
+- Plan shows the pace to the date (a suggestion from the plan's size if you didn't pick one; untick it for no date).
+- Teaching burns the line down. The goal panel leads with a burndown: what's left, stepping down at the moments it changes, against a target that falls to zero at the end of the end date.
+- The card says where you stand ("3 ahead of the line", "Right on the line", "2 behind the line"), and when you're behind it offers a one-click "Move to <date>" at your pace so far. Finished goals keep a "Reached" mark and list anything Practice has missed since.
+- It's computed from the evidence log, the plan-change log and dated links (`packages/learning-core/src/burndown.ts`, heavily tested). Only checked understanding moves your line, and a Practice miss raises it again. Everything that changes the plan's size is scope, sized by its real effect at that moment: found missing pieces and new links never put you behind, and setting work aside or tapping "I know this" never looks like progress. Set-aside work shows as a separate "still to crack" band, and bringing it back gives back exactly what it took.
+
 **Knowledge map.** Each learning path is an island: a LearnHarness session or a Lati goal. A claim lives in the first topic that brought it in. A goal that mostly builds on an earlier topic joins that island instead of starting its own. Inside an island, claims grow outward as a radial skill tree, with foundations by the core and the claims built on them on rings further out. Claims with no links sit on an outer orbit. Links between topics are bundled into one "N links" bridge per pair; the Cross-links toggle draws each one. The layout (`apps/web/src/lib/islands.ts`) is pure and deterministic, and is tested.
 
 ## Where this foundation differs from the spec
@@ -63,4 +70,4 @@ These are deliberate, to keep the first version small:
 - **One provider:** Claude Code. The provider interface is ready for Codex and ACP.
 - **zod instead of Effect** for schemas (the Agent SDK's tool API is zod-native). Plain Vite instead of Vite+, and React state instead of `@effect/atom-react`.
 - **Duplicate check:** exact-meaning matching via SQLite FTS. Local embeddings come later.
-- **Not built yet:** the burndown chart (its data is recorded: goal dates and the plan-change log), visuals, PDF/image input, notifications, packaging and signing.
+- **Not built yet:** visuals, PDF/image input, notifications (including the daily burndown line), packaging and signing.

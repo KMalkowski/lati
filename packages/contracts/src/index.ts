@@ -59,6 +59,7 @@ export interface Goal {
   title: string;
   stage: Stage;
   currentClaimId: string | null;
+  /** When teaching started: an ISO time (goals started before exact times were stored have a YYYY-MM-DD day). */
   startDate: string | null;
   endDate: string | null;
   createdAt: string;
@@ -169,8 +170,59 @@ export interface PlanItem {
   selfReported: boolean;
   /** False when only a known or parked claim rests on it, so it won't be taught. */
   needed: boolean;
+  /** Still to crack: unknown and set aside, or needed only through something set aside. */
+  setAside: boolean;
   /** Ids of plan items this one rests on. */
   premiseIds: string[];
+}
+
+export interface BurndownDay {
+  day: string;
+  left: number | null;
+  parked: number | null;
+  target: number | null;
+  found: number;
+  /** Ideas that became known that day. */
+  learned: number | null;
+}
+
+/** What's left to understand each day, against a target line falling to zero on the end date. */
+export interface BurndownView {
+  /** When teaching started and when this was computed (ISO), to place points in time. */
+  startedAt: string;
+  now: string;
+  startCount: number;
+  /** Set aside at the start. */
+  startParked: number;
+  days: BurndownDay[];
+  /** Positive = ahead of the line. Null without an end date. */
+  ahead: number | null;
+  left: number;
+  parked: number;
+  /** Ideas learned today. */
+  today: number;
+  /** Ideas learned since teaching started. */
+  learnedTotal: number;
+  /** Checked ideas forgotten since teaching started. */
+  forgottenTotal: number;
+  /** Net progress for a pace: ideas known by checking now that weren't at the start, minus those that slipped. */
+  netLearned: number;
+  /** Found pieces at the moment the target stepped up for them (the target value just after, and how many). */
+  foundMarks: { at: string; value: number; count: number }[];
+  /** What's left at the start, at each moment it changed, and now: your line, exactly. */
+  leftLine: { at: string; value: number }[];
+  /** Still to crack at the start, at each moment it changed, and now: the band, exactly. */
+  parkedLine: { at: string; value: number }[];
+  /** A finished goal: ideas known when it was reached that Practice has since missed. */
+  review: number;
+  reviewIds: string[];
+  /** A finished goal: when it was reached (the chart marks it). Null otherwise. */
+  reachedAt: string | null;
+  /** The target's exact vertices (straight between changes, a step at each); null without an end date. */
+  targetLine: { at: string; value: number }[] | null;
+  daysLeft: number | null;
+  /** The end date has passed with ideas still left. */
+  overdue: boolean;
 }
 
 export interface GoalView {
@@ -178,6 +230,8 @@ export interface GoalView {
   /** Plan claims in teaching order (premises first). Includes known/parked for context. */
   plan: PlanItem[];
   counts: { known: number; unknown: number; parked: number; total: number };
+  /** Once teaching has started. */
+  burndown: BurndownView | null;
 }
 
 export interface ChatView {
@@ -331,7 +385,7 @@ export const RpcInputs = {
   "providers.refresh": z.object({}),
   "chats.list": z.object({}),
   "chats.get": z.object({ chatId: Id }),
-  "chats.createGoal": z.object({ text: z.string().trim().min(1).max(4_000) }),
+  "chats.createGoal": z.object({ text: z.string().trim().min(1).max(4_000), endDate: z.string().date().nullable().optional() }),
   "chats.createFree": z.object({}),
   "chats.createPractice": z.object({}),
   "chats.send": z.object({ chatId: Id, text: z.string().trim().min(1).max(20_000) }),
@@ -348,6 +402,7 @@ export const RpcInputs = {
     action: z.enum(["know", "unknow", "park", "unpark"]),
   }),
   "goals.start": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
+  "goals.setEndDate": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
   "graph.get": z.object({ goalId: Id.nullable(), claimId: Id.nullable().optional() }),
   "graph.claim": z.object({ claimId: Id }),
   "graph.search": z.object({ query: z.string().max(500) }),
@@ -400,6 +455,7 @@ export interface RpcOutputs {
   "chats.read": { ok: true };
   "goals.planAction": { ok: true };
   "goals.start": { ok: true };
+  "goals.setEndDate": { ok: true };
   "graph.get": GraphView;
   "graph.claim": ClaimDetail;
   "graph.search": Claim[];

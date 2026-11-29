@@ -4,9 +4,11 @@ import { AlertTriangle, Info, MoreHorizontal, PanelRight, RotateCw, Sparkles, Tr
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CardView } from "../components/CardView.tsx";
 import { Composer } from "../components/Composer.tsx";
+import { burndownStatus } from "../components/Burndown.tsx";
 import { GoalPanel } from "../components/GoalPanel.tsx";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
+import { shortDay } from "../lib/dates.ts";
 import { rpc, useRpc, useServerEvent } from "../lib/rpc.ts";
 
 interface Streaming {
@@ -17,7 +19,18 @@ interface Streaming {
 
 export function ChatPage() {
   const { chatId } = useParams({ from: "/chat/$chatId" });
-  const { data, error } = useRpc("chats.get", { chatId }, (e) => (e.type === "chat.changed" && e.chatId === chatId) || e.type === "graph.changed");
+  const { data, error, reload } = useRpc("chats.get", { chatId }, (e) => (e.type === "chat.changed" && e.chatId === chatId) || e.type === "graph.changed");
+  // The target falls continuously and "today" is a local day: refresh every few minutes while the window is
+  // visible (so a goal left open never shows a stale status, including across midnight), and on coming back.
+  useEffect(() => {
+    const tick = setInterval(() => document.visibilityState === "visible" && reload(), 5 * 60_000);
+    const onVisible = () => document.visibilityState === "visible" && reload();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [reload]);
   const [streaming, setStreaming] = useState<Streaming | null>(null);
 
   useServerEvent((e: ServerEvent) => {
@@ -104,12 +117,36 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
         <header className="drag flex h-[52px] shrink-0 items-center gap-3 border-b border-line/70 px-5">
           <h1 className="min-w-0 truncate text-[13.5px] font-medium text-ink">{chat.title}</h1>
           {chat.kind !== "goal" && <span className="rounded-full bg-raised px-2 py-0.5 text-[11px] text-ink-3 capitalize">{chat.kind === "free" ? "chat" : chat.kind}</span>}
+          {/* With the panel hidden (narrow windows), where the goal stands stays in view and opens it. */}
+          {goal?.burndown && !showPanel && (
+            <button
+              type="button"
+              onClick={() => setPanelOpen(true)}
+              className="no-drag ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11.5px] text-ink-2 transition hover:border-line-strong hover:text-ink"
+              title="Show goal progress"
+            >
+              <span className="size-1.5 rounded-full bg-[var(--chart-left)]" />
+              {burndownStatus(goal.burndown, goal.goal.stage === "done")}
+              {goal.goal.endDate && goal.goal.stage !== "done" && !goal.burndown.overdue && goal.burndown.left > 0 && <span className="text-ink-3">· {shortDay(goal.goal.endDate)}</span>}
+            </button>
+          )}
+          {/* At the plan step the Start box lives in the panel: keep the way to it in view too. */}
+          {goal && goal.goal.stage === "plan" && !showPanel && (
+            <button
+              type="button"
+              onClick={() => setPanelOpen(true)}
+              className="no-drag ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full border border-accent/40 bg-accent-soft px-2.5 py-0.5 text-[11.5px] text-ink transition hover:border-accent/60"
+              title="Show your plan"
+            >
+              Plan ready · set your date and start
+            </button>
+          )}
           {goal && (
             <button
               type="button"
               onClick={() => setPanelOpen(!showPanel)}
-              className={cx("no-drag ml-auto grid size-7 place-items-center rounded-md transition hover:bg-ink/5", showPanel ? "text-ink" : "text-ink-3")}
-              title={showPanel ? "Hide plan" : "Show plan"}
+              className={cx("no-drag grid size-7 place-items-center rounded-md transition hover:bg-ink/5", !((goal.burndown || goal.goal.stage === "plan") && !showPanel) && "ml-auto", showPanel ? "text-ink" : "text-ink-3")}
+              title={showPanel ? "Hide goal progress" : "Show goal progress"}
               aria-pressed={showPanel}
             >
               <PanelRight size={16} />

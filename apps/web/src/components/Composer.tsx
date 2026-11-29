@@ -29,7 +29,11 @@ export function Composer(props: {
     const value = text.trim();
     if (!value) return;
     setText("");
-    await props.onSend(value);
+    try {
+      await props.onSend(value);
+    } catch {
+      setText(value); // nothing lost if it didn't go through; the caller shows why
+    }
   };
 
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {

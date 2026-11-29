@@ -10,6 +10,7 @@ import {
   nextSchedule,
   planOrder,
   type GoalClaimState,
+  setAsideCount,
 } from "./learning.ts";
 import { parseLhGraph } from "./learnharness.ts";
 import { DEFAULT_PROMPTS, promptHash } from "./prompts.ts";
@@ -193,5 +194,19 @@ describe("tools and prompts", () => {
   it("has a stable hash per prompt", () => {
     expect(promptHash(DEFAULT_PROMPTS.core.body)).toBe(promptHash(DEFAULT_PROMPTS.core.body));
     expect(promptHash("a")).not.toBe(promptHash("b"));
+  });
+});
+
+describe("setAsideCount", () => {
+  const st = (claimId: string, o: Partial<{ target: boolean; known: boolean; parked: boolean }> = {}) => ({ claimId, target: false, known: false, parked: false, measured: false, ...o });
+  const edges = [
+    { premiseId: "m", claimId: "t" },
+    { premiseId: "p", claimId: "m" },
+  ];
+  it("counts a parked claim and what's only needed through it", () => {
+    expect(setAsideCount([st("t", { target: true }), st("m", { parked: true }), st("p")], edges)).toBe(2);
+  });
+  it("keeps a set-aside idea listed after the target it served is known (what's only behind it isn't needed)", () => {
+    expect(setAsideCount([st("t", { target: true, known: true }), st("m", { parked: true }), st("p")], edges)).toBe(1);
   });
 });

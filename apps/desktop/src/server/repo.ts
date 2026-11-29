@@ -21,6 +21,9 @@ import type {
 import { isKnown, isSelfReported, normalizeStatement, wouldCreateCycle } from "@lati/learning-core";
 import { newId, nowIso, PENDING_TABLES, transaction, type Db } from "./db.ts";
 
+/** Tables a goal's burndown replays by time. */
+const HISTORY_TABLES = new Set<string>(["evidence", "edges", "goal_claims", "goal_log"]);
+
 type Row = Record<string, unknown>;
 
 const str = (v: unknown): string => v as string;
@@ -326,8 +329,28 @@ export class Repo {
       .run(newId(), input.claimId, input.type, input.confidence, input.chatId, input.goalId, input.cardKind ?? null, input.note, input.jobId, now, now);
   }
 
-  deleteSelfReports(goalId: string, claimId: string): void {
-    this.db.prepare("DELETE FROM evidence WHERE goal_id = ? AND claim_id = ? AND type = 'self_reported'").run(goalId, claimId);
+  /**
+   * Undo "I know this": the idea's taps stop counting from now on (wherever they were made, since the panel offers
+   * Undo for any self-reported idea), but stay on record for the burndown's history.
+   */
+  revokeSelfReports(claimId: string): void {
+    const now = nowIso();
+    this.db
+      .prepare("UPDATE evidence SET revoked_at = ?, updated_at = ? WHERE claim_id = ? AND type = 'self_reported' AND revoked_at IS NULL")
+      .run(now, now, claimId);
+  }
+
+  /** Committed evidence including revoked taps (with when they were revoked), for replaying history. */
+  evidenceHistory(claimIds: readonly string[]): (Evidence & { revokedAt: string | null })[] {
+    const out: (Evidence & { revokedAt: string | null })[] = [];
+    for (let i = 0; i < claimIds.length; i += 500) {
+      const chunk = claimIds.slice(i, i + 500);
+      const rows = this.db
+        .prepare(`SELECT * FROM evidence WHERE claim_id IN (${placeholders(chunk.length)}) AND job_id IS NULL ORDER BY created_at, id`)
+        .all(...chunk) as Row[];
+      for (const r of rows) out.push({ ...toEvidence(r), revokedAt: strOrNull(r.revoked_at) });
+    }
+    return out;
   }
 
   evidence(claimId: string, jobId?: string | null): Evidence[] {
@@ -344,7 +367,7 @@ export class Repo {
       const scope = jobId === undefined ? "" : jobId === null ? " AND job_id IS NULL" : " AND (job_id IS NULL OR job_id = ?)";
       const args: string[] = typeof jobId === "string" ? [...chunk, jobId] : [...chunk];
       const rows = this.db
-        .prepare(`SELECT * FROM evidence WHERE claim_id IN (${placeholders(chunk.length)})${scope} ORDER BY created_at, id`)
+        .prepare(`SELECT * FROM evidence WHERE claim_id IN (${placeholders(chunk.length)}) AND revoked_at IS NULL${scope} ORDER BY created_at, id`)
         .all(...args) as Row[];
       for (const r of rows) out.get(str(r.claim_id))!.push(toEvidence(r));
     }
@@ -377,7 +400,7 @@ export class Repo {
   /** Claims with measure evidence in this goal. */
   measuredSet(goalId: string): Set<string> {
     const rows = this.db
-      .prepare("SELECT DISTINCT claim_id FROM evidence WHERE goal_id = ? AND type <> 'taught'")
+      .prepare("SELECT DISTINCT claim_id FROM evidence WHERE goal_id = ? AND type <> 'taught' AND revoked_at IS NULL")
       .all(goalId) as Row[];
     return new Set(rows.map((r) => str(r.claim_id)));
   }
@@ -390,7 +413,8 @@ export class Repo {
     return new Map(
       claimIds.map((id) => [
         id,
-        pending.has(id) ? "pending" : parked.has(id) ? "parked" : known.has(id) ? "known" : "unknown",
+        // Known beats parked: an idea set aside here but checked anywhere is known (as the engine and burndown see it).
+        pending.has(id) ? "pending" : known.has(id) ? "known" : parked.has(id) ? "parked" : "unknown",
       ]),
     );
   }
@@ -636,7 +660,13 @@ export class Repo {
           edges.push({ premiseId: str(e.premise_id), claimId: str(e.claim_id) });
         }
       }
-      for (const t of PENDING_TABLES) this.db.prepare(`UPDATE ${t} SET job_id = NULL WHERE job_id = ?`).run(jobId);
+      // History tables take the commit time: that's when the learner sees the change, so a goal's replayed
+      // history never gains rows in its past (ids are monotonic, so their order within the job is kept).
+      const committedAt = nowIso();
+      for (const t of PENDING_TABLES) {
+        if (HISTORY_TABLES.has(t)) this.db.prepare(`UPDATE ${t} SET job_id = NULL, created_at = ?, updated_at = ? WHERE job_id = ?`).run(committedAt, committedAt, jobId);
+        else this.db.prepare(`UPDATE ${t} SET job_id = NULL WHERE job_id = ?`).run(jobId);
+      }
       this.updateJob(jobId, { status: "done" });
       after?.();
     });

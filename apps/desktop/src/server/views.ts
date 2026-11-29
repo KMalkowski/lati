@@ -1,5 +1,5 @@
-import type { ChatView, ClaimDetail, ClaimStatus, GoalView, GraphTopicView, GraphView, PlanItem } from "@lati/contracts";
-import { assignTopics, byCreated, neededClaims, premisesFirst } from "@lati/learning-core";
+import type { BurndownView, ChatView, ClaimDetail, ClaimStatus, Goal, GoalView, GraphTopicView, GraphView, PlanItem } from "@lati/contracts";
+import { assignTopics, burndown, byCreated, isKnown, isVerdict, neededClaims, premisesFirst, setAsideCount } from "@lati/learning-core";
 import type { Engine } from "./engine.ts";
 import type { Repo } from "./repo.ts";
 
@@ -17,14 +17,20 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
   const selfReported = repo.selfReportedSet(ids);
   const claims = new Map(repo.claims(ids).map((c) => [c.id, c]));
   const roles = new Map(rows.map((r) => [r.claimId, r.role]));
-  const needed = neededClaims(
-    ids.map((id) => ({
-      claimId: id,
-      target: roles.get(id) === "target",
-      known: status.get(id) === "known",
-      parked: status.get(id) === "parked",
-      measured: false,
-    })),
+  // Known and parked separately, as the engine and the burndown see them: an idea parked here but known
+  // (say, checked in another goal) counts as known, not as still to crack.
+  const knownNow = repo.knownSet(ids, null);
+  const parkedHere = repo.parkedSet(goalId, null);
+  const states = ids.map((id) => ({
+    claimId: id,
+    target: roles.get(id) === "target",
+    known: knownNow.has(id),
+    parked: parkedHere.has(id),
+    measured: false,
+  }));
+  const needed = neededClaims(states, edges);
+  const neededIfUnparked = neededClaims(
+    states.map((s) => ({ ...s, parked: false })),
     edges,
   );
   const plan: PlanItem[] = premisesFirst(ids, edges)
@@ -35,6 +41,7 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
       role: roles.get(id) ?? "draft",
       selfReported: selfReported.has(id),
       needed: needed.has(id),
+      setAside: !knownNow.has(id) && (parkedHere.has(id) || (neededIfUnparked.has(id) && !needed.has(id))),
       premiseIds: edges.filter((e) => e.claimId === id).map((e) => e.premiseId),
     }));
   const counts = { known: 0, unknown: 0, parked: 0, total: plan.length };
@@ -43,7 +50,95 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
     else if (p.status === "parked") counts.parked++;
     else counts.unknown++;
   }
-  return { goal, plan, counts };
+  // "Still to crack" counts what setting aside took off the pile, the same way the chart's band and the notices do.
+  counts.parked = setAsideCount(states, edges);
+  return { goal, plan, counts, burndown: goal.startDate ? goalBurndown(repo, goal) : null };
+}
+
+/**
+ * The goal's burndown, cached per goal: chats.get runs on every streamed message part, and the burndown only
+ * changes when the goal's committed rows do (or as time passes, so at most a minute stale; the target is
+ * continuous). The key counts committed rows only: a job's commit just clears job_id, which changes that count.
+ */
+const burndownCache = new Map<string, { key: string; view: BurndownView }>();
+function goalBurndown(repo: Repo, goal: Goal): BurndownView {
+  const version = repo.db
+    .prepare(
+      `SELECT (SELECT coalesce(max(CASE WHEN job_id IS NULL THEN updated_at END), '') || ':' || coalesce(sum(job_id IS NULL), 0) FROM goal_claims WHERE goal_id = ?1) || '|' ||
+              (SELECT coalesce(max(CASE WHEN job_id IS NULL THEN updated_at END), '') || ':' || coalesce(sum(job_id IS NULL), 0) FROM goal_log WHERE goal_id = ?1) || '|' ||
+              (SELECT coalesce(max(CASE WHEN job_id IS NULL THEN updated_at END), '') || ':' || coalesce(sum(job_id IS NULL), 0) || ':' || coalesce(sum(revoked_at IS NOT NULL), 0) FROM evidence) || '|' ||
+              (SELECT coalesce(max(CASE WHEN job_id IS NULL THEN updated_at END), '') || ':' || coalesce(sum(job_id IS NULL), 0) FROM edges) AS v`,
+    )
+    .get(goal.id) as { v: string | null };
+  const key = [goal.stage, goal.startDate, goal.endDate, version.v, Math.floor(Date.now() / 60_000), new Date().getTimezoneOffset()].join("|");
+  const hit = burndownCache.get(goal.id);
+  if (hit && hit.key === key) return hit.view;
+  const view = computeBurndown(repo, goal);
+  burndownCache.set(goal.id, { key, view });
+  return view;
+}
+
+/** The goal's burndown from the evidence log and plan-change log (committed rows only). */
+function computeBurndown(repo: Repo, goal: Goal): BurndownView {
+  const rows = repo.db.prepare("SELECT claim_id, role, created_at FROM goal_claims WHERE goal_id = ? AND job_id IS NULL").all(goal.id) as {
+    claim_id: string;
+    role: string;
+    created_at: string;
+  }[];
+  const claims = rows.map((r) => ({ id: r.claim_id, addedAt: r.created_at, target: r.role === "target", found: r.role === "remediation" }));
+  const ids = new Set(claims.map((c) => c.id));
+  // With their dates, so a link made later never changes an earlier day.
+  const edges = repo.allEdges(null).filter((e) => ids.has(e.premiseId) && ids.has(e.claimId));
+  const evidence = repo.evidenceHistory([...ids]).map((e) => ({ claimId: e.claimId, type: e.type, confidence: e.confidence, createdAt: e.createdAt, revokedAt: e.revokedAt }));
+  const parkLog = (
+    repo.db.prepare("SELECT claim_id, change, created_at FROM goal_log WHERE goal_id = ? AND job_id IS NULL AND change IN ('parked', 'unparked') ORDER BY created_at, id").all(goal.id) as {
+      claim_id: string;
+      change: "parked" | "unparked";
+      created_at: string;
+    }[]
+  ).map((r) => ({ claimId: r.claim_id, change: r.change, at: r.created_at }));
+  // A finished goal keeps its line honest: a miss on an idea the goal still needs raises it until relearned (per
+  // the spec). Misses on ideas it no longer needs (premises of a known target) are listed to refresh instead.
+  // "Reached" marks when it was completed, and the card stays "Goal reached".
+  const reached = goal.stage === "done" ? reachedAt(repo, goal) : null;
+  const now = new Date().toISOString();
+  // Review: ideas known when the goal was reached that Practice has since shown are slipping.
+  const reviewIds: string[] = [];
+  if (reached) {
+    const nowIso = new Date().toISOString();
+    const inForce = (e: (typeof evidence)[number], iso: string) => e.createdAt <= iso && !(e.revokedAt && e.revokedAt <= iso);
+    for (const id of ids) {
+      const ev = evidence.filter((e) => e.claimId === id);
+      // Slipped through a real miss since (not an undone "I know this", which Practice doesn't bring round).
+      // Any graded result since that leaves it unknown: a miss, a wrong check, or a right answer given as a guess.
+      const missedSince = ev.some((e) => e.createdAt > reached && e.type !== "self_reported" && isVerdict(e.type) && !isKnown([e]));
+      if (missedSince && isKnown(ev.filter((e) => inForce(e, reached))) && !isKnown(ev.filter((e) => inForce(e, nowIso)))) reviewIds.push(id);
+    }
+  }
+  return { ...burndown({ start: teachingStart(repo, goal), end: goal.endDate, now, claims, edges, evidence, parkLog }), review: reviewIds.length, reviewIds, reachedAt: reached };
+}
+
+/** When a finished goal was reached: its "Goal reached" notice in the chat. */
+function reachedAt(repo: Repo, goal: Goal): string | null {
+  const row = repo.db
+    .prepare("SELECT created_at FROM messages WHERE chat_id = ? AND role = 'system' AND parts LIKE '%Goal reached%' ORDER BY created_at DESC LIMIT 1")
+    .get(goal.chatId) as { created_at: string } | undefined;
+  return row?.created_at ?? null;
+}
+
+/**
+ * When teaching started. Goals started before the exact time was stored have only a day; for those, use the
+ * "Plan confirmed" notice in the chat, or the end of that day, so the starting count includes the whole plan.
+ */
+function teachingStart(repo: Repo, goal: Goal): string {
+  const start = goal.startDate!;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return start;
+  const notice = repo.db
+    .prepare("SELECT created_at FROM messages WHERE chat_id = ? AND role = 'system' AND parts LIKE '%Plan confirmed%' ORDER BY created_at LIMIT 1")
+    .get(goal.chatId) as { created_at: string } | undefined;
+  if (notice) return notice.created_at;
+  // Stored as the UTC day; its last moment.
+  return new Date(`${start}T23:59:59.999Z`).toISOString();
 }
 
 export function chatView(repo: Repo, engine: Engine, chatId: string): ChatView {

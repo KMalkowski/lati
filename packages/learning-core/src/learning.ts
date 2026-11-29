@@ -26,6 +26,9 @@ const VERDICT_TYPES = new Set<EvidenceType>([
 ]);
 const POSITIVE_TYPES = new Set<EvidenceType>(["explained_back", "checked_correct", "recalled"]);
 
+/** A graded verdict (a check, a recall, a self-report), as opposed to a note like "taught". */
+export const isVerdict = (type: EvidenceType) => VERDICT_TYPES.has(type);
+
 /**
  * The spec's "known" rule. Only verdict-bearing evidence counts, so a later
  * `taught` entry never flips a claim back to unknown. `evidence` may be in
@@ -96,6 +99,24 @@ export function neededClaims(claims: readonly GoalClaimState[], edges: readonly 
     for (const p of premises.get(id) ?? []) stack.push(p);
   }
   return needed;
+}
+
+/**
+ * "Still to crack": unknown claims set aside, and unknown claims needed only through them. Shared by the
+ * burndown's band, the completion notices and the panel.
+ */
+export function setAsideCount(claims: readonly GoalClaimState[], edges: readonly EdgeLike[]): number {
+  const needed = neededClaims(claims, edges);
+  const ifUnparked = neededClaims(
+    claims.map((c) => ({ ...c, parked: false })),
+    edges,
+  );
+  let n = 0;
+  for (const c of claims) {
+    if (c.known || (needed.has(c.claimId) && !c.parked)) continue;
+    if (c.parked || ifUnparked.has(c.claimId)) n++;
+  }
+  return n;
 }
 
 /** Needed, unknown, unparked claims in teaching order (premises first). */

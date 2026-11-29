@@ -27,6 +27,11 @@ export function ChatPage() {
   useEffect(() => {
     if (data && !data.job) setStreaming(null);
   }, [data]);
+  // Open chat = read chat: clear its unread dot whenever new messages land while it's on screen.
+  const lastMessageId = data?.messages.at(-1)?.id;
+  useEffect(() => {
+    if (data) void rpc("chats.read", { chatId }).catch(() => {});
+  }, [chatId, lastMessageId, Boolean(data)]);
 
   if (error) return <div className="grid h-full place-items-center text-ink-2">{error}</div>;
   if (!data) return <div className="drag h-[52px]" />;
@@ -149,7 +154,8 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                 onShowPlan={() => setPanelOpen(true)}
               />
             ))}
-            {job && !streamingVisible && <Activity label={job.activity ?? "Thinking"} />}
+            {/* While the tutor works, this line stays: what it's doing and for how long, even as text streams in. */}
+            {job && <Activity jobId={job.id} label={streamingVisible ? "Writing" : (job.activity ?? "Thinking")} />}
             {resume && (
               <button
                 type="button"
@@ -201,15 +207,25 @@ function EmptyChat({ kind }: { kind: ChatView["chat"]["kind"] }) {
   );
 }
 
-function Activity({ label }: { label: string }) {
+function Activity({ jobId, label }: { jobId: string; label: string }) {
+  // Elapsed time for this job, counted from when this view first saw it.
+  const [started, setStarted] = useState(() => Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => setStarted(Date.now()), [jobId]);
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const secs = Math.max(0, Math.round((now - started) / 1000));
   return (
-    <div className="mt-3 flex items-center gap-2 text-[13px]">
-      <span className="flex gap-1">
+    <div className="mt-3 flex items-center gap-2.5 text-[13px]" role="status" aria-live="polite">
+      <span className="flex items-end gap-[3px]" aria-hidden>
         {[0, 1, 2].map((i) => (
-          <span key={i} className="size-1.5 animate-pulse rounded-full bg-accent/70" style={{ animationDelay: `${i * 160}ms` }} />
+          <span key={i} className="typing-dot size-[5px] rounded-full bg-accent" style={{ animationDelay: `${i * 140}ms` }} />
         ))}
       </span>
-      <span className="shimmer">{label}</span>
+      <span className="shimmer text-ink-2">{label}</span>
+      <span className="text-[12px] text-ink-3 tabular-nums">{secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`}</span>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import type { ChatSummary, ServerEvent } from "@lati/contracts";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { Dumbbell, MessageSquare, Network, Plus, Settings, Target } from "lucide-react";
+import { Dumbbell, LoaderCircle, MessageSquare, Network, Plus, Settings, Target } from "lucide-react";
 import type { ReactNode } from "react";
 import { cx, relativeTime, STAGES } from "../lib/format.ts";
 import { rpc, useRpc } from "../lib/rpc.ts";
@@ -137,8 +137,11 @@ function ChatRow({ chat, active }: { chat: ChatSummary; active: boolean }) {
           </div>
         )}
       </div>
+      {/* Working: a spinner. A reply you haven't opened: the blue dot. Otherwise: when it last changed. */}
       {chat.running ? (
-        <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent" title="Working" />
+        <LoaderCircle size={13} className="shrink-0 animate-spin text-ink-3" aria-label="Working" />
+      ) : chat.unread && !active ? (
+        <span className="size-2 shrink-0 rounded-full bg-accent" aria-label="Unread reply" title="Unread reply" />
       ) : (
         <span className="shrink-0 text-[11px] text-ink-3 tabular-nums">{relativeTime(chat.updatedAt)}</span>
       )}

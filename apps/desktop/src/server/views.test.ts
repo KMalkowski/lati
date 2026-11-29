@@ -84,3 +84,17 @@ describe("graphView topics", () => {
     expect(graphView(repo, goal.id).focusTopicId).toBe("s:B");
   });
 });
+
+describe("unread chats", () => {
+  it("marks a chat unread when the tutor replies, and read once it's opened", async () => {
+    const repo = freshRepo();
+    const chat = repo.insertChat("free", "Ask anything");
+    repo.markChatRead(chat.id);
+    await new Promise((r) => setTimeout(r, 5));
+    repo.insertMessage(chat.id, "tutor", [{ type: "text", text: "Here's the idea." }]);
+    expect(repo.listChats().find((c) => c.id === chat.id)!.unread).toBe(true);
+    await new Promise((r) => setTimeout(r, 5));
+    repo.markChatRead(chat.id);
+    expect(repo.listChats().find((c) => c.id === chat.id)!.unread).toBe(false);
+  });
+});

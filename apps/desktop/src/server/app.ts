@@ -158,6 +158,12 @@ export class LatiApp {
       case "chats.retry":
         engine.retry((input as RpcInput<"chats.retry">).chatId);
         return { ok: true };
+      case "chats.read": {
+        const { chatId } = input as RpcInput<"chats.read">;
+        repo.markChatRead(chatId);
+        this.emit({ type: "chats.changed" });
+        return { ok: true };
+      }
       case "chats.rename": {
         const { chatId, title } = input as RpcInput<"chats.rename">;
         repo.renameChat(chatId, title);

@@ -743,7 +743,9 @@ export class Repo {
     const rows = this.db
       .prepare(
         `SELECT chats.id, chats.kind, chats.title, chats.goal_id, chats.updated_at, goals.stage,
-           EXISTS (SELECT 1 FROM jobs WHERE jobs.chat_id = chats.id AND jobs.status = 'running') AS running
+           EXISTS (SELECT 1 FROM jobs WHERE jobs.chat_id = chats.id AND jobs.status = 'running') AS running,
+           EXISTS (SELECT 1 FROM messages WHERE messages.chat_id = chats.id AND messages.role = 'tutor'
+                   AND messages.job_id IS NULL AND messages.created_at > COALESCE(chats.read_at, '')) AS unread
          FROM chats LEFT JOIN goals ON goals.id = chats.goal_id
          ORDER BY chats.updated_at DESC`,
       )
@@ -756,7 +758,13 @@ export class Repo {
       stage: strOrNull(r.stage) as Stage | null,
       updatedAt: str(r.updated_at),
       running: Number(r.running) === 1,
+      unread: Number(r.unread) === 1,
     }));
+  }
+
+  /** The user has seen everything in this chat so far. */
+  markChatRead(chatId: string): void {
+    this.db.prepare("UPDATE chats SET read_at = ? WHERE id = ?").run(nowIso(), chatId);
   }
 
   messages(chatId: string): Message[] {

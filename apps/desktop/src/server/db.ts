@@ -239,6 +239,9 @@ const MIGRATIONS: Migration[] = [
   (db) => rebuildNorms(db),
   // 6: quoted phrases lose their quotes as a pair.
   (db) => rebuildNorms(db),
+  // 7: when each chat was last read, for the sidebar's unread dot. Existing chats start out read.
+  `ALTER TABLE chats ADD COLUMN read_at TEXT;
+   UPDATE chats SET read_at = updated_at;`,
 ];
 
 function changeLogTriggers(table: string): string {

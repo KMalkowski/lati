@@ -200,6 +200,8 @@ export interface ChatSummary {
   stage: Stage | null;
   updatedAt: string;
   running: boolean;
+  /** Has a tutor reply the user hasn't opened yet. */
+  unread: boolean;
 }
 
 export interface GraphNodeView {
@@ -339,6 +341,7 @@ export const RpcInputs = {
   "chats.retry": z.object({ chatId: Id }),
   "chats.rename": z.object({ chatId: Id, title: z.string().trim().min(1).max(200) }),
   "chats.delete": z.object({ chatId: Id }),
+  "chats.read": z.object({ chatId: Id }),
   "goals.planAction": z.object({
     goalId: Id,
     claimId: Id,
@@ -394,6 +397,7 @@ export interface RpcOutputs {
   "chats.retry": { ok: true };
   "chats.rename": { ok: true };
   "chats.delete": { ok: true };
+  "chats.read": { ok: true };
   "goals.planAction": { ok: true };
   "goals.start": { ok: true };
   "graph.get": GraphView;

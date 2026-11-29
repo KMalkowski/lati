@@ -1,6 +1,6 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { BrowserWindow, Menu, app, dialog, ipcMain, nativeTheme, session, shell } from "electron";
+import { BrowserWindow, Menu, app, dialog, ipcMain, nativeTheme, safeStorage, session, shell } from "electron";
 import { IPC_EVENT, IPC_INVOKE, type RpcMethod, type ServerEvent } from "@lati/contracts";
 import { ClaudeAdapter } from "@lati/providers";
 import { LatiApp } from "./server/app.ts";
@@ -176,6 +176,14 @@ if (isPrimary) app.whenReady().then(async () => {
     env,
     {
       homeDir: app.getPath("home"),
+      // The proxy token is kept encrypted with the macOS Keychain.
+      secrets: {
+        encrypt: (plain) => {
+          if (!safeStorage.isEncryptionAvailable()) throw new Error("The Keychain isn't available to store the token.");
+          return safeStorage.encryptString(plain).toString("base64");
+        },
+        decrypt: (cipher) => safeStorage.decryptString(Buffer.from(cipher, "base64")),
+      },
       pickFolder: async (title, defaultPath) => {
         const res = await dialog.showOpenDialog(mainWindow!, {
           title,

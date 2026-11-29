@@ -4,7 +4,7 @@
 
 A macOS learning app. Tell it what you want to understand. It finds the ideas your goal rests on, measures which ones you already hold, and teaches the rest one reasoning step at a time. Then it brings them back in spaced practice.
 
-Lati runs on the Claude Code you already have, so there are no API keys and no billing. The learning design is in [docs/mvp-spec.md](docs/mvp-spec.md).
+Lati runs on the Claude Code you already have, signed in to your Claude account or pointed at your own proxy, so Lati has no API keys or billing of its own. The learning design is in [docs/mvp-spec.md](docs/mvp-spec.md).
 
 ## Run it
 
@@ -41,6 +41,11 @@ packages/providers      Provider interface + the Claude Code adapter (Claude Age
 - Stalls (3 minutes without events) and long retry loops (10 minutes) are stopped.
 - A lost session is resumed in a fresh one with a recap.
 - Web fetch is the tutor's only way out of the sandbox. The prompt tells it to treat fetched pages as information, never as instructions.
+
+**Connection.** Settings → AI provider → Connection offers three modes: *Claude account*, *Proxy* (for example CLIProxyAPI) and *Automatic* (the account if it's signed in, otherwise the proxy).
+- Lati strips any key or endpoint inherited from the shell, and refuses key-based turns unless the user chose a proxy.
+- For a proxy, Lati sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` on the Claude Code process, as T3 Code does.
+- The token is encrypted with the macOS Keychain (Electron `safeStorage`). It never reaches the renderer and is left out of exports.
 
 **Prompts.** These are Lati's own words, built on the teaching method of [LearnHarness](https://github.com/amosblomqvist/learnharness) (AGPL; ideas only, no copied text). They are reviewed by a council of models and editable in Settings → Prompts.
 

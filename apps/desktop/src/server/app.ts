@@ -19,7 +19,10 @@ import { Prompts } from "./prompts.ts";
 import { Repo } from "./repo.ts";
 import { chatView, claimDetail, goalView, graphView } from "./views.ts";
 
-export const DEFAULT_SETTINGS: Settings = { tutorModel: "claude-sonnet-5-5" };
+export const DEFAULT_SETTINGS: Settings = { tutorModel: "claude-sonnet-5-5", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false };
+
+/** Settings row holding the proxy token, encrypted by the host (the macOS Keychain). Never sent to the renderer. */
+const PROXY_TOKEN_KEY = "claudeProxyTokenEnc";
 
 export interface AppHost {
   /** Opens a folder picker; null when cancelled. */
@@ -27,6 +30,8 @@ export interface AppHost {
   /** Opens a save dialog; null when cancelled. */
   pickSaveFile(title: string, defaultName: string): Promise<string | null>;
   homeDir: string;
+  /** Encrypts and decrypts secrets at rest (Electron safeStorage, backed by the Keychain). Absent in tests. */
+  secrets?: { encrypt(plain: string): string; decrypt(cipher: string): string };
 }
 
 /** The local server: one per app. The Electron main process wires it to IPC. */
@@ -52,7 +57,7 @@ export class LatiApp {
       prompts: this.prompts,
       sessionsDir: path.join(dataDir, "sessions"),
       emit,
-      env: () => this.env,
+      env: () => this.turnEnv(),
       settings: () => this.settings(),
     });
   }
@@ -65,11 +70,37 @@ export class LatiApp {
   }
 
   settings(): Settings {
-    return this.repo.settings(DEFAULT_SETTINGS);
+    const raw = this.repo.settings(DEFAULT_SETTINGS) as Settings & Record<string, unknown>;
+    return {
+      tutorModel: raw.tutorModel,
+      claudeConnection: raw.claudeConnection,
+      claudeProxyUrl: raw.claudeProxyUrl,
+      claudeProxyTokenSet: typeof raw[PROXY_TOKEN_KEY] === "string",
+    };
+  }
+
+  /** The configured proxy, token decrypted, or null. */
+  private proxy(): { url: string; token: string } | null {
+    const raw = this.repo.settings(DEFAULT_SETTINGS) as Settings & Record<string, unknown>;
+    const cipher = raw[PROXY_TOKEN_KEY];
+    if (!raw.claudeProxyUrl || typeof cipher !== "string" || !this.host.secrets) return null;
+    try {
+      return { url: raw.claudeProxyUrl, token: this.host.secrets.decrypt(cipher) };
+    } catch {
+      return null; // the Keychain refused (another user, or a moved database)
+    }
+  }
+
+  /** The environment a turn runs with: the shell's (keys stripped), plus the proxy when that's the route. */
+  private async turnEnv(): Promise<Record<string, string | undefined>> {
+    const env = await this.env;
+    const proxy = this.providers[0]?.via === "proxy" ? this.proxy() : null;
+    return proxy ? { ...env, ANTHROPIC_BASE_URL: proxy.url.replace(/\/+$/, ""), ANTHROPIC_AUTH_TOKEN: proxy.token } : env;
   }
 
   async refreshProviders(): Promise<ProviderStatus[]> {
-    this.providers = [await this.provider.detect(await this.env)];
+    const settings = this.settings();
+    this.providers = [await this.provider.detect(await this.env, { mode: settings.claudeConnection, proxy: this.proxy() })];
     this.emit({ type: "providers.changed" });
     return this.providers;
   }
@@ -214,7 +245,15 @@ export class LatiApp {
       case "prompts.reset":
         return this.prompts.reset((input as RpcInput<"prompts.reset">).id);
       case "settings.save": {
-        for (const [k, v] of Object.entries(input as RpcInput<"settings.save">)) repo.saveSetting(k, v);
+        const { claudeProxyToken, ...rest } = input as RpcInput<"settings.save">;
+        for (const [k, v] of Object.entries(rest)) if (v !== undefined) repo.saveSetting(k, v);
+        if (claudeProxyToken === null) repo.deleteSetting(PROXY_TOKEN_KEY);
+        else if (claudeProxyToken !== undefined && claudeProxyToken.trim()) {
+          if (!this.host.secrets) throw new Error("Can't store the token securely on this system.");
+          repo.saveSetting(PROXY_TOKEN_KEY, this.host.secrets.encrypt(claudeProxyToken.trim()));
+        }
+        // A connection change takes effect at once: re-check which route works.
+        if (rest.claudeConnection !== undefined || rest.claudeProxyUrl !== undefined || claudeProxyToken !== undefined) await this.refreshProviders();
         return this.settings();
       }
       case "data.export": {
@@ -231,6 +270,8 @@ export class LatiApp {
     const tables = ["claims", "edges", "claim_sources", "claim_edits", "evidence", "schedule", "goals", "goal_claims", "goal_log", "chats", "messages", "prompts", "settings", "imports"];
     const out: Record<string, unknown> = { app: "lati", format: 1, exportedAt: new Date().toISOString() };
     for (const t of tables) out[t] = this.repo.db.prepare(`SELECT * FROM ${t} WHERE ${t === "claims" || t === "edges" || t === "evidence" || t === "claim_sources" || t === "goal_claims" || t === "goal_log" ? "job_id IS NULL" : "1"}`).all();
+    // Secrets stay out of exports, even encrypted.
+    out.settings = (out.settings as { id: string }[]).filter((r) => r.id !== PROXY_TOKEN_KEY);
     return out;
   }
 

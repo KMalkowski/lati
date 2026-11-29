@@ -1,4 +1,4 @@
-import type { ImportResult, PromptView, ServerEvent, TutorModel } from "@lati/contracts";
+import type { ClaudeConnection, ImportResult, PromptView, ServerEvent, Settings, TutorModel } from "@lati/contracts";
 import { CheckCircle2, CircleAlert, Download, FileJson, RefreshCw, RotateCcw } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { cx } from "../lib/format.ts";
@@ -25,7 +25,10 @@ export function SettingsPage() {
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[760px] space-y-10 px-6 py-8">
-          <Section title="AI provider" description="Lati uses the Claude Code you already have installed and signed in. Your login and tokens never pass through Lati; usage counts against your Claude plan.">
+          <Section
+            title="AI provider"
+            description="Lati runs the Claude Code you already have installed, either signed in to your Claude account or pointed at your own proxy (such as CLIProxyAPI). Usage counts against your plan, not Lati."
+          >
             <div className="flex items-start gap-3 rounded-xl border border-line bg-surface p-4">
               {claude?.installed && claude.authenticated !== false ? (
                 <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-known" />
@@ -41,7 +44,9 @@ export function SettingsPage() {
                       ? claude.message
                       : claude.authenticated === false
                         ? claude.message
-                        : `Connected${claude.authenticated === null ? " (sign-in not confirmed)" : ""}`}
+                        : claude.via === "proxy"
+                          ? `Connected through your proxy · ${claude.proxyUrl ?? ""}`
+                          : `Connected through your Claude account${claude.authenticated === null ? " (sign-in not confirmed)" : ""}`}
                 </div>
                 {claude?.path && <div className="selectable mt-1 font-mono text-[11.5px] text-ink-3">{claude.path}</div>}
               </div>
@@ -54,6 +59,7 @@ export function SettingsPage() {
                 <RefreshCw size={12} className={cx(refreshProviders.busy && "animate-spin")} /> Check again
               </button>
             </div>
+            {data && <Connection settings={data.settings} onSaved={reload} />}
             <p className="mt-2 text-[12px] text-ink-3">Codex and Antigravity come next. The tutor runs in an empty folder with file and command tools turned off. It can search and read the web, and use Lati's graph tools.</p>
           </Section>
 
@@ -262,5 +268,94 @@ function AboutSection() {
         {reveal && <span className="rise inline-block text-ink-3">It stands for “Learn A Thing, Idiot”. Said with love.</span>}
       </p>
     </Section>
+  );
+}
+
+const CONNECTIONS: { id: ClaudeConnection; label: string; note: string }[] = [
+  { id: "auto", label: "Automatic", note: "Your Claude account when it's signed in, otherwise your proxy." },
+  { id: "account", label: "Claude account", note: "Only the login from running `claude` in a terminal." },
+  { id: "proxy", label: "Proxy", note: "Only your proxy, e.g. a CLIProxyAPI server." },
+];
+
+/** How Lati reaches Claude, and the proxy's address and token. The token is stored in the Keychain and never shown again. */
+function Connection({ settings, onSaved }: { settings: Settings; onSaved: () => void }) {
+  const [url, setUrl] = useState(settings.claudeProxyUrl ?? "");
+  const [token, setToken] = useState("");
+  useEffect(() => setUrl(settings.claudeProxyUrl ?? ""), [settings.claudeProxyUrl]);
+  const save = useAction(async (patch: Parameters<typeof rpc<"settings.save">>[1]) => {
+    await rpc("settings.save", patch);
+    onSaved();
+  });
+  const dirty = url.trim() !== (settings.claudeProxyUrl ?? "") || token.trim() !== "";
+  const saveProxy = async () => {
+    await save.run({ claudeProxyUrl: url.trim() || null, ...(token.trim() ? { claudeProxyToken: token.trim() } : {}) });
+    setToken("");
+  };
+  return (
+    <div className="mt-3 rounded-xl border border-line bg-surface p-4">
+      <div className="text-[12px] font-medium tracking-wide text-ink-3 uppercase">Connection</div>
+      <div className="mt-2 grid grid-cols-3 gap-2" role="radiogroup" aria-label="Connection">
+        {CONNECTIONS.map((c) => (
+          <button
+            key={c.id}
+            type="button"
+            role="radio"
+            aria-checked={settings.claudeConnection === c.id}
+            onClick={() => void save.run({ claudeConnection: c.id })}
+            className={cx(
+              "rounded-lg border px-3 py-2 text-left transition",
+              settings.claudeConnection === c.id ? "border-accent/60 bg-accent-soft" : "border-line hover:border-line-strong",
+            )}
+          >
+            <div className="text-[13px] font-medium text-ink">{c.label}</div>
+            <div className="mt-0.5 text-[11.5px] leading-snug text-ink-3">{c.note}</div>
+          </button>
+        ))}
+      </div>
+      {settings.claudeConnection !== "account" && (
+        <div className="mt-4 space-y-2.5">
+          <label className="block">
+            <span className="text-[12px] text-ink-2">Proxy address</span>
+            <input
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="https://my-proxy.example.ts.net:8443"
+              spellCheck={false}
+              className="mt-1 block w-full rounded-lg border border-line bg-canvas px-3 py-1.5 font-mono text-[12.5px] outline-none placeholder:text-ink-3 focus:border-line-strong"
+            />
+          </label>
+          <label className="block">
+            <span className="text-[12px] text-ink-2">Proxy token</span>
+            <input
+              type="password"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              placeholder={settings.claudeProxyTokenSet ? "Saved in your Keychain · type to replace" : "The proxy's API key"}
+              autoComplete="off"
+              className="mt-1 block w-full rounded-lg border border-line bg-canvas px-3 py-1.5 font-mono text-[12.5px] outline-none placeholder:text-ink-3 focus:border-line-strong"
+            />
+          </label>
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              disabled={!dirty || save.busy}
+              onClick={() => void saveProxy()}
+              className="rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-ink transition disabled:opacity-40"
+            >
+              {save.busy ? "Checking…" : "Save and check"}
+            </button>
+            {settings.claudeProxyTokenSet && (
+              <button type="button" onClick={() => void save.run({ claudeProxyToken: null })} className="rounded-lg px-2.5 py-1.5 text-[12.5px] text-ink-3 hover:text-ink">
+                Remove token
+              </button>
+            )}
+            {save.error && <span className="text-[12px] text-warn">{save.error}</span>}
+          </div>
+          <p className="text-[11.5px] leading-snug text-ink-3">
+            Lati passes these to Claude Code as <code className="font-mono">ANTHROPIC_BASE_URL</code> and <code className="font-mono">ANTHROPIC_AUTH_TOKEN</code>, the same way T3 Code does. The token stays encrypted in your Keychain.
+          </p>
+        </div>
+      )}
+    </div>
   );
 }

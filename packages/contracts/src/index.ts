@@ -267,6 +267,10 @@ export interface ProviderStatus {
   path: string | null;
   authenticated: boolean | null;
   message: string | null;
+  /** The route that works: your Claude account login or the configured proxy. */
+  via?: "account" | "proxy" | null;
+  /** The proxy's address, when that's the route. */
+  proxyUrl?: string | null;
 }
 
 export interface PromptView {
@@ -286,8 +290,17 @@ export type PromptId = z.infer<typeof PromptId>;
 export const TutorModel = z.enum(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
 export type TutorModel = z.infer<typeof TutorModel>;
 
+/** How Lati reaches Claude: your Claude account login, a proxy (such as CLIProxyAPI), or account first then proxy. */
+export const ClaudeConnection = z.enum(["auto", "account", "proxy"]);
+export type ClaudeConnection = z.infer<typeof ClaudeConnection>;
+
 export const Settings = z.object({
   tutorModel: TutorModel,
+  claudeConnection: ClaudeConnection,
+  /** Base URL of a Claude-compatible proxy, e.g. a CLIProxyAPI server. */
+  claudeProxyUrl: z.string().nullable(),
+  /** Whether a proxy token is saved (the token itself never leaves the main process). */
+  claudeProxyTokenSet: z.boolean(),
 });
 export type Settings = z.infer<typeof Settings>;
 
@@ -339,7 +352,18 @@ export const RpcInputs = {
   "prompts.list": z.object({}),
   "prompts.save": z.object({ id: PromptId, body: z.string().min(1).max(100_000) }),
   "prompts.reset": z.object({ id: PromptId }),
-  "settings.save": Settings.partial(),
+  "settings.save": z.object({
+    tutorModel: TutorModel.optional(),
+    claudeConnection: ClaudeConnection.optional(),
+    claudeProxyUrl: z
+      .string()
+      .max(500)
+      .regex(/^https?:\/\/\S+$/, "Use an http:// or https:// address.")
+      .nullable()
+      .optional(),
+    /** A new proxy token; null removes the saved one. */
+    claudeProxyToken: z.string().max(500).nullable().optional(),
+  }),
   "data.export": z.object({}),
 } as const;
 

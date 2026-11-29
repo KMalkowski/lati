@@ -45,8 +45,14 @@ export type ProviderEvent =
   | { type: "done" }
   | { type: "error"; failure: FailureClass; message: string; sessionLost?: boolean };
 
+/** How to reach the provider, from the user's settings. */
+export interface ConnectionOptions {
+  mode: "auto" | "account" | "proxy";
+  proxy: { url: string; token: string } | null;
+}
+
 export interface ProviderAdapter {
   readonly id: ProviderStatus["id"];
-  detect(env: Record<string, string | undefined>): Promise<ProviderStatus>;
+  detect(env: Record<string, string | undefined>, connection?: ConnectionOptions): Promise<ProviderStatus>;
   runTurn(input: TurnInput): AsyncIterable<ProviderEvent>;
 }

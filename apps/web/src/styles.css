@@ -126,7 +126,9 @@ input {
   scrollbar-color: var(--color-line-strong) transparent;
 }
 
-:focus-visible {
+/* Keyboard focus ring for buttons, links and the like. Text fields match :focus-visible on every
+   click, so they're left out: they show focus with their own border instead. */
+:focus-visible:not(input, textarea, select) {
   outline: 2px solid color-mix(in srgb, var(--color-accent) 70%, transparent);
   outline-offset: 2px;
 }

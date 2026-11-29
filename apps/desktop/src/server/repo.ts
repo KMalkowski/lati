@@ -914,6 +914,10 @@ export class Repo {
       .run(id, JSON.stringify(value), now, now);
   }
 
+  deleteSetting(id: string): void {
+    this.db.prepare("DELETE FROM settings WHERE id = ?").run(id);
+  }
+
   recordImport(source: string, path: string, stats: unknown): void {
     this.db.prepare("INSERT INTO imports (id, source, path, stats, created_at) VALUES (?, ?, ?, ?, ?)").run(newId(), source, path, JSON.stringify(stats), nowIso());
   }

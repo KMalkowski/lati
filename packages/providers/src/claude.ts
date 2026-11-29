@@ -4,7 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { createSdkMcpServer, query, tool, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { FailureClass, ProviderStatus } from "@lati/contracts";
-import type { ProviderAdapter, ProviderEvent, TurnInput } from "./types.ts";
+import type { ConnectionOptions, ProviderAdapter, ProviderEvent, TurnInput } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -75,11 +75,27 @@ function classify(error: string | undefined): FailureClass {
 /** Claude Code's answer to a --resume whose session is gone. */
 const RESUME_LOST = /no conversation found with session id/i;
 
+/** Does the proxy answer with this token? Asks for its model list, which needs a valid key. */
+export async function checkProxy(proxy: { url: string; token: string }): Promise<{ ok: boolean; message: string | null }> {
+  const url = `${proxy.url.replace(/\/+$/, "")}/v1/models`;
+  try {
+    const res = await fetch(url, {
+      headers: { authorization: `Bearer ${proxy.token}`, "x-api-key": proxy.token, "anthropic-version": "2023-06-01" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.ok) return { ok: true, message: null };
+    if (res.status === 401 || res.status === 403) return { ok: false, message: `The proxy at ${proxy.url} rejected the token.` };
+    return { ok: false, message: `The proxy at ${proxy.url} answered ${res.status}.` };
+  } catch {
+    return { ok: false, message: `Couldn't reach the proxy at ${proxy.url}.` };
+  }
+}
+
 export class ClaudeAdapter implements ProviderAdapter {
   readonly id = "claude" as const;
   private executable: string | null = null;
 
-  async detect(env: Record<string, string | undefined>): Promise<ProviderStatus> {
+  async detect(env: Record<string, string | undefined>, connection: ConnectionOptions = { mode: "account", proxy: null }): Promise<ProviderStatus> {
     const base: ProviderStatus = {
       id: "claude",
       name: "Claude Code",
@@ -88,6 +104,8 @@ export class ClaudeAdapter implements ProviderAdapter {
       path: null,
       authenticated: null,
       message: null,
+      via: null,
+      proxyUrl: null,
     };
     const bin = await findExecutable("claude", env.PATH);
     this.executable = bin;
@@ -102,19 +120,36 @@ export class ClaudeAdapter implements ProviderAdapter {
       status.message = "Claude Code is installed but didn't answer `claude --version`.";
       return status;
     }
+
+    const account = connection.mode === "proxy" ? null : await this.checkAccount(bin, env);
+    if (account?.ok) return { ...status, authenticated: true, via: "account" };
+    const proxy = connection.mode === "account" ? null : connection.proxy ? await checkProxy(connection.proxy) : null;
+    if (proxy?.ok) return { ...status, authenticated: true, via: "proxy", proxyUrl: connection.proxy!.url };
+
+    // Nothing confirmed. Proxy only: say what's wrong with it.
+    if (connection.mode === "proxy") {
+      return { ...status, authenticated: false, message: proxy?.message ?? "Add your proxy's address and token below." };
+    }
+    // An older CLI that can't report its login, and no working proxy to prefer: let the first turn tell.
+    if (account?.ok === null && !proxy) return { ...status, authenticated: null, via: "account" };
+    const why = [account?.message, proxy?.message].filter((m): m is string => Boolean(m));
+    return { ...status, authenticated: false, message: why.join(" ") || null };
+  }
+
+  /** Is Claude Code signed in with a Claude plan? null when the CLI can't say (older versions). */
+  private async checkAccount(bin: string, env: Record<string, string | undefined>): Promise<{ ok: boolean | null; message: string | null }> {
     try {
       const { stdout } = await execFileAsync(bin, ["auth", "status"], { env, timeout: 15_000 });
       const parsed = JSON.parse(stdout) as { loggedIn?: unknown; authMethod?: unknown };
-      // Lati runs on a Claude plan (claude.ai login). A Console/API-key login would bill per token.
+      // A Claude plan (claude.ai login). A Console/API-key login would bill per token.
       const planLogin = typeof parsed.authMethod !== "string" || /oauth|claude/i.test(parsed.authMethod);
-      status.authenticated = parsed.loggedIn === true && planLogin;
-      if (parsed.loggedIn !== true) status.message = "Run `claude` in a terminal and sign in with your Claude plan.";
-      else if (!planLogin) status.message = "Claude Code is signed in with a Console (API) account. Run `claude`, then /login, and choose your Claude subscription.";
+      if (parsed.loggedIn !== true) return { ok: false, message: "Claude Code isn't signed in: run `claude` in a terminal and sign in with your Claude plan." };
+      if (!planLogin) return { ok: false, message: "Claude Code is signed in with a Console (API) account. Run `claude`, then /login, and choose your Claude subscription." };
+      return { ok: true, message: null };
     } catch {
       // Older CLIs have no `auth status`; the first turn will tell.
-      status.authenticated = null;
+      return { ok: null, message: null };
     }
-    return status;
   }
 
   async *runTurn(input: TurnInput): AsyncIterable<ProviderEvent> {
@@ -170,10 +205,12 @@ export class ClaudeAdapter implements ProviderAdapter {
       },
     });
 
+    // Lati adds these only when the user chose their proxy (startup strips any the shell had).
+    const viaProxy = Boolean(input.env.ANTHROPIC_BASE_URL && input.env.ANTHROPIC_AUTH_TOKEN);
     let sawResult = false;
     try {
       for await (const message of stream as AsyncIterable<SDKMessage>) {
-        const events = this.translate(message);
+        const events = this.translate(message, viaProxy);
         if (events.length === 0) events.push({ type: "heartbeat" });
         for (const event of events) {
           if (event.type === "done" || event.type === "error") sawResult = true;
@@ -199,12 +236,13 @@ export class ClaudeAdapter implements ProviderAdapter {
     }
   }
 
-  private translate(message: SDKMessage): ProviderEvent[] {
+  private translate(message: SDKMessage, viaProxy: boolean): ProviderEvent[] {
     switch (message.type) {
       case "system":
         if (message.subtype === "init") {
-          // "none" means a claude.ai plan login; anything else is an API key that bills per token.
-          if (message.apiKeySource && message.apiKeySource !== "none") {
+          // "none" means a claude.ai plan login; anything else is a key. Keys are only allowed when Lati itself
+          // pointed Claude Code at the user's proxy (the shell's own keys and endpoints are stripped at startup).
+          if (message.apiKeySource && message.apiKeySource !== "none" && !viaProxy) {
             return [
               {
                 type: "error",

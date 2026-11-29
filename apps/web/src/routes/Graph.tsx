@@ -1,260 +1,368 @@
-import dagre from "@dagrejs/dagre";
-import type { ClaimStatus, GraphView, ServerEvent } from "@lati/contracts";
+import type { ServerEvent } from "@lati/contracts";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import {
-  Background,
-  BackgroundVariant,
-  Controls,
-  Handle,
-  MarkerType,
-  Position,
-  ReactFlow,
-  ReactFlowProvider,
-  useReactFlow,
-  type Edge,
-  type Node,
-  type NodeProps,
-} from "@xyflow/react";
-import { Network, Search, Target, X } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeftRight, ChevronRight, Network, Search, Target, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ClaimPanel } from "../components/ClaimPanel.tsx";
-import { cx, STATUS_LABEL } from "../lib/format.ts";
+import { FILTERS, IslandMap, matchesFilter, topicColor, type MapFilter } from "../components/IslandMap.tsx";
+import { cx } from "../lib/format.ts";
 import { useRpc } from "../lib/rpc.ts";
 
-const NODE_W = 220;
-const NODE_H = 64;
+type GraphSearch = { goal?: string; topic?: string; claim?: string };
 
-type ClaimNodeData = { name: string; statement: string; status: ClaimStatus; target: boolean; dim: boolean };
-
-const STATUS_DOT: Record<ClaimStatus, string> = {
-  known: "bg-known",
-  unknown: "bg-transparent border border-ink-3",
-  parked: "bg-parked",
-  pending: "bg-accent/40 animate-pulse",
-};
-
-const ClaimNode = memo(function ClaimNode({ data, selected }: NodeProps<Node<ClaimNodeData>>) {
-  return (
-    <div
-      className={cx(
-        "w-[220px] rounded-xl border bg-surface px-3 py-2 shadow-[0_1px_2px_rgb(0_0_0/0.05)] transition",
-        selected ? "border-accent ring-2 ring-accent/25" : data.target ? "border-accent/50" : "border-line",
-        data.status === "pending" && "border-dashed opacity-70",
-        data.dim && "opacity-35",
-      )}
-      title={data.statement}
-    >
-      <Handle type="target" position={Position.Bottom} className="!size-1.5 !border-0 !bg-line-strong" />
-      <div className="flex items-center gap-2">
-        <span className={cx("size-2 shrink-0 rounded-full", STATUS_DOT[data.status])} />
-        <span className="truncate text-[12.5px] font-medium text-ink">{data.name}</span>
-        {data.target && <Target size={12} className="ml-auto shrink-0 text-accent" />}
-      </div>
-      <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-ink-2">{data.statement}</p>
-      <Handle type="source" position={Position.Top} className="!size-1.5 !border-0 !bg-line-strong" />
-    </div>
-  );
-});
-
-const nodeTypes = { claim: ClaimNode };
-
-/** Layered layout: foundations at the bottom, the ideas resting on them above. */
-/** Dagre positions, computed once per graph. */
-function positions(view: GraphView): Map<string, { x: number; y: number }> {
-  const g = new dagre.graphlib.Graph();
-  g.setGraph({ rankdir: "BT", nodesep: 36, ranksep: 90, edgesep: 24, marginx: 40, marginy: 40, ranker: "tight-tree" });
-  g.setDefaultEdgeLabel(() => ({}));
-  for (const n of view.nodes) g.setNode(n.id, { width: NODE_W, height: NODE_H });
-  for (const e of view.edges) g.setEdge(e.premiseId, e.claimId);
-  dagre.layout(g);
-  return new Map(view.nodes.map((n) => [n.id, g.node(n.id) ?? { x: 0, y: 0 }]));
-}
-
-/** Nodes and edges styled for the current search and selection. */
-function layout(view: GraphView, pos: Map<string, { x: number; y: number }>, query: string, selected: string | null): { nodes: Node<ClaimNodeData>[]; edges: Edge[] } {
-  const q = query.trim().toLowerCase();
-  const nodes: Node<ClaimNodeData>[] = view.nodes.map((n) => {
-    const p = pos.get(n.id);
-    const match = !q || n.name.toLowerCase().includes(q) || n.statement.toLowerCase().includes(q);
-    return {
-      id: n.id,
-      type: "claim",
-      // Known size up front, so fitView frames every node before measurement.
-      width: NODE_W,
-      height: NODE_H,
-      position: { x: (p?.x ?? 0) - NODE_W / 2, y: (p?.y ?? 0) - NODE_H / 2 },
-      data: { name: n.name, statement: n.statement, status: n.status, target: n.target, dim: !match },
-    };
-  });
-  const edges: Edge[] = view.edges.map((e) => {
-    // Edges touching the selected claim stand out; the rest recede.
-    const linked = selected !== null && (e.premiseId === selected || e.claimId === selected);
-    const dim = selected !== null && !linked;
-    return {
-    id: e.id,
-    // Arrows run up from the premise (below) into the claim resting on it.
-    source: e.premiseId,
-    target: e.claimId,
-    sourceHandle: null,
-    targetHandle: null,
-    type: "default",
-    animated: e.pending,
-    zIndex: linked ? 1 : 0,
-    markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, ...(linked ? { color: "var(--color-accent)" } : {}) },
-    style: {
-      ...(e.pending ? { strokeDasharray: "4 4" } : {}),
-      ...(linked ? { stroke: "var(--color-accent)", strokeWidth: 1.75 } : {}),
-      ...(dim ? { opacity: 0.5 } : {}),
-    },
-  };
-  });
-  return { nodes, edges };
-}
-
-type GraphSearch = { goal?: string; claim?: string };
+/** Width of the claim panel, which floats over the map's right edge. */
+const PANEL_W = 320;
 
 const refresh = (e: ServerEvent) => e.type === "graph.changed" || e.type === "chats.changed";
 
 export function GraphPage() {
-  return (
-    <ReactFlowProvider>
-      <GraphInner />
-    </ReactFlowProvider>
-  );
-}
-
-function GraphInner() {
   const search = useSearch({ from: "/graph" });
   const navigate = useNavigate({ from: "/graph" });
   const goalId = search.goal ?? null;
   const selected = search.claim ?? null;
-  const { data } = useRpc("graph.get", { goalId }, refresh);
-  const { data: boot } = useRpc("app.bootstrap", {}, refresh);
-  const [query, setQuery] = useState("");
-  const flow = useReactFlow();
-
-  const goals = (boot?.chats ?? []).filter((c) => c.kind === "goal" && c.goalId);
-  const pos = useMemo(() => (data ? positions(data) : new Map<string, { x: number; y: number }>()), [data]);
-  const { nodes, edges } = useMemo(() => (data ? layout(data, pos, query, selected) : { nodes: [], edges: [] }), [data, pos, query, selected]);
-  const shown = useMemo(() => nodes.map((n) => ({ ...n, selected: n.id === selected })), [nodes, selected]);
-
-  const small = (data?.nodes.length ?? 0) < 40;
-  const canvas = useRef<HTMLDivElement>(null);
+  // Past the size cap, ask the server to keep the open claim in the map (only when it's missing).
+  const [keepId, setKeepId] = useState<string | null>(null);
+  const { data: fresh } = useRpc("graph.get", { goalId, claimId: keepId }, refresh);
+  // Keep showing the last graph while a new one loads, so the map (and its camera) stays put.
+  const last = useRef(fresh);
+  if (fresh) last.current = fresh;
+  const data = fresh ?? last.current;
+  // Pin only a claim that's open and missing; release it once it's closed or already drawn.
   useEffect(() => {
-    if (nodes.length === 0) return;
-    const fit = () => void flow.fitView({ padding: "6%", maxZoom: 1.1, minZoom: small ? 0.55 : 0.05, duration: 200 });
-    const t = setTimeout(fit, 60);
-    // Refit when the canvas changes size (the claim panel opening, window resizes).
-    let pending: ReturnType<typeof setTimeout> | undefined;
-    const ro = new ResizeObserver(() => {
-      clearTimeout(pending);
-      pending = setTimeout(fit, 120);
-    });
-    if (canvas.current) ro.observe(canvas.current);
-    return () => {
-      clearTimeout(t);
-      clearTimeout(pending);
-      ro.disconnect();
-    };
-    // Refit when the claim panel opens or closes, since it changes the canvas width.
-  }, [goalId, data?.nodes.length, flow, nodes.length, Boolean(selected)]);
+    if (!data) return;
+    const missing = data.truncated && selected !== null && !data.nodes.some((n) => n.id === selected);
+    setKeepId((cur) => (missing ? selected : cur !== null && cur === selected ? cur : null));
+  }, [selected, data]);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<MapFilter>("all");
+  const [crossLinks, setCrossLinks] = useState(false);
+  const searchBox = useRef<HTMLInputElement>(null);
+  const toolbar = useRef<HTMLDivElement>(null);
+  const chips = useRef<HTMLDivElement>(null);
+  const [chipFade, setChipFade] = useState({ left: false, right: false });
+  const updateChipFade = () => {
+    const el = chips.current;
+    if (!el) return;
+    setChipFade({ left: el.scrollLeft > 6, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 6 });
+  };
+  const chipMask =
+    chipFade.left || chipFade.right
+      ? `linear-gradient(to right, ${chipFade.left ? "transparent, black 28px" : "black"}, ${chipFade.right ? "black calc(100% - 28px), transparent" : "black"})`
+      : undefined;
+  const [toolbarH, setToolbarH] = useState(44);
+  const hasMap = Boolean(data && data.nodes.length > 0);
+  // Measured before paint, so the first fit already knows how tall a wrapped toolbar is.
+  useLayoutEffect(() => {
+    const el = toolbar.current;
+    if (!el) return;
+    setToolbarH(el.offsetHeight);
+    const ro = new ResizeObserver(() => setToolbarH(el.offsetHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hasMap]);
 
-  const focusFirstMatch = () => {
-    const match = nodes.find((n) => !n.data.dim);
-    if (match && query.trim()) {
-      void flow.setCenter(match.position.x + NODE_W / 2, match.position.y + NODE_H / 2, { zoom: 1.1, duration: 300 });
-      void navigate({ search: (s: GraphSearch) => ({ ...s, claim: match.id }) });
+  // Keep the active topic chip in view, and the fade honest, as focus and width change.
+  useEffect(() => {
+    const el = chips.current;
+    if (!el) return;
+    el.querySelector<HTMLElement>("[aria-pressed='true']")?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    updateChipFade();
+    const ro = new ResizeObserver(updateChipFade);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [search.topic, goalId, data?.focusTopicId, data?.topics.length, data !== undefined]);
+
+  // A goal link (from a goal's plan) opens that goal's island once, by writing it into the URL.
+  // After that the user's choice wins, so "All" really shows all.
+  // Past the size cap a topic can have no drawn claims: it counts in totals but gets no chip or island.
+  const drawnTopics = useMemo(() => new Set((data?.nodes ?? []).map((n) => n.topicId)), [data]);
+  // A topic in the URL that isn't drawn (trimmed, or gone after a change) means the overview, everywhere.
+  const focus = search.topic && (!data || drawnTopics.has(search.topic)) ? search.topic : null;
+  const openedGoal = useRef<string | null>(null);
+  useEffect(() => {
+    if (!goalId) {
+      openedGoal.current = null;
+      return;
     }
+    // Wait for this goal's own response, not the previous graph still on screen.
+    if (!fresh || fresh.goal?.id !== goalId || openedGoal.current === goalId) return;
+    openedGoal.current = goalId;
+    const topic = fresh.focusTopicId;
+    if (!search.topic && topic) void navigate({ search: (s: GraphSearch) => ({ ...s, topic }), replace: true });
+  }, [goalId, fresh]);
+  const focusTopic = data?.topics.find((t) => t.id === focus) ?? null;
+
+  const go = (patch: Partial<GraphSearch>) =>
+    void navigate({
+      search: (s: GraphSearch) => {
+        const next: GraphSearch = { ...s, ...patch };
+        if (patch.topic === undefined && "topic" in patch) delete next.topic;
+        if (patch.claim === undefined && "claim" in patch) delete next.claim;
+        if (patch.goal === undefined && "goal" in patch) delete next.goal;
+        return next;
+      },
+    });
+  const topicOfClaim = (id: string | null) => (id ? (data?.nodes.find((n) => n.id === id)?.topicId ?? null) : null);
+  // Switching island drops a selection that lives elsewhere, so the camera lands where you asked.
+  const setFocus = (topicId: string | null) =>
+    go(topicId !== null && selected && topicOfClaim(selected) !== topicId ? { topic: topicId, claim: undefined } : { topic: topicId ?? undefined });
+  // Selecting a claim in another island while zoomed in follows it there.
+  const setSelected = (claimId: string | null) => {
+    const t = topicOfClaim(claimId);
+    go(claimId && focus && t && t !== focus ? { claim: claimId, topic: t } : { claim: claimId ?? undefined });
   };
 
-  const counts = useMemo(() => {
-    const c = { known: 0, unknown: 0, parked: 0, pending: 0 } as Record<ClaimStatus, number>;
-    for (const n of data?.nodes ?? []) c[n.status]++;
-    return c;
-  }, [data]);
+  // A claim the server just added past the cap lives in another island: follow it there.
+  useEffect(() => {
+    if (!selected || keepId !== selected || !focus) return;
+    const t = topicOfClaim(selected);
+    if (t && t !== focus) go({ topic: t });
+  }, [data, keepId]);
+
+  // One result set for the count, Enter and the map: search within the active filter.
+  const matches = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q || !data) return [];
+    return data.nodes.filter((n) => matchesFilter(n, filter) && (n.name.toLowerCase().includes(q) || n.statement.toLowerCase().includes(q)));
+  }, [query, data, filter]);
+  const [matchIndex, setMatchIndex] = useState(-1);
+  useEffect(() => setMatchIndex(-1), [query, filter]);
+  // A refresh can shrink the result set; never point past its end.
+  useEffect(() => setMatchIndex((i) => (i >= matches.length ? matches.length - 1 : i)), [matches.length]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "f") {
+        e.preventDefault();
+        searchBox.current?.focus();
+        searchBox.current?.select();
+        return;
+      }
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const typing = document.activeElement instanceof HTMLInputElement;
+      if (typing && query) return setQuery("");
+      if (typing) return searchBox.current?.blur();
+      if (selected) setSelected(null);
+      else if (focus) setFocus(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // Enter steps through the matches, ⇧Enter steps back.
+  const jumpToMatch = (back: boolean) => {
+    if (matches.length === 0) return;
+    const i = matchIndex < 0 ? (back ? matches.length - 1 : 0) : (matchIndex + (back ? -1 : 1) + matches.length) % matches.length;
+    setMatchIndex(i);
+    setSelected(matches[i]!.id);
+  };
+
+  // Counts follow the island you're in.
+  const totals = useMemo(() => {
+    const t = { known: 0, due: 0, parked: 0, toLearn: 0 };
+    for (const x of data?.topics ?? []) {
+      if (focus && x.id !== focus) continue;
+      t.known += x.known;
+      t.due += x.due;
+      t.parked += x.parked;
+      t.toLearn += x.claims - x.known - x.parked;
+    }
+    return t;
+  }, [data, focus]);
+
+  const empty = data && data.nodes.length === 0;
 
   return (
     <div className="flex h-full min-h-0">
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="drag flex h-[52px] shrink-0 items-center gap-3 border-b border-line/70 px-5">
-          <h1 className="text-[13.5px] font-medium text-ink">Knowledge graph</h1>
-          <select
-            value={goalId ?? ""}
-            onChange={(e) => void navigate({ search: e.target.value ? { goal: e.target.value } : {} })}
-            className="no-drag rounded-md border border-line bg-surface px-2 py-1 text-[12.5px] text-ink-2 outline-none"
-          >
-            <option value="">Everything</option>
-            {goals.map((g) => (
-              <option key={g.id} value={g.goalId!}>
-                {g.title}
-              </option>
-            ))}
-          </select>
-          <div className="no-drag relative ml-auto w-64">
+        <header className="drag flex h-[52px] shrink-0 items-center gap-2 border-b border-line/70 px-5">
+          <nav className="no-drag flex min-w-0 items-center gap-1 text-[13.5px]">
+            <button
+              type="button"
+              onClick={() => setFocus(null)}
+              className={cx("shrink-0 rounded-md px-1.5 py-0.5 font-medium", focusTopic ? "text-ink-2 hover:bg-ink/5 hover:text-ink" : "cursor-default text-ink")}
+            >
+              Knowledge map
+            </button>
+            {focusTopic && (
+              <>
+                <ChevronRight size={13} className="shrink-0 text-ink-3" />
+                <span className="flex min-w-0 items-center gap-1.5 px-1 font-medium text-ink">
+                  <span className="size-2 shrink-0 rounded-full" style={{ background: topicColor(data!.topics, focusTopic.id) }} />
+                  <span className="truncate">{focusTopic.name}</span>
+                </span>
+              </>
+            )}
+          </nav>
+          {data && !empty && (
+            <span className="hidden shrink-0 text-[12px] text-ink-3 tabular-nums lg:inline">
+              {focusTopic ? (
+                <>
+                  {focusTopic.known}/{focusTopic.claims} known
+                </>
+              ) : (
+                <>
+                  {totals.known}/{data.totalClaims} known · {data.topics.length} {data.topics.length === 1 ? "topic" : "topics"}
+                </>
+              )}
+            </span>
+          )}
+          <div className="no-drag relative ml-auto w-56 shrink-0">
             <Search size={13} className="absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-3" />
             <input
+              ref={searchBox}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && focusFirstMatch()}
+              onKeyDown={(e) => e.key === "Enter" && jumpToMatch(e.shiftKey)}
               placeholder="Find an idea…"
-              className="w-full rounded-md border border-line bg-surface py-1 pr-7 pl-7 text-[12.5px] outline-none placeholder:text-ink-3 focus:border-line-strong"
+              aria-label="Find an idea"
+              className={cx("w-full rounded-md border border-line bg-surface py-1 pl-7 text-[12.5px] outline-none placeholder:text-ink-3 focus:border-line-strong", query ? "pr-16" : "pr-9")}
             />
-            {query && (
-              <button type="button" onClick={() => setQuery("")} className="absolute top-1/2 right-2 -translate-y-1/2 text-ink-3 hover:text-ink">
-                <X size={12} />
-              </button>
+            {query ? (
+              <span className="absolute top-1/2 right-2 flex -translate-y-1/2 items-center gap-1.5">
+                <span className="text-[11px] text-ink-3 tabular-nums">{matchIndex >= 0 ? `${matchIndex + 1}/${matches.length}` : matches.length}</span>
+                <button type="button" onClick={() => setQuery("")} className="text-ink-3 hover:text-ink" aria-label="Clear search">
+                  <X size={12} />
+                </button>
+              </span>
+            ) : (
+              <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 font-sans text-[10.5px] text-ink-3">⌘F</kbd>
             )}
           </div>
         </header>
 
-        <div ref={canvas} className="relative min-h-0 flex-1">
-          {data && data.nodes.length === 0 ? (
+        <div className="relative min-h-0 flex-1">
+          {empty ? (
             <div className="grid h-full place-items-center text-center">
               <div>
                 <Network size={22} className="mx-auto text-ink-3" />
-                <p className="mt-3 text-[14px] text-ink-2">{goalId ? "This goal has no claims yet." : "Your graph is empty."}</p>
+                <p className="mt-3 text-[14px] text-ink-2">Your map is empty.</p>
                 <p className="mt-1 text-[12.5px] text-ink-3">Start a goal, or import your LearnHarness graph in Settings.</p>
               </div>
             </div>
-          ) : (
-            <ReactFlow
-              nodes={shown}
-              edges={edges}
-              nodeTypes={nodeTypes}
-              fitView
-              fitViewOptions={{ padding: "6%", maxZoom: 1.1 }}
-              nodesDraggable={false}
-              nodesConnectable={false}
-              edgesFocusable={false}
-              minZoom={0.05}
-              maxZoom={2}
-              onNodeClick={(_, n) => void navigate({ search: (s: GraphSearch) => ({ ...s, claim: n.id }) })}
-              onPaneClick={() => void navigate({ search: (s: GraphSearch) => (s.goal ? { goal: s.goal } : {}) })}
-              proOptions={{ hideAttribution: true }}
-            >
-              <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--color-line-strong)" />
-              <Controls showInteractive={false} position="bottom-left" />
-            </ReactFlow>
-          )}
-
-          {data && data.nodes.length > 0 && (
-            <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap gap-1.5">
-              {(["known", "unknown", "parked"] as const).map((s) => (
-                <span key={s} className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface/90 px-2.5 py-1 text-[11.5px] text-ink-2 backdrop-blur">
-                  <span className={cx("size-2 rounded-full", STATUS_DOT[s])} />
-                  {STATUS_LABEL[s]} <span className="text-ink-3 tabular-nums">{counts[s]}</span>
-                </span>
-              ))}
-              {data.truncated && (
-                <span className="rounded-full border border-line bg-surface/90 px-2.5 py-1 text-[11.5px] text-ink-3">
-                  Showing the {data.nodes.length} most connected of {data.totalClaims}
-                </span>
+          ) : data ? (
+            <>
+              <IslandMap
+                view={data}
+                focus={focus}
+                selected={selected}
+                query={query}
+                filter={filter}
+                crossLinks={crossLinks}
+                onFocus={setFocus}
+                onSelect={setSelected}
+                onCrossLinks={setCrossLinks}
+                goalLinked={goalId !== null && data.goal?.id === goalId}
+                insetTop={toolbarH + 20 + (data.truncated ? 32 : 0)}
+                insetRight={selected ? PANEL_W + 12 : 0}
+              />
+              <div ref={toolbar} className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-start justify-between gap-2">
+                {/* Topic switcher: jump between islands without backing out. */}
+                <div
+                  ref={chips}
+                  onScroll={updateChipFade}
+                  className="pointer-events-auto flex max-w-full min-w-0 [scrollbar-width:none] gap-1 overflow-x-auto rounded-lg border border-line bg-surface/85 p-1 backdrop-blur"
+                  // Fade the edges that have more chips beyond them, so the row reads as scrollable.
+                  style={{ maskImage: chipMask, WebkitMaskImage: chipMask }}
+                >
+                  <TopicChip label="All" active={!focus} onClick={() => setFocus(null)} />
+                  {data.topics.filter((t) => drawnTopics.has(t.id)).map((t) => (
+                    <TopicChip
+                      key={t.id}
+                      label={t.name}
+                      color={topicColor(data.topics, t.id)}
+                      progress={t.claims ? t.known / t.claims : 0}
+                      active={focus === t.id}
+                      onClick={() => setFocus(focus === t.id ? null : t.id)}
+                    />
+                  ))}
+                </div>
+                <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+                  {data.goal && goalId === data.goal.id && (
+                    // Opened from a goal's plan: say so, and offer a way out.
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent-soft px-2.5 py-1.5 text-[12px] text-ink">
+                      <Target size={12} className="text-accent" />
+                      <span className="max-w-[180px] truncate">{data.goal.title}</span>
+                      <span className="text-ink-3 tabular-nums">
+                        {data.goal.claims} {data.goal.claims === 1 ? "idea" : "ideas"}
+                      </span>
+                      <button type="button" onClick={() => go({ goal: undefined })} className="-mr-1 rounded p-0.5 text-ink-3 hover:text-ink" aria-label="Stop highlighting this goal" title="Stop highlighting this goal">
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  <div className="flex rounded-lg border border-line bg-surface/85 p-1 backdrop-blur" role="radiogroup" aria-label="Show">
+                    {FILTERS.map((f) => {
+                      const n = f.id === "due" ? totals.due : f.id === "parked" ? totals.parked : f.id === "unchecked" ? totals.toLearn : null;
+                      if (n === 0 && filter !== f.id) return null;
+                      return (
+                        <button
+                          key={f.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={filter === f.id}
+                          onClick={() => setFilter(f.id)}
+                          className={cx("rounded-md px-2 py-0.5 text-[12px] whitespace-nowrap transition", filter === f.id ? "bg-raised text-ink shadow-sm" : "text-ink-3 hover:text-ink")}
+                        >
+                          {f.label}
+                          {n ? <span className="ml-1 text-ink-3 tabular-nums">{n}</span> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    aria-pressed={crossLinks}
+                    onClick={() => setCrossLinks(!crossLinks)}
+                    className={cx(
+                      "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] whitespace-nowrap backdrop-blur transition",
+                      crossLinks ? "border-accent/50 bg-accent-soft text-ink" : "border-line bg-surface/85 text-ink-3 hover:text-ink",
+                    )}
+                    title="Show every link between topics"
+                  >
+                    <ArrowLeftRight size={12} />
+                    Cross-links
+                  </button>
+                </div>
+              </div>
+              {selected && (
+                // Below the toolbar, so opening it never reflows the toolbar or moves the map.
+                <div className="absolute right-3 bottom-3 z-20" style={{ width: PANEL_W, top: toolbarH + 18 }}>
+                  <ClaimPanel overlay claimId={selected} onClose={() => setSelected(null)} onSelect={(id) => setSelected(id)} />
+                </div>
               )}
-            </div>
-          )}
+              {data.truncated && (
+                <p
+                  className="pointer-events-none absolute -translate-x-1/2 rounded-full border border-line bg-surface/90 px-2.5 py-1 text-[11.5px] whitespace-nowrap text-ink-3"
+                  style={{ top: toolbarH + 18, left: `calc((100% - ${selected ? PANEL_W + 12 : 0}px) / 2)` }}
+                >
+                  Showing the {data.nodes.length} most connected of {data.totalClaims} ideas
+                </p>
+              )}
+            </>
+          ) : null}
         </div>
       </div>
-      {selected && <ClaimPanel claimId={selected} onClose={() => void navigate({ search: (s: GraphSearch) => (s.goal ? { goal: s.goal } : {}) })} onSelect={(id) => void navigate({ search: (s: GraphSearch) => ({ ...s, claim: id }) })} />}
+
     </div>
+  );
+}
+
+function TopicChip({ label, color, progress, active, onClick }: { label: string; color?: string; progress?: number; active: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className={cx("relative flex max-w-[190px] shrink-0 items-center gap-1.5 overflow-hidden rounded-md px-2 py-0.5 text-[12px] whitespace-nowrap transition", active ? "bg-raised text-ink shadow-sm" : "text-ink-3 hover:text-ink")}
+      title={label}
+    >
+      {color && <span className="size-2 shrink-0 rounded-full" style={{ background: color }} />}
+      <span className="truncate">{label}</span>
+      {color && progress !== undefined && (
+        <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-line">
+          <span className="block h-full rounded-full" style={{ width: `${Math.round(progress * 100)}%`, background: color }} />
+        </span>
+      )}
+    </button>
   );
 }

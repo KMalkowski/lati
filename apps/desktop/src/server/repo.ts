@@ -24,6 +24,10 @@ import { newId, nowIso, PENDING_TABLES, transaction, type Db } from "./db.ts";
 type Row = Record<string, unknown>;
 
 const str = (v: unknown): string => v as string;
+/** Labels the LearnHarness importer gives sessions it couldn't find a title for. */
+export const UNTITLED_SESSION = "LearnHarness session";
+export const UNTITLED_NOTES = "Imported notes";
+const UNTITLED_SESSIONS = new Set([UNTITLED_SESSION, UNTITLED_NOTES]);
 const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 
 function toClaim(r: Row): Claim {
@@ -406,6 +410,47 @@ export class Repo {
          ON CONFLICT (claim_id) DO UPDATE SET step = excluded.step, due_at = excluded.due_at, updated_at = excluded.updated_at`,
       )
       .run(claimId, step, dueAt, now, now);
+  }
+
+  /** Claims whose review is due by `now`. */
+  dueSet(now: string): Set<string> {
+    return new Set(
+      (this.db.prepare("SELECT claim_id FROM schedule WHERE due_at <= ?").all(now) as Row[]).map((r) => str(r.claim_id)),
+    );
+  }
+
+  /** Goals and LearnHarness sessions, with the claims each brought in: the graph's topics. */
+  topicMemberships(): {
+    topics: { key: string; name: string; kind: "goal" | "session"; createdAt: string }[];
+    memberships: { claimId: string; topicKey: string; at: string }[];
+  } {
+    const goals = this.db.prepare("SELECT id, title, created_at FROM goals").all() as Row[];
+    const goalRows = this.db.prepare("SELECT goal_id, claim_id, created_at FROM goal_claims").all() as Row[];
+    const sessionRows = this.db
+      .prepare("SELECT claim_id, ref, label, created_at FROM claim_sources WHERE kind IN ('lh_session', 'lh_notes')")
+      .all() as Row[];
+    // Sessions with the same title are one topic. Untitled ones (the importer's fallback labels) stay apart.
+    const keyOf = (r: Row) => (UNTITLED_SESSIONS.has(str(r.label)) ? `s:${str(r.label)}#${str(r.ref)}` : `s:${str(r.label)}`);
+    const sessions = new Map<string, { name: string; at: string }>();
+    for (const r of sessionRows) {
+      const k = keyOf(r);
+      const cur = sessions.get(k);
+      if (!cur || str(r.created_at) < cur.at) sessions.set(k, { name: str(r.label), at: str(r.created_at) });
+    }
+    return {
+      topics: [
+        ...goals.map((g) => ({ key: `g:${str(g.id)}`, name: str(g.title), kind: "goal" as const, createdAt: str(g.created_at) })),
+        ...[...sessions].map(([key, v]) => ({ key, name: v.name, kind: "session" as const, createdAt: v.at })),
+      ],
+      memberships: [
+        ...goalRows.map((r) => ({ claimId: str(r.claim_id), topicKey: `g:${str(r.goal_id)}`, at: str(r.created_at) })),
+        ...sessionRows.map((r) => ({ claimId: str(r.claim_id), topicKey: keyOf(r), at: str(r.created_at) })),
+      ],
+    };
+  }
+
+  goalIds(): string[] {
+    return (this.db.prepare("SELECT id FROM goals").all() as Row[]).map((r) => str(r.id));
   }
 
   dueClaims(now: string, limit: number): string[] {

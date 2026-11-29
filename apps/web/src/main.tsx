@@ -50,8 +50,9 @@ const routeTree = rootRoute.addChildren([
     getParentRoute: () => rootRoute,
     path: "/graph",
     component: GraphPage,
-    validateSearch: (s: Record<string, unknown>): { goal?: string; claim?: string } => ({
+    validateSearch: (s: Record<string, unknown>): { goal?: string; topic?: string; claim?: string } => ({
       ...(typeof s.goal === "string" ? { goal: s.goal } : {}),
+      ...(typeof s.topic === "string" ? { topic: s.topic } : {}),
       ...(typeof s.claim === "string" ? { claim: s.claim } : {}),
     }),
   }),

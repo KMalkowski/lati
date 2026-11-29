@@ -1,6 +1,5 @@
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
-@import "@xyflow/react/dist/style.css";
 
 /* Light and dark follow macOS. Colors are tokens so components stay theme-free. */
 @theme {
@@ -27,6 +26,7 @@
   --color-warn: #b45309;
   --color-warn-soft: #fdf3e5;
   --color-edge: #b9b7af;
+
 }
 
 @media (prefers-color-scheme: dark) {
@@ -51,6 +51,36 @@
     --color-warn: #f0a050;
     --color-warn-soft: #33261a;
     --color-edge: #6b6a64;
+  }
+}
+
+/* Graph topics: one hue per learning path, tuned for both themes. Plain vars, since only inline styles use them. */
+:root {
+  --color-topic-0: #1f9e8c;
+  --color-topic-1: #5468e0;
+  --color-topic-2: #d0577f;
+  --color-topic-3: #c28a1e;
+  --color-topic-4: #2f8fd0;
+  --color-topic-5: #8a5fd6;
+  --color-topic-6: #5f9a2e;
+  --color-topic-7: #d9683f;
+  --color-topic-x: #8a8983;
+  --color-map-due: #e0861b;
+  --map-edge-opacity: 0.6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-topic-0: #4fc6b2;
+    --color-topic-1: #93a0ff;
+    --color-topic-2: #e892b8;
+    --color-topic-3: #e6b35e;
+    --color-topic-4: #6cb8ec;
+    --color-topic-5: #b79cf5;
+    --color-topic-6: #9ccc6b;
+    --color-topic-7: #f0956e;
+    --color-topic-x: #9d9c96;
+    --color-map-due: #f0a050;
+    --map-edge-opacity: 0.42;
   }
 }
 
@@ -271,4 +301,24 @@ input {
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid var(--color-line);
+}
+
+/* Knowledge map */
+.map-canvas {
+  background: radial-gradient(120% 90% at 50% 45%, var(--color-canvas) 0%, var(--color-sunken) 100%);
+}
+.map-label {
+  paint-order: stroke;
+  stroke: var(--color-canvas);
+  stroke-width: 4.5px;
+  stroke-linejoin: round;
+}
+@keyframes map-pulse {
+  50% { opacity: 0.35; }
+}
+.map-pending {
+  animation: map-pulse 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .map-pending { animation: none; }
 }

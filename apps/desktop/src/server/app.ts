@@ -187,7 +187,7 @@ export class LatiApp {
         return { ok: true };
       }
       case "graph.get":
-        return graphView(repo, (input as RpcInput<"graph.get">).goalId);
+        return graphView(repo, (input as RpcInput<"graph.get">).goalId, (input as RpcInput<"graph.get">).claimId ?? null);
       case "graph.claim":
         return claimDetail(repo, (input as RpcInput<"graph.claim">).claimId);
       case "graph.search":

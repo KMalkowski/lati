@@ -8,10 +8,8 @@
     "typecheck": "tsc -p ."
   },
   "dependencies": {
-    "@dagrejs/dagre": "^3.1.4",
     "@lati/contracts": "workspace:*",
     "@tanstack/react-router": "^1.170.46",
-    "@xyflow/react": "^13.0.3",
     "dompurify": "^3.5.0",
     "katex": "^0.19.1",
     "lucide-react": "^1.82.0",

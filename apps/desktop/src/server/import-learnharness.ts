@@ -3,7 +3,7 @@ import path from "node:path";
 import type { ImportResult } from "@lati/contracts";
 import { normalizeStatement, parseLhGraph } from "@lati/learning-core";
 import { transaction } from "./db.ts";
-import { BusyEdgeError, LoopError, type Repo } from "./repo.ts";
+import { BusyEdgeError, LoopError, UNTITLED_NOTES, UNTITLED_SESSION, type Repo } from "./repo.ts";
 
 /**
  * Imports a LearnHarness data folder into the graph. Accepts the data folder
@@ -95,7 +95,7 @@ export async function importLearnHarness(repo: Repo, input: string): Promise<Imp
       idMap.set(node.id, claimId);
       for (const p of node.provenance) {
         const isNotes = p.chatId.startsWith("src_");
-        const label = bundle.sessionTitles[p.chatId] ?? (isNotes ? "Imported notes" : "LearnHarness session");
+        const label = bundle.sessionTitles[p.chatId] ?? (isNotes ? UNTITLED_NOTES : UNTITLED_SESSION);
         repo.addSource(claimId, isNotes ? "lh_notes" : "lh_session", p.chatId, label, null);
         sessions.add(p.chatId);
       }

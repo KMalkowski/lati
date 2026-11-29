@@ -49,6 +49,8 @@ packages/providers      Provider interface + the Claude Code adapter (Claude Age
 - Imported claims count as *taught*, not verified.
 - Multi-premise chains become one edge per premise.
 
+**Knowledge map.** Each learning path is an island: a LearnHarness session or a Lati goal. A claim lives in the first topic that brought it in. A goal that mostly builds on an earlier topic joins that island instead of starting its own. Inside an island, claims grow outward as a radial skill tree, with foundations by the core and the claims built on them on rings further out. Claims with no links sit on an outer orbit. Links between topics are bundled into one "N links" bridge per pair; the Cross-links toggle draws each one. The layout (`apps/web/src/lib/islands.ts`) is pure and deterministic, and is tested.
+
 ## Where this foundation differs from the spec
 
 These are deliberate, to keep the first version small:

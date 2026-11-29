@@ -15,11 +15,21 @@ const EVIDENCE_LABEL: Record<EvidenceType, string> = {
 
 const refresh = (e: ServerEvent) => e.type === "graph.changed";
 
-export function ClaimPanel({ claimId, onClose, onSelect }: { claimId: string; onClose: () => void; onSelect: (id: string) => void }) {
+/** A statement that only repeats the name adds nothing. */
+const sameText = (a: string, b: string) => a.trim().replace(/[.!]$/, "").toLowerCase() === b.trim().replace(/[.!]$/, "").toLowerCase();
+
+/** `overlay`: a floating card over the map instead of a docked column. */
+export function ClaimPanel({ claimId, onClose, onSelect, overlay = false }: { claimId: string; onClose: () => void; onSelect: (id: string) => void; overlay?: boolean }) {
   const { data, error } = useRpc("graph.claim", { claimId }, refresh);
   return (
-    <aside className="flex w-[340px] shrink-0 flex-col border-l border-line bg-surface/50">
-      <div className="drag flex h-[52px] shrink-0 items-center justify-end px-3">
+    <aside
+      className={cx(
+        "flex flex-col",
+        overlay ? "h-full w-full overflow-hidden rounded-xl border border-line-strong bg-surface/95 shadow-[0_16px_40px_rgb(0_0_0/0.28)] backdrop-blur" : "w-[340px] shrink-0 border-l border-line bg-surface/50",
+      )}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <div className={cx("flex shrink-0 items-center justify-end px-3", overlay ? "h-10" : "drag h-[52px]")}>
         <button type="button" onClick={onClose} className="no-drag grid size-7 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink" title="Close">
           <X size={15} />
         </button>
@@ -37,7 +47,7 @@ export function ClaimPanel({ claimId, onClose, onSelect }: { claimId: string; on
               {STATUS_LABEL[data.status]}
             </span>
             <h2 className="mt-2 text-[17px] font-semibold tracking-tight text-ink">{data.claim.name}</h2>
-            <p className="selectable mt-1.5 text-[13.5px] leading-relaxed text-ink">{data.claim.statement}</p>
+            {!sameText(data.claim.statement, data.claim.name) && <p className="selectable mt-1.5 text-[13.5px] leading-relaxed text-ink">{data.claim.statement}</p>}
             {data.claim.aliases.length > 0 && (
               <p className="selectable mt-2 text-[12px] text-ink-3">Also said as: {data.claim.aliases.slice(0, 4).join(" · ")}</p>
             )}
@@ -112,7 +122,7 @@ function Links(props: { title: string; icon: React.ReactNode; claims: Claim[]; o
                 className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-left transition hover:border-line-strong"
               >
                 <div className="text-[12.5px] font-medium text-ink">{c.name}</div>
-                <div className="line-clamp-2 text-[11.5px] text-ink-2">{c.statement}</div>
+                {!sameText(c.statement, c.name) && <div className="line-clamp-2 text-[11.5px] text-ink-2">{c.statement}</div>}
               </button>
             </li>
           ))}

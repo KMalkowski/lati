@@ -161,7 +161,9 @@ function hardenSessions(): void {
 }
 
 if (isPrimary) app.whenReady().then(async () => {
-  nativeTheme.themeSource = "system";
+  // Dev tool: LATI_THEME=dark|light forces a theme for screenshots. Not in packaged builds.
+  const theme = app.isPackaged ? undefined : process.env.LATI_THEME;
+  nativeTheme.themeSource = theme === "dark" || theme === "light" ? theme : "system";
   hardenSessions();
   buildMenu();
 

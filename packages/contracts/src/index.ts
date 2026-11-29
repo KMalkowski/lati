@@ -207,13 +207,40 @@ export interface GraphNodeView {
   name: string;
   statement: string;
   status: ClaimStatus;
+  /** Scheduled for review and due now (Practice's rule, known or not). */
+  due: boolean;
+  /** Links in the whole graph, including any to claims trimmed from this view by the size cap. */
+  links: number;
+  /** The island it is drawn in; null when no goal or session brought it in. */
+  topicId: string | null;
   inGoal: boolean;
   target: boolean;
 }
 
+/** A learning path: a goal or LearnHarness session, with any subtopics that joined it. */
+export interface GraphTopicView {
+  id: string;
+  name: string;
+  kind: "goal" | "session" | "other";
+  /** Names of the goals that joined this topic as subtopics. */
+  subtopics: string[];
+  claims: number;
+  known: number;
+  /** Due for review (Practice's rule: scheduled and due, known or not). */
+  due: number;
+  /** Known, and due for review. */
+  dueKnown: number;
+  parked: number;
+}
+
 export interface GraphView {
+  topics: GraphTopicView[];
   nodes: GraphNodeView[];
   edges: { id: string; premiseId: string; claimId: string; pending: boolean }[];
+  /** The island to open for the requested goal: null when its claims span several islands. */
+  focusTopicId: string | null;
+  /** The requested goal, when the map was opened from its plan. */
+  goal: { id: string; title: string; claims: number } | null;
   totalClaims: number;
   truncated: boolean;
 }
@@ -305,7 +332,7 @@ export const RpcInputs = {
     action: z.enum(["know", "unknow", "park", "unpark"]),
   }),
   "goals.start": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
-  "graph.get": z.object({ goalId: Id.nullable() }),
+  "graph.get": z.object({ goalId: Id.nullable(), claimId: Id.nullable().optional() }),
   "graph.claim": z.object({ claimId: Id }),
   "graph.search": z.object({ query: z.string().max(500) }),
   "import.learnHarness": z.object({ path: z.string().nullable() }),

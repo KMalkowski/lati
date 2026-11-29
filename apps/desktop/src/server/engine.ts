@@ -1,0 +1,1313 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import type {
+  Card,
+  CardAnswer,
+  CardKind,
+  Chat,
+  FailureClass,
+  JobKind,
+  JobState,
+  Message,
+  MessagePart,
+  PromptId,
+  ServerEvent,
+  Settings,
+  Stage,
+} from "@lati/contracts";
+import {
+  CARD_KINDS_BY_JOB,
+  MAX_DEPTH,
+  MAX_RECHECKS,
+  MAX_TURNS_PER_JOB,
+  TOOL_DESCRIPTIONS,
+  TOOLS_BY_JOB,
+  ToolInputs,
+  chatJob,
+  claimsToMeasure,
+  decideAfterCheck,
+  depthsFromTargets,
+  draftJob,
+  evidenceForVerdict,
+  firstSchedule,
+  formatClaims,
+  formatZodError,
+  goalDone,
+  isKnown,
+  measureJob,
+  missingToolFollowUp,
+  normalizeStatement,
+  nextSchedule,
+  parseToolInput,
+  planOrder,
+  practiceJob,
+  teachJob,
+  type AnsweredCard,
+  type ClaimLine,
+  type GoalClaimState,
+  type ToolInput,
+  type ToolName,
+} from "@lati/learning-core";
+import type { ProviderAdapter, ProviderEvent, ToolResult, TurnTool } from "@lati/providers";
+import { newId, nowIso, transaction } from "./db.ts";
+import type { Prompts } from "./prompts.ts";
+import { LoopError, type Repo } from "./repo.ts";
+
+/** Error marker on queued jobs that Stop dropped before they ran. */
+export const NOT_SENT = "not sent";
+
+/** No provider events for this long interrupts the turn (spec: stall watchdog). */
+export const STALL_MS = 3 * 60 * 1000;
+/** A turn that keeps retrying longer than this is stopped (T3's PROVIDER_RETRY_BUDGET_MS). */
+export const RETRY_BUDGET_MS = 10 * 60 * 1000;
+/** Hard wall-clock limit for one provider turn. */
+export const TURN_LIMIT_MS = 20 * 60 * 1000;
+
+export type JobInput =
+  | { type: "start" }
+  | { type: "message"; text: string; messageId?: string }
+  | { type: "answer"; cardId: string }
+  | { type: "next" }
+  | { type: "continue" };
+
+interface ChatRuntime {
+  running: { jobId: string; abort: AbortController; state: JobState } | null;
+  /** Waiting inputs; each is already a "queued" row in the jobs table, so restarts keep them. */
+  queue: { input: JobInput; jobId: string }[];
+}
+
+interface JobCtx {
+  jobId: string;
+  chat: Chat;
+  goalId: string | null;
+  kind: JobKind;
+  answered: Card | null;
+  called: Set<ToolName>;
+  askedCard: boolean;
+  askedKind: CardKind | null;
+  /** Set by afterCommit; the next step is queued only once the commit has succeeded. */
+  continueAfter: boolean;
+  measureComplete: boolean;
+  goalReached: boolean;
+  requirePropose: boolean;
+  draftSubmitted: boolean;
+  /** Teach: the claim being taught. Written to the goal only when the job commits. */
+  currentClaimId: string | null;
+  /** Card verdicts, applied when the job commits so a failed job leaves cards ungraded. */
+  cardUpdates: Map<string, { verdict: Card["verdict"]; feedback: string | null }>;
+  /** Characters of tutor text since the last grade: a check needs teaching (or repair) above it. */
+  textSinceGrade: number;
+  lastDeltaAt: number;
+  deltaTimer: ReturnType<typeof setTimeout> | null;
+  touchedClaims: Map<string, { kind: CardKind | null; good: boolean | null }>;
+  messageId: string | null;
+  parts: MessagePart[];
+}
+
+export interface EngineDeps {
+  repo: Repo;
+  provider: ProviderAdapter;
+  prompts: Prompts;
+  sessionsDir: string;
+  emit: (event: ServerEvent) => void;
+  /** The user's environment; resolves once the login-shell PATH is known. */
+  env: () => Promise<Record<string, string | undefined>>;
+  settings: () => Settings;
+}
+
+const normalize = normalizeStatement;
+
+export class Engine {
+  private runtimes = new Map<string, ChatRuntime>();
+
+  constructor(private readonly deps: EngineDeps) {}
+
+  private get repo() {
+    return this.deps.repo;
+  }
+
+  private rt(chatId: string): ChatRuntime {
+    let rt = this.runtimes.get(chatId);
+    if (!rt) {
+      rt = { running: null, queue: [] };
+      this.runtimes.set(chatId, rt);
+    }
+    return rt;
+  }
+
+  jobState(chatId: string): JobState | null {
+    return this.runtimes.get(chatId)?.running?.state ?? null;
+  }
+
+  queued(chatId: string): number {
+    return this.runtimes.get(chatId)?.queue.length ?? 0;
+  }
+
+  /**
+   * What the Retry/Continue button would run, worked out from the jobs table so
+   * it survives restarts: the latest unresolved learning step first, then a
+   * failed side question, then (as a backstop) continuing a stuck stage.
+   */
+  resumable(chatId: string): { kind: "retry" | "continue"; input: JobInput } | null {
+    const rt = this.runtimes.get(chatId);
+    if (rt?.running || (rt?.queue.length ?? 0) > 0) return null;
+    const pending = this.repo.unresolvedInput(chatId);
+    if (pending) return { kind: "retry", input: pending as JobInput };
+    const chat = this.repo.chat(chatId);
+    const stage = chat ? this.stageOf(chat) : null;
+    if ((stage === "measure" || stage === "teach") && !this.openCard(chatId)) {
+      return { kind: "continue", input: { type: "continue" } };
+    }
+    return null;
+  }
+
+  // ─── Public actions ────────────────────────────────────────────────────
+
+  createGoal(text: string): string {
+    const title = text.length > 80 ? `${text.slice(0, 77)}…` : text;
+    const chat = transaction(this.repo.db, () => {
+      const created = this.repo.insertChat("goal", title);
+      const goal = this.repo.insertGoal(created.id, text);
+      this.repo.setChatGoal(created.id, goal.id);
+      this.repo.insertMessage(created.id, "user", [{ type: "text", text }]);
+      return created;
+    });
+    this.deps.emit({ type: "chats.changed" });
+    this.enqueue(chat.id, { type: "start" });
+    return chat.id;
+  }
+
+  createFree(): string {
+    const chat = this.repo.insertChat("free", "New chat");
+    this.deps.emit({ type: "chats.changed" });
+    return chat.id;
+  }
+
+  createPractice(): string {
+    const chat = this.repo.insertChat("practice", `Practice · ${new Date().toLocaleDateString()}`);
+    this.deps.emit({ type: "chats.changed" });
+    if (this.practiceClaims().length === 0) {
+      this.repo.insertMessage(chat.id, "system", [
+        { type: "notice", tone: "info", text: "Nothing to practice yet. Claims enter practice once you've shown you know them in a goal." },
+      ]);
+    } else {
+      this.enqueue(chat.id, { type: "next" });
+    }
+    return chat.id;
+  }
+
+  send(chatId: string, text: string): void {
+    const chat = this.mustChat(chatId);
+    // The message and its queued job are written together, so a quit can't strand one without the other.
+    transaction(this.repo.db, () => {
+      const message = this.repo.insertMessage(chatId, "user", [{ type: "text", text }]);
+      if (chat.kind === "free" && chat.title === "New chat") {
+        this.repo.renameChat(chatId, text.length > 60 ? `${text.slice(0, 57)}…` : text);
+      }
+      const jobId = this.enqueue(chatId, { type: "message", text, messageId: message.id });
+      this.repo.setMessageJob(message.id, jobId);
+    });
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  answerCard(chatId: string, cardId: string, answer: CardAnswer): void {
+    const found = this.repo.findCard(chatId, cardId);
+    if (!found) throw new Error("That card no longer exists.");
+    const { card } = found;
+    const rt = this.runtimes.get(chatId);
+    if (rt?.running || (rt?.queue.length ?? 0) > 0) throw new Error("Wait for the tutor to finish, then send your answer.");
+    const reopenable = card.kind === "problem" && card.verdict === null;
+    if (card.answer !== null && !reopenable) throw new Error("That card was already answered.");
+    if (card.answer === null && this.isStaleCard(chatId, card)) {
+      throw new Error("That idea was set aside or marked known, so this card is closed.");
+    }
+    if (card.kind !== "predict" && !answer.dontKnow && answer.confidence === null) {
+      throw new Error("Pick how sure you are.");
+    }
+    transaction(this.repo.db, () => {
+      this.repo.updateCard(chatId, cardId, (c) => ({ ...c, answer }));
+      if (card.kind === "problem" && card.answer !== null) {
+        // Later attempts on a practice problem also go into the transcript.
+        this.repo.insertMessage(chatId, "user", [{ type: "text", text: answer.dontKnow ? "I'm stuck." : answer.choice ?? (answer.text || answer.reasoning) }]);
+      }
+      this.enqueue(chatId, { type: "answer", cardId });
+    });
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  /**
+   * The learner set aside, or marked known, the claim being taught. Its open
+   * card is retired and the next claim starts. If a job is running, its next
+   * card on that claim is refused (see toolAsk) and Continue picks up after.
+   */
+  claimRetired(chatId: string, claimId: string): void {
+    const open = this.repo.openCard(chatId);
+    let retired = false;
+    if (open && open.claimIds.includes(claimId) && (open.kind === "check" || open.kind === "predict")) {
+      this.repo.removeCard(chatId, open.id);
+      retired = true;
+    }
+    const goalId = this.repo.chat(chatId)?.goalId;
+    const current = goalId ? this.repo.goal(goalId)?.currentClaimId : null;
+    if ((retired || current === claimId) && !this.rt(chatId).running) this.enqueue(chatId, { type: "continue" });
+  }
+
+  /** A Teach card whose claim was set aside or marked known after it was asked. */
+  private isStaleCard(chatId: string, card: Card): boolean {
+    if (card.kind !== "check" && card.kind !== "predict") return false;
+    const goalId = this.repo.chat(chatId)?.goalId;
+    if (!goalId) return false;
+    const parked = this.repo.parkedSet(goalId, null);
+    const known = card.answer === null ? this.repo.knownSet(card.claimIds, null) : new Set<string>();
+    return card.claimIds.some((id) => parked.has(id) || known.has(id));
+  }
+
+  /** For the renderer: the one card the learner may answer now (server-side rules). */
+  openCardId(chatId: string): string | null {
+    return this.openCard(chatId)?.id ?? null;
+  }
+
+  /** The open card, ignoring stale Teach cards (they can't be answered usefully). */
+  private openCard(chatId: string): Card | null {
+    const card = this.repo.openCard(chatId);
+    return card && !this.isStaleCard(chatId, card) ? card : null;
+  }
+
+  nextProblem(chatId: string): void {
+    this.repo.insertMessage(chatId, "user", [{ type: "text", text: "Next problem." }]);
+    this.deps.emit({ type: "chat.changed", chatId });
+    this.enqueue(chatId, { type: "next" });
+  }
+
+  startTeaching(goalId: string, endDate: string | null): void {
+    const goal = this.repo.goal(goalId);
+    if (!goal) throw new Error("Goal not found.");
+    if (goal.stage !== "plan") throw new Error("This goal isn't at the plan step.");
+    this.repo.updateGoal(goalId, { stage: "teach", startDate: nowIso().slice(0, 10), endDate });
+    this.repo.insertMessage(goal.chatId, "system", [{ type: "notice", tone: "progress", text: "Plan confirmed. Teaching starts." }]);
+    this.deps.emit({ type: "chats.changed" });
+    this.enqueue(goal.chatId, { type: "continue" });
+  }
+
+  cancel(chatId: string): void {
+    const rt = this.rt(chatId);
+    const dropped = rt.queue.filter((q) => q.input.type === "message").length;
+    // Dropped before they ran: never retried, never recapped to the tutor.
+    for (const q of rt.queue) this.repo.updateJob(q.jobId, { status: "cancelled", error: NOT_SENT });
+    rt.queue = [];
+    rt.running?.abort.abort();
+    if (dropped > 0 && this.repo.chat(chatId)) {
+      this.notice(chatId, "info", dropped === 1 ? "Your waiting message wasn't sent to the tutor. Send it again if you still need it." : `${dropped} waiting messages weren't sent to the tutor. Send them again if you still need them.`);
+    }
+  }
+
+  private shuttingDown = false;
+
+  /** If a quit was called off after shutdown(), start draining again. */
+  resume(): void {
+    if (!this.shuttingDown) return;
+    this.shuttingDown = false;
+    for (const [chatId, rt] of this.runtimes) if (!rt.running && rt.queue.length > 0) void this.drain(chatId);
+  }
+
+  anyRunning(): boolean {
+    return [...this.runtimes.values()].some((rt) => rt.running);
+  }
+
+  /**
+   * On quit: stop running turns (closing the Claude Code processes) and record
+   * them as stopped. Queued inputs stay queued; the next launch runs them.
+   */
+  async shutdown(timeoutMs = 2000): Promise<void> {
+    this.shuttingDown = true;
+    for (const rt of this.runtimes.values()) rt.running?.abort.abort();
+    const deadline = Date.now() + timeoutMs;
+    while (this.anyRunning() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+  }
+
+  retry(chatId: string): void {
+    const next = this.resumable(chatId);
+    if (next) this.enqueue(chatId, next.input);
+  }
+
+  /**
+   * At startup: jobs a crash interrupted are discarded (the user can retry them
+   * with one click); inputs that were still waiting in a queue run in order.
+   */
+  recover(): void {
+    for (const { jobId, chatId } of this.repo.discardInterruptedJobs()) {
+      if (!this.repo.chat(chatId)) continue;
+      this.stripJobCards(chatId, jobId);
+      this.repo.setProviderSession(chatId, null);
+      this.repo.insertMessage(chatId, "system", [
+        { type: "notice", tone: "warning", text: "Lati closed during the last step, so it was undone. Retry to run it again." },
+      ]);
+    }
+    for (const { jobId, chatId, input } of this.repo.queuedJobs()) {
+      if (!this.repo.chat(chatId)) continue;
+      this.rt(chatId).queue.push({ input: input as JobInput, jobId });
+    }
+    for (const [chatId, rt] of this.runtimes) if (!rt.running && rt.queue.length > 0) void this.drain(chatId);
+  }
+
+  // ─── Queue ─────────────────────────────────────────────────────────────
+
+  private enqueue(chatId: string, input: JobInput): string {
+    const rt = this.rt(chatId);
+    const chat = this.repo.chat(chatId);
+    const kind = (chat && this.jobKindFor(chat, input)) ?? "chat";
+    const jobId = this.repo.insertJob(chatId, kind, {}, input, "queued");
+    rt.queue.push({ input, jobId });
+    this.deps.emit({ type: "chat.changed", chatId });
+    // Start on the next tick, outside any transaction the caller holds.
+    if (!rt.running) setTimeout(() => void this.drain(chatId), 0);
+    return jobId;
+  }
+
+  private async drain(chatId: string): Promise<void> {
+    const rt = this.rt(chatId);
+    while (!rt.running && rt.queue.length > 0 && !this.shuttingDown) {
+      const { input, jobId } = rt.queue.shift()!;
+      try {
+        await this.runJob(chatId, input, jobId);
+      } catch (error) {
+        console.error("[lati] job crashed", error);
+      }
+    }
+  }
+
+  // ─── Choosing and running a job ────────────────────────────────────────
+
+  private mustChat(chatId: string): Chat {
+    const chat = this.repo.chat(chatId);
+    if (!chat) throw new Error("Chat not found.");
+    return chat;
+  }
+
+  private stageOf(chat: Chat): Stage | null {
+    return chat.goalId ? (this.repo.goal(chat.goalId)?.stage ?? null) : null;
+  }
+
+  private jobKindFor(chat: Chat, input: JobInput): JobKind | null {
+    if (chat.kind === "free") return input.type === "message" ? "chat" : null;
+    if (chat.kind === "practice") {
+      if (input.type === "message") return "chat";
+      return "practice";
+    }
+    const stage = this.stageOf(chat);
+    switch (stage) {
+      case "draft":
+        return input.type === "start" || input.type === "message" || input.type === "continue" ? "draft" : null;
+      case "measure":
+        return input.type === "message" ? "chat" : "measure";
+      case "teach":
+        return input.type === "message" ? "chat" : "teach";
+      case "plan":
+      case "done":
+        return input.type === "message" ? "chat" : null;
+      default:
+        return null;
+    }
+  }
+
+  private async runJob(chatId: string, input: JobInput, jobId: string): Promise<void> {
+    const chat = this.repo.chat(chatId);
+    if (!chat) return;
+    // Nothing to run for this input (any more): close its queued row quietly.
+    const skip = () => this.repo.updateJob(jobId, { status: "done" });
+    const kind = this.jobKindFor(chat, input);
+    if (!kind) return skip();
+
+    let answered: Card | null = null;
+    if (input.type === "answer") {
+      answered = this.repo.findCard(chatId, input.cardId)?.card ?? null;
+      if (!answered?.answer) return skip();
+    }
+    // A stale Teach card left open (its claim was set aside or marked known) is retired.
+    const stale = this.repo.openCard(chatId);
+    if (stale && this.isStaleCard(chatId, stale)) this.repo.removeCard(chatId, stale.id);
+    if (!answered && this.finishIfNoWork(chat, kind)) return skip();
+
+    const promptIds = this.promptIdsFor(chat, kind);
+    const systemPrompt = promptIds.map((id) => this.deps.prompts.body(id)).join("\n\n---\n\n");
+    const versions = Object.fromEntries(promptIds.map((id) => [id, this.deps.prompts.version(id)]));
+    this.repo.startJob(jobId, kind, versions);
+    const rt = this.rt(chatId);
+    const abort = new AbortController();
+    rt.running = { jobId, abort, state: { id: jobId, chatId, kind, status: "running", activity: "Thinking", error: null } };
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
+
+    const ctx: JobCtx = {
+      jobId,
+      chat,
+      goalId: chat.goalId,
+      kind,
+      answered,
+      called: new Set(),
+      askedCard: false,
+      askedKind: null,
+      continueAfter: false,
+      measureComplete: false,
+      goalReached: false,
+      requirePropose: false,
+      draftSubmitted: false,
+      currentClaimId: kind === "teach" && chat.goalId ? this.currentTeachClaim(chat.goalId) : null,
+      cardUpdates: new Map(),
+      textSinceGrade: 0,
+      lastDeltaAt: 0,
+      deltaTimer: null,
+      touchedClaims: new Map(),
+      messageId: null,
+      parts: [],
+    };
+
+    let failure: { class: FailureClass; message: string } | null = null;
+    try {
+      let prompt = this.jobText(ctx, input);
+      for (let turn = 1; turn <= MAX_TURNS_PER_JOB; turn++) {
+        this.repo.updateJob(jobId, { turns: turn });
+        failure = await this.runTurn(ctx, systemPrompt, prompt, abort.signal);
+        if (failure || abort.signal.aborted) break;
+        const missing = this.missingTools(ctx);
+        if (missing.length === 0) break;
+        if (turn === MAX_TURNS_PER_JOB) {
+          failure = {
+            class: "validation_error",
+            message: `The tutor didn't finish this step (it never called ${missing.join(", ")}). Retry, or rephrase in chat.`,
+          };
+          break;
+        }
+        prompt = missingToolFollowUp(missing.join(" and "));
+      }
+    } catch (error) {
+      failure = { class: "unknown", message: error instanceof Error ? error.message : String(error) };
+    }
+
+    rt.running = null;
+    if (!this.repo.chat(chatId)) {
+      // The chat was deleted while this ran.
+      this.repo.discardJob(jobId, "cancelled", null);
+      this.runtimes.delete(chatId);
+      return;
+    }
+    const discard = (status: "cancelled" | "failed", message: string | null, notice: MessagePart) => {
+      this.repo.discardJob(jobId, status, message);
+      // Cards from a discarded job point at writes that no longer exist; the
+      // provider session also remembers them, so the next job starts fresh.
+      this.stripJobCards(chatId, jobId);
+      this.repo.setProviderSession(chatId, null);
+      this.repo.insertMessage(chatId, "system", [notice]);
+    };
+    // Stop/quit wins over any error the CLI sent while shutting down (watchdogs abort a separate controller).
+    if (abort.signal.aborted) {
+      discard("cancelled", null, {
+        type: "notice",
+        tone: "info",
+        text: this.shuttingDown ? "Stopped when Lati quit. Retry to run this step again." : "Stopped. Retry to run this step again.",
+      });
+    } else if (failure) {
+      discard("failed", failure.message, { type: "notice", tone: "warning", text: failure.message });
+    } else {
+      try {
+        this.repo.commitJob(
+          jobId,
+          () => this.afterCommit(ctx),
+          () => this.checkBeforeCommit(ctx),
+        );
+        if (ctx.continueAfter) this.enqueue(chatId, { type: "continue" });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : `Couldn't save this step: ${String(error)}`;
+        discard("failed", message, { type: "notice", tone: "warning", text: message });
+      }
+    }
+    this.deps.emit({ type: "graph.changed" });
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  /**
+   * Code owns the "done" rules: when a stage has nothing left to do, move on
+   * without asking the agent for a job it can't complete.
+   */
+  private finishIfNoWork(chat: Chat, kind: JobKind): boolean {
+    if (!chat.goalId || (kind !== "measure" && kind !== "teach")) return false;
+    const { states, edges } = this.goalState(chat.goalId, null);
+    if (kind === "measure" && claimsToMeasure(states, edges).length === 0) {
+      this.repo.updateGoal(chat.goalId, { stage: "plan" });
+      this.notice(chat.id, "progress", "Measuring is done. Your plan is ready.", "show-plan");
+      return true;
+    }
+    if (kind === "teach" && planOrder(states, edges).length === 0) {
+      this.repo.updateGoal(chat.goalId, { stage: "done", currentClaimId: null });
+      this.notice(chat.id, "progress", "Goal reached: you already hold everything it needs.");
+      return true;
+    }
+    return false;
+  }
+
+  private notice(chatId: string, tone: "info" | "progress" | "warning", text: string, action?: "show-plan"): void {
+    this.repo.insertMessage(chatId, "system", [{ type: "notice", tone, text, ...(action ? { action } : {}) }]);
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  /** Removes cards a discarded job created (its text stays readable). */
+  private stripJobCards(chatId: string, jobId: string): void {
+    for (const m of this.repo.messagesForJob(chatId, jobId)) {
+      const parts = m.parts.filter((p) => p.type !== "card");
+      if (parts.length === m.parts.length) continue;
+      if (parts.length === 0) this.repo.deleteMessage(m.id);
+      else this.repo.updateMessageParts(m.id, parts);
+    }
+  }
+
+  private promptIdsFor(chat: Chat, kind: JobKind): PromptId[] {
+    if (chat.kind === "free") return ["core"];
+    if (chat.kind === "practice") return ["core", "practice"];
+    const stage = this.stageOf(chat);
+    if (kind === "chat") {
+      if (stage === "draft" || stage === "measure" || stage === "teach") return ["core", stage];
+      return ["core"];
+    }
+    return ["core", kind as PromptId];
+  }
+
+  private missingTools(ctx: JobCtx): string[] {
+    const missing: string[] = [];
+    const answeredNeedsGrade = ctx.answered && ctx.answered.kind !== "predict" && ctx.kind !== "practice";
+    if (answeredNeedsGrade && !ctx.called.has("grade")) missing.push("grade");
+    switch (ctx.kind) {
+      case "draft": {
+        if (ctx.draftSubmitted) break;
+        // A clarifying question in plain text is allowed instead of the tree.
+        const lastText = ctx.parts.toReversed().find((p) => p.type === "text");
+        if (!(lastText?.type === "text" && lastText.text.trim().endsWith("?"))) missing.push("add_draft_tree");
+        break;
+      }
+      case "measure":
+        if (!ctx.measureComplete && !ctx.askedCard) missing.push("ask");
+        break;
+      case "teach":
+        if (ctx.requirePropose && !ctx.called.has("propose_premise")) missing.push("propose_premise");
+        if (ctx.answered?.kind === "predict" && ctx.askedCard && ctx.askedKind !== "check" && !ctx.goalReached) missing.push("ask (a check)");
+        if (!ctx.goalReached && !ctx.askedCard) missing.push("ask");
+        break;
+      case "practice":
+        if (!ctx.answered && !ctx.askedCard) missing.push("ask");
+        break;
+      case "chat":
+        break;
+    }
+    return missing;
+  }
+
+  // ─── One provider turn ─────────────────────────────────────────────────
+
+  private async runTurn(ctx: JobCtx, systemPrompt: string, prompt: string, signal: AbortSignal): Promise<{ class: FailureClass; message: string } | null> {
+    const chatId = ctx.chat.id;
+    const cwd = path.join(this.deps.sessionsDir, chatId);
+    mkdirSync(cwd, { recursive: true });
+    const tools = this.toolsFor(ctx);
+    const turnAbort = new AbortController();
+    const onParentAbort = () => turnAbort.abort();
+    signal.addEventListener("abort", onParentAbort, { once: true });
+
+    let streaming = "";
+    let lastEventAt = Date.now();
+    let retryingSince: number | null = null;
+    let stalled = false;
+    let overBudget = false;
+    let overTime = false;
+    const startedAt = Date.now();
+    const watchdog = setInterval(() => {
+      if (Date.now() - startedAt > TURN_LIMIT_MS) {
+        overTime = true;
+        turnAbort.abort();
+      }
+      if (Date.now() - lastEventAt > STALL_MS) {
+        stalled = true;
+        turnAbort.abort();
+      }
+      if (retryingSince !== null && Date.now() - retryingSince > RETRY_BUDGET_MS) {
+        overBudget = true;
+        turnAbort.abort();
+      }
+    }, 5_000);
+
+    const env = await this.deps.env();
+    const run = async (resume: string | null, text: string): Promise<{ class: FailureClass; message: string; sessionLost?: boolean } | null> => {
+      for await (const event of this.deps.provider.runTurn({
+        cwd,
+        resumeSessionId: resume,
+        systemPrompt,
+        prompt: text,
+        model: this.deps.settings().tutorModel,
+        tools,
+        signal: turnAbort.signal,
+        env,
+      })) {
+        lastEventAt = Date.now();
+        const result = this.onProviderEvent(ctx, event, {
+          getStreaming: () => streaming,
+          setStreaming: (s) => (streaming = s),
+          setRetrying: (on) => (retryingSince = on ? (retryingSince ?? Date.now()) : null),
+        });
+        if (result) return result;
+      }
+      return null;
+    };
+
+    try {
+      const session = this.repo.providerSession(chatId);
+      // A fresh session (first turn, lost session, or after a discarded job) gets a recap of the chat.
+      let failure = await run(session, session ? prompt : this.withRecap(ctx, prompt));
+      if (failure?.sessionLost && !signal.aborted && !turnAbort.signal.aborted) {
+        this.repo.setProviderSession(chatId, null);
+        failure = await run(null, this.withRecap(ctx, prompt));
+      }
+      if (overTime) return { class: "stalled", message: "This step ran for 20 minutes without finishing, so it was stopped. Retry it." };
+      if (stalled) return { class: "stalled", message: "The tutor stopped responding for 3 minutes. Retry, or check Claude Code." };
+      if (overBudget) return { class: "provider_error", message: "Claude kept retrying for 10 minutes, so this step was stopped. Retry later." };
+      if (failure) return { class: failure.class, message: failure.message };
+      return null;
+    } finally {
+      clearInterval(watchdog);
+      if (ctx.deltaTimer) clearTimeout(ctx.deltaTimer);
+      ctx.deltaTimer = null;
+      signal.removeEventListener("abort", onParentAbort);
+      if (streaming.trim() && !ctx.askedCard) this.appendPart(ctx, { type: "text", text: streaming });
+    }
+  }
+
+  private onProviderEvent(
+    ctx: JobCtx,
+    event: ProviderEvent,
+    s: { getStreaming: () => string; setStreaming: (v: string) => void; setRetrying: (on: boolean) => void },
+  ): { class: FailureClass; message: string; sessionLost?: boolean } | null {
+    const chatId = ctx.chat.id;
+    switch (event.type) {
+      case "session":
+        this.repo.setProviderSession(chatId, event.sessionId);
+        return null;
+      case "text-delta": {
+        s.setRetrying(false);
+        // A card is the last thing in a turn; text after it is dropped.
+        if (ctx.askedCard) return null;
+        const next = s.getStreaming() + event.text;
+        s.setStreaming(next);
+        const messageId = this.ensureMessage(ctx);
+        this.setActivity(chatId, null);
+        // At most ~20 updates a second (the renderer re-renders markdown and math on each),
+        // with a trailing send so the end of the text never waits for the next block.
+        const send = () => {
+          ctx.lastDeltaAt = Date.now();
+          ctx.deltaTimer = null;
+          if (!ctx.askedCard) this.deps.emit({ type: "chat.delta", chatId, messageId, partIndex: ctx.parts.length, text: s.getStreaming() });
+        };
+        if (Date.now() - ctx.lastDeltaAt >= 50) send();
+        else ctx.deltaTimer ??= setTimeout(send, 50);
+        return null;
+      }
+      case "text":
+        s.setStreaming("");
+        // The block is complete: drop any pending streaming update so the activity line can show again.
+        if (ctx.deltaTimer) clearTimeout(ctx.deltaTimer);
+        ctx.deltaTimer = null;
+        ctx.lastDeltaAt = 0;
+        if (!ctx.askedCard) this.appendPart(ctx, { type: "text", text: event.text });
+        return null;
+      case "tool-call":
+      case "heartbeat":
+        return null;
+      case "activity":
+        this.setActivity(chatId, event.label);
+        return null;
+      case "retry":
+        s.setRetrying(true);
+        this.setActivity(chatId, event.message);
+        return null;
+      case "done":
+        s.setRetrying(false);
+        return null;
+      case "error":
+        return { class: event.failure, message: event.message, ...(event.sessionLost ? { sessionLost: true } : {}) };
+    }
+  }
+
+  private setActivity(chatId: string, label: string | null): void {
+    const running = this.runtimes.get(chatId)?.running;
+    if (!running || running.state.activity === label) return;
+    running.state = { ...running.state, activity: label };
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  private ensureMessage(ctx: JobCtx): string {
+    if (!ctx.messageId) {
+      ctx.messageId = this.repo.insertMessage(ctx.chat.id, "tutor", [], ctx.jobId).id;
+    }
+    return ctx.messageId;
+  }
+
+  private appendPart(ctx: JobCtx, part: MessagePart): void {
+    const id = this.ensureMessage(ctx);
+    ctx.parts.push(part);
+    if (part.type === "text") ctx.textSinceGrade += part.text.trim().length;
+    this.repo.updateMessageParts(id, ctx.parts);
+    this.deps.emit({ type: "chat.changed", chatId: ctx.chat.id });
+  }
+
+  private withRecap(ctx: JobCtx, prompt: string): string {
+    const dropped = this.repo.droppedMessageIds(ctx.chat.id);
+    const history = this.repo.messages(ctx.chat.id).filter((m) => m.id !== ctx.messageId && !dropped.has(m.id));
+    if (!history.some((m) => m.role === "tutor")) return prompt;
+    return `${this.recap(history)}\n\n${prompt}`;
+  }
+
+  private recap(messages: Message[]): string {
+    const lines: string[] = [];
+    for (const m of messages.slice(-30)) {
+      for (const p of m.parts) {
+        if (p.type === "text") lines.push(`${m.role}: ${p.text.slice(0, 1500)}`);
+        if (p.type === "card") lines.push(`tutor card (${p.card.kind}): ${p.card.question.slice(0, 500)}${p.card.answer ? ` — learner: ${p.card.answer.text || p.card.answer.choice || "(no text)"}` : ""}`);
+      }
+    }
+    return `<recap>\nThis continues an earlier conversation. Steps that failed were undone, so trust the job below over anything here. So far:\n${lines.join("\n")}\n</recap>`;
+  }
+
+  // ─── Job text ──────────────────────────────────────────────────────────
+
+  /** `jobId`: undefined = everything; null = committed only; string = committed plus that job's writes. */
+  private goalState(goalId: string, jobId?: string | null): { states: GoalClaimState[]; lines: Map<string, ClaimLine>; edges: { premiseId: string; claimId: string }[] } {
+    const rows = this.repo.goalClaims(goalId);
+    const ids = rows.map((r) => r.claimId);
+    const claims = this.repo.claims(ids);
+    const known = this.repo.knownSet(ids, jobId);
+    const parked = this.repo.parkedSet(goalId, jobId);
+    const measured = this.repo.measuredSet(goalId);
+    const idSet = new Set(ids);
+    const edges = this.repo.allEdges(jobId).filter((e) => idSet.has(e.premiseId) && idSet.has(e.claimId));
+    const roles = new Map(rows.map((r) => [r.claimId, r.role]));
+    const states: GoalClaimState[] = ids.map((id) => ({
+      claimId: id,
+      target: roles.get(id) === "target",
+      parked: parked.has(id),
+      known: known.has(id),
+      measured: measured.has(id) || known.has(id),
+    }));
+    const lines = new Map<string, ClaimLine>(
+      claims.map((c) => [
+        c.id,
+        {
+          id: c.id,
+          name: c.name,
+          statement: c.statement,
+          status: parked.has(c.id) ? "parked" : known.has(c.id) ? "known" : "unknown",
+          target: roles.get(c.id) === "target",
+          premiseIds: edges.filter((e) => e.claimId === c.id).map((e) => e.premiseId),
+        },
+      ]),
+    );
+    return { states, lines, edges };
+  }
+
+  /**
+   * The claim to teach next after `after`: a proposed premise hands back to the
+   * claim it was proposed for (the spec's "then check the original claim
+   * again"); otherwise the first claim in plan order.
+   */
+  private nextTeachClaim(goalId: string, jobId: string | null, after: string | null): string | null {
+    const { states, edges } = this.goalState(goalId, jobId);
+    const order = planOrder(states, edges);
+    if (after) {
+      const proposedFor = this.repo.goalClaims(goalId).find((r) => r.claimId === after)?.proposedFor;
+      if (proposedFor && order.includes(proposedFor)) return proposedFor;
+    }
+    return order[0] ?? null;
+  }
+
+  /** At the start of a Teach job: keep the committed current claim while it still needs teaching. */
+  private currentTeachClaim(goalId: string): string | null {
+    const current = this.repo.goal(goalId)?.currentClaimId ?? null;
+    const { states, edges } = this.goalState(goalId, null);
+    if (current && planOrder(states, edges).includes(current)) return current;
+    return this.nextTeachClaim(goalId, null, current);
+  }
+
+  /** Due claims (or the soonest due when nothing is), plus this session's misses so they can be retested. */
+  private practiceClaims(chatId?: string): string[] {
+    const due = this.repo.dueClaims(nowIso(), 8);
+    const base = due.length > 0 ? due : this.repo.scheduledClaims(8);
+    const missed = chatId ? this.repo.missedInChat(chatId) : [];
+    return [...new Set([...base, ...missed])];
+  }
+
+  private toAnswered(card: Card | null): AnsweredCard | null {
+    if (!card?.answer) return null;
+    return { id: card.id, kind: card.kind, question: card.question, choices: card.choices, answer: card.answer, answerKey: card.modelSolution };
+  }
+
+  private jobText(ctx: JobCtx, input: JobInput): string {
+    const chat = ctx.chat;
+    const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
+    const answered = this.toAnswered(ctx.answered);
+    switch (ctx.kind) {
+      case "draft":
+        return draftJob({ goal: goal!.title, learnerMessage: input.type === "message" ? input.text : null });
+      case "measure": {
+        const { states, lines, edges } = this.goalState(goal!.id, null);
+        const toMeasure = claimsToMeasure(states, edges).map((id) => lines.get(id)!);
+        return measureJob({ goal: goal!.title, claims: [...lines.values()], toMeasure, answered });
+      }
+      case "teach": {
+        const { lines } = this.goalState(goal!.id, null);
+        const currentId = ctx.currentClaimId;
+        if (!currentId) return teachJob({ goal: goal!.title, current: [...lines.values()][0]!, premises: [], attempt: 1, answered, note: "Every claim is known or parked. Wrap up briefly." });
+        const current = lines.get(currentId)!;
+        const premises = (current.premiseIds ?? []).map((id) => lines.get(id)!).filter(Boolean);
+        const attempt = this.repo.checkAttempts(goal!.id, currentId) + 1;
+        return teachJob({ goal: goal!.title, current, premises, attempt, answered, note: null });
+      }
+      case "practice": {
+        const ids = this.practiceClaims(chat.id);
+        const status = this.repo.status(ids, null, ctx.jobId);
+        const lines = this.repo.claims(ids).map((c) => ({ id: c.id, name: c.name, statement: c.statement, status: status.get(c.id) ?? "unknown" }));
+        return practiceJob({ claims: lines, answered, next: input.type === "next" });
+      }
+      case "chat": {
+        const open = this.openCard(chat.id);
+        const stage = chat.kind === "goal" ? (goal?.stage ?? "draft") : chat.kind;
+        return chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open?.question ?? null });
+      }
+    }
+  }
+
+  // ─── Tools ─────────────────────────────────────────────────────────────
+
+  private toolsFor(ctx: JobCtx): TurnTool[] {
+    return TOOLS_BY_JOB[ctx.kind].map((name) => ({
+      name,
+      description: TOOL_DESCRIPTIONS[name],
+      shape: ToolInputs[name],
+      handler: async (raw: unknown): Promise<ToolResult> => {
+        // A call that arrives after the job ended must not write rows nobody will commit or discard.
+        if (this.runtimes.get(ctx.chat.id)?.running?.jobId !== ctx.jobId) {
+          return { text: "Error: this step has ended. Stop here.", isError: true };
+        }
+        try {
+          const input = parseToolInput(name, raw);
+          const text = this.handleTool(ctx, name, input);
+          ctx.called.add(name);
+          return { text };
+        } catch (error) {
+          return { text: `Error: ${error instanceof ToolError || error instanceof LoopError ? error.message : formatZodError(error)}`, isError: true };
+        }
+      },
+    }));
+  }
+
+  private handleTool(ctx: JobCtx, name: ToolName, input: unknown): string {
+    switch (name) {
+      case "search_claims":
+        return this.toolSearch(ctx, input as ToolInput<"search_claims">);
+      case "get_claim":
+        return this.toolGetClaim(ctx, input as ToolInput<"get_claim">);
+      case "add_draft_tree":
+        return transaction(this.repo.db, () => this.toolDraft(ctx, input as ToolInput<"add_draft_tree">));
+      case "ask":
+        return this.toolAsk(ctx, input as ToolInput<"ask">);
+      case "grade":
+        return transaction(this.repo.db, () => this.toolGrade(ctx, input as ToolInput<"grade">));
+      case "propose_premise":
+        return transaction(this.repo.db, () => this.toolPropose(ctx, input as ToolInput<"propose_premise">));
+    }
+  }
+
+  private toolSearch(ctx: JobCtx, input: ToolInput<"search_claims">): string {
+    const found = this.repo.searchClaims(input.query, 10, ctx.jobId);
+    if (found.length === 0) return "No similar claims in the learner's graph.";
+    const status = this.repo.status(found.map((c) => c.id), null, ctx.jobId);
+    return formatClaims(found.map((c) => ({ id: c.id, name: c.name, statement: c.statement, status: status.get(c.id) ?? "unknown" })));
+  }
+
+  private toolGetClaim(ctx: JobCtx, input: ToolInput<"get_claim">): string {
+    const claim = this.repo.claimVisible(input.claimId, ctx.jobId);
+    if (!claim) throw new ToolError(`No claim with id ${input.claimId}.`);
+    const ev = this.repo.evidence(claim.id, ctx.jobId).slice(-8);
+    return [
+      `[${claim.id}] ${claim.name}: ${claim.statement}`,
+      `Status: ${isKnown(ev) ? "known" : "unknown"}`,
+      `Rests on:\n${formatClaims(this.repo.premisesOf(claim.id, ctx.jobId).map((c) => ({ ...c, status: "unknown" as const })))}`,
+      `Supports:\n${formatClaims(this.repo.dependentsOf(claim.id, ctx.jobId).map((c) => ({ ...c, status: "unknown" as const })))}`,
+      `Recent evidence: ${ev.map((e) => `${e.type}${e.confidence ? ` (${e.confidence})` : ""}`).join(", ") || "none"}`,
+    ].join("\n");
+  }
+
+  /** Inside the commit transaction, against the latest committed state. */
+  private checkBeforeCommit(ctx: JobCtx): void {
+    // Another chat may have committed the same idea while this job ran.
+    const twin = this.repo.committedTwinOfJobClaim(ctx.jobId);
+    if (twin) throw new ToolError(`Another chat just added “${twin}”. Retry, and Lati will reuse it.`);
+    // The learner may have set a claim aside or marked it known after it was graded: their choice wins.
+    if (!ctx.goalId) return;
+    const parked = this.repo.parkedSet(ctx.goalId, null);
+    for (const [claimId, touch] of ctx.touchedClaims) {
+      if (touch.kind !== "check" && touch.kind !== "measure") continue;
+      if (!parked.has(claimId) && !this.repo.selfReportedSet([claimId], null).has(claimId)) continue;
+      this.repo.deleteJobEvidence(ctx.jobId, claimId);
+      const undone = this.repo.undoJobDecisions(ctx.jobId, claimId);
+      ctx.touchedClaims.delete(claimId);
+      // Cards this job asked about an undone premise go with it.
+      for (const part of ctx.parts) {
+        if (part.type === "card" && part.card.claimIds.some((id) => undone.includes(id))) this.repo.removeCard(ctx.chat.id, part.card.id);
+      }
+      if (ctx.currentClaimId && (undone.includes(ctx.currentClaimId) || ctx.currentClaimId === claimId)) ctx.currentClaimId = null;
+      for (const [cardId, update] of ctx.cardUpdates) {
+        const card = this.repo.findCard(ctx.chat.id, cardId)?.card;
+        if (card?.claimIds.includes(claimId) && update.verdict !== null) ctx.cardUpdates.set(cardId, { verdict: null, feedback: null });
+      }
+    }
+  }
+
+  private findDuplicate(statement: string, jobId: string): string | null {
+    return this.repo.claimIdByNorm(normalizeStatement(statement), jobId);
+  }
+
+  private toolDraft(ctx: JobCtx, input: ToolInput<"add_draft_tree">): string {
+    const goalId = ctx.goalId!;
+    if (ctx.draftSubmitted || this.repo.goalClaims(goalId).length > 0) throw new ToolError("The draft was already submitted for this goal.");
+    const keys = new Set<string>();
+    const seenStatements = new Map<string, string>();
+    for (const c of input.claims) {
+      if (keys.has(c.key)) throw new ToolError(`Duplicate key "${c.key}". Each claim needs its own key.`);
+      keys.add(c.key);
+      if ("statement" in c) {
+        const n = normalize(c.statement);
+        const other = seenStatements.get(n);
+        if (other) throw new ToolError(`Claims "${other}" and "${c.key}" say the same thing. Merge them into one.`);
+        seenStatements.set(n, c.key);
+      }
+    }
+    for (const t of input.targets) if (!keys.has(t)) throw new ToolError(`Target "${t}" isn't one of the claim keys.`);
+    for (const e of input.edges) {
+      if (!keys.has(e.premise)) throw new ToolError(`Edge premise "${e.premise}" isn't one of the claim keys.`);
+      if (!keys.has(e.claim)) throw new ToolError(`Edge claim "${e.claim}" isn't one of the claim keys.`);
+    }
+
+    // Resolve keys to claim ids, reusing existing claims.
+    const idByKey = new Map<string, string>();
+    let reused = 0;
+    for (const c of input.claims) {
+      if ("existingId" in c) {
+        if (!this.repo.claimVisible(c.existingId, ctx.jobId)) throw new ToolError(`No existing claim with id ${c.existingId} (key "${c.key}").`);
+        idByKey.set(c.key, c.existingId);
+        reused++;
+      } else {
+        const dup = this.findDuplicate(c.statement, ctx.jobId);
+        if (dup) throw new ToolError(`Claim "${c.key}" already exists as ${dup}. Reuse it with existingId.`);
+      }
+    }
+    const allEdges = this.repo.allEdges(ctx.jobId);
+    for (const c of input.claims) {
+      if ("statement" in c) {
+        const claim = this.repo.insertClaim({ name: c.name, statement: c.statement, jobId: ctx.jobId });
+        this.repo.addSource(claim.id, "chat", ctx.chat.id, ctx.chat.title, ctx.jobId);
+        idByKey.set(c.key, claim.id);
+      }
+    }
+    let linked = 0;
+    for (const e of input.edges) {
+      if (this.repo.insertEdge(idByKey.get(e.premise)!, idByKey.get(e.claim)!, ctx.jobId, null, allEdges)) linked++;
+    }
+    const ids = [...new Set(idByKey.values())];
+    const targets = input.targets.map((t) => idByKey.get(t)!);
+    const depths = depthsFromTargets(targets, ids, allEdges);
+    const unreachable = input.claims.filter((c) => !depths.has(idByKey.get(c.key)!)).map((c) => c.key);
+    if (unreachable.length > 0) throw new ToolError(`These claims aren't connected under any target: ${unreachable.join(", ")}. Link them or leave them out.`);
+    const tooDeep = input.claims.filter((c) => depths.get(idByKey.get(c.key)!)! > MAX_DEPTH).map((c) => c.key);
+    if (tooDeep.length > 0) throw new ToolError(`These claims are more than ${MAX_DEPTH} levels below a target: ${tooDeep.join(", ")}.`);
+    for (const id of ids) {
+      this.repo.addGoalClaim(goalId, id, targets.includes(id) ? "target" : "draft", depths.get(id) ?? 0, ctx.jobId);
+    }
+    ctx.draftSubmitted = true;
+    return `Draft saved: ${ids.length} claims (${reused} reused), ${linked} links. Now tell the learner what their goal rests on, in two or three sentences.`;
+  }
+
+  private toolAsk(ctx: JobCtx, input: ToolInput<"ask">): string {
+    if (!CARD_KINDS_BY_JOB[ctx.kind].includes(input.kind)) {
+      throw new ToolError(`A "${input.kind}" card isn't allowed right now. Allowed: ${CARD_KINDS_BY_JOB[ctx.kind].join(", ") || "none"}.`);
+    }
+    if (ctx.askedCard) throw new ToolError("You already showed a card this turn. End your turn and wait for the answer.");
+    if (ctx.measureComplete) throw new ToolError("Measuring is complete. Don't ask another question; tell the learner briefly what you found.");
+    if (ctx.goalReached) throw new ToolError("The goal is reached. Don't ask anything; wrap up.");
+    if (ctx.answered && ctx.answered.kind !== "predict" && ctx.kind !== "practice" && !ctx.called.has("grade")) {
+      throw new ToolError(`Grade card ${ctx.answered.id} first.`);
+    }
+    if (ctx.requirePropose && !ctx.called.has("propose_premise")) throw new ToolError("Call propose_premise first.");
+    if (input.kind === "problem" && !input.modelSolution) throw new ToolError("A problem needs your modelSolution.");
+    if (input.kind === "predict" && ctx.answered?.kind === "predict") {
+      throw new ToolError("They've just made a prediction. Resolve it and explain, then ask a check.");
+    }
+    if ((input.kind === "predict" || input.kind === "check") && ctx.goalId && ctx.currentClaimId) {
+      const retired =
+        this.repo.parkedSet(ctx.goalId, ctx.jobId).has(ctx.currentClaimId) ||
+        this.repo.knownSet([ctx.currentClaimId], ctx.jobId).has(ctx.currentClaimId);
+      if (retired) {
+        const next = this.nextTeachClaim(ctx.goalId, ctx.jobId, ctx.currentClaimId);
+        if (!next) {
+          ctx.goalReached = true;
+          throw new ToolError("The learner just set this claim aside or marked it known, and nothing else is left. Wrap up briefly; don't ask anything.");
+        }
+        ctx.currentClaimId = next;
+        ctx.textSinceGrade = 0; // the next claim needs its own explanation before a check
+        const line = this.repo.claim(next)!;
+        throw new ToolError(`The learner just set this claim aside or marked it known. Move on to [${next}] ${line.name}: ${line.statement}`);
+      }
+    }
+    if (input.kind === "check" && ctx.textSinceGrade < 40) {
+      throw new ToolError("Teach before you check: write the explanation (or the repair) for the learner first, then ask the check.");
+    }
+    if (input.kind === "problem" && this.openCard(ctx.chat.id)) throw new ToolError("A problem is still open. Grade it before posing another.");
+    // The rules decide which claims a card may speak for.
+    if (input.kind === "predict" || input.kind === "check") {
+      if (input.claimIds.length !== 1 || input.claimIds[0] !== ctx.currentClaimId) {
+        throw new ToolError(`A ${input.kind} card is about the claim being taught: claimIds must be ["${ctx.currentClaimId}"].`);
+      }
+    } else {
+      const allowed =
+        input.kind === "measure"
+          ? new Set(this.claimsStillToMeasure(ctx.goalId!, ctx.jobId))
+          : new Set(this.practiceClaims(ctx.chat.id));
+      const outside = input.claimIds.filter((id) => !allowed.has(id));
+      if (outside.length > 0) {
+        throw new ToolError(
+          input.kind === "measure"
+            ? `Measure only claims on Lati's current list; these aren't on it: ${outside.join(", ")}.`
+            : `These claims aren't in this practice session: ${outside.join(", ")}.`,
+        );
+      }
+    }
+    const card: Card = {
+      id: newId(),
+      kind: input.kind,
+      claimIds: input.claimIds,
+      question: input.question,
+      choices: input.choices ?? null,
+      answer: null,
+      verdict: null,
+      feedback: null,
+      modelSolution: input.modelSolution ?? null,
+    };
+    this.appendPart(ctx, { type: "card", card });
+    ctx.askedCard = true;
+    ctx.askedKind = input.kind;
+    return "Card shown. End your turn now; write nothing more.";
+  }
+
+  private toolGrade(ctx: JobCtx, input: ToolInput<"grade">): string {
+    const found = this.repo.findCard(ctx.chat.id, input.cardId);
+    if (!found) throw new ToolError(`No card ${input.cardId} in this chat.`);
+    const card = found.card;
+    if (card.kind === "predict") throw new ToolError("Predictions aren't graded. Resolve it in your explanation instead.");
+    if (!ctx.answered || ctx.answered.id !== card.id) {
+      throw new ToolError(ctx.answered ? `Grade card ${ctx.answered.id}, the one the learner just answered.` : "There's no new answer to grade.");
+    }
+    if (!card.answer) throw new ToolError("That card hasn't been answered yet.");
+    if (card.verdict !== null || ctx.cardUpdates.has(card.id)) throw new ToolError("That card was already graded.");
+    const answer = card.answer;
+    const confidence = answer.dontKnow ? null : answer.confidence;
+
+    // The learner may have set the claim aside or marked it known while this answer was being graded: that wins.
+    if ((card.kind === "check" || card.kind === "measure") && ctx.goalId) {
+      const parked = this.repo.parkedSet(ctx.goalId, null);
+      const selfReported = this.repo.selfReportedSet(card.claimIds, null);
+      if (card.claimIds.every((id) => parked.has(id) || selfReported.has(id))) {
+        ctx.cardUpdates.set(card.id, { verdict: null, feedback: null });
+        ctx.textSinceGrade = 0;
+        if (card.kind === "measure") return this.afterMeasureGrade(ctx);
+        ctx.currentClaimId = card.claimIds[0]!;
+        return this.nextClaimInstruction(ctx, "The learner has just set this claim aside or marked it known, so this answer isn't graded.");
+      }
+    }
+
+    let results: { claimId: string; verdict: "correct" | "partial" | "wrong" }[];
+    if (card.kind === "problem") {
+      if (!input.results) throw new ToolError("Grade a problem with results: one verdict per claim.");
+      const given = input.results.map((r) => r.claimId);
+      const bad = given.filter((id) => !card.claimIds.includes(id));
+      if (bad.length > 0) throw new ToolError(`These claims aren't on the card: ${bad.join(", ")}.`);
+      const missing = card.claimIds.filter((id) => !given.includes(id));
+      if (missing.length > 0 || new Set(given).size !== given.length) {
+        throw new ToolError(`Give exactly one verdict for each claim on the card: ${card.claimIds.join(", ")}.`);
+      }
+      // A problem that ended on "I'm stuck" is a miss, whatever came before.
+      results = input.results.map((r) => ({ claimId: r.claimId, verdict: answer.dontKnow ? "wrong" : r.verdict }));
+    } else {
+      if (!input.verdict) throw new ToolError("Give a verdict: correct, partial or wrong.");
+      results = card.claimIds.map((claimId) => ({ claimId, verdict: answer.dontKnow ? "wrong" : input.verdict! }));
+    }
+
+    for (const r of results) {
+      const type = evidenceForVerdict(card.kind, r.verdict);
+      this.repo.insertEvidence({
+        claimId: r.claimId,
+        type,
+        confidence,
+        chatId: ctx.chat.id,
+        goalId: ctx.goalId,
+        cardKind: card.kind,
+        note: input.feedback ?? null,
+        jobId: ctx.jobId,
+      });
+      ctx.touchedClaims.set(r.claimId, { kind: card.kind, good: r.verdict === "correct" && confidence !== "guessing" });
+    }
+    const overall =
+      results.every((r) => r.verdict === "correct") ? "correct" : results.some((r) => r.verdict !== "wrong") ? "partial" : "wrong";
+    ctx.cardUpdates.set(card.id, { verdict: overall, feedback: input.feedback ?? null });
+    ctx.textSinceGrade = 0;
+
+    if (card.kind === "problem") return "Graded; the learner now sees your model solution. In one line, credit a move they made or name where they got stuck, then end your turn.";
+    if (card.kind === "measure") return this.afterMeasureGrade(ctx);
+    return this.afterCheckGrade(ctx, card);
+  }
+
+  private claimsStillToMeasure(goalId: string, jobId: string | null): string[] {
+    const { states, edges } = this.goalState(goalId, jobId);
+    return claimsToMeasure(states, edges);
+  }
+
+  private afterMeasureGrade(ctx: JobCtx): string {
+    const { states, lines, edges } = this.goalState(ctx.goalId!, ctx.jobId);
+    const toMeasure = claimsToMeasure(states, edges);
+    if (toMeasure.length === 0) {
+      ctx.measureComplete = true;
+      return "Recorded. Measuring is complete. In two or three sentences, tell the learner what you found. Don't ask another question; Lati shows them the plan next.";
+    }
+    return `Recorded. Still to measure:\n${formatClaims(toMeasure.map((id) => lines.get(id)!))}\nAsk the next measure question.`;
+  }
+
+  private afterCheckGrade(ctx: JobCtx, card: Card): string {
+    const goalId = ctx.goalId!;
+    // The card was scoped to the claim being taught when it was asked.
+    const currentId = card.claimIds[0]!;
+    ctx.currentClaimId = currentId;
+    const row = this.repo.goalClaims(goalId).find((r) => r.claimId === currentId);
+    const known = this.repo.knownSet([currentId], ctx.jobId).has(currentId);
+    const decision = decideAfterCheck({
+      known,
+      checkAttempts: this.repo.checkAttempts(goalId, currentId),
+      proposals: this.repo.proposalsFor(goalId, currentId),
+      depth: row?.depth ?? 0,
+      isProposedPremise: row?.proposedFor != null,
+    });
+    switch (decision.type) {
+      case "advance":
+        return this.nextClaimInstruction(ctx, "Held.");
+      case "recheck":
+        return `Not held yet (check ${decision.attempt - 1} of ${MAX_RECHECKS + 1} before Lati asks for a missing premise). Repair what their reasoning shows, then ask a new check in a different form.`;
+      case "propose_premise":
+        ctx.requirePropose = true;
+        return "Still not held after repairs. Call propose_premise with the missing idea underneath that best explains the difficulty.";
+      case "park":
+        this.repo.logGoalChange(goalId, currentId, "parked", ctx.jobId);
+        return this.nextClaimInstruction(ctx, "Not held, and this claim is parked for now. Tell the learner in one calm sentence that you'll come back to it.");
+    }
+  }
+
+  private nextClaimInstruction(ctx: JobCtx, lead: string): string {
+    const goalId = ctx.goalId!;
+    const { states, lines } = this.goalState(goalId, ctx.jobId);
+    if (goalDone(states)) {
+      ctx.goalReached = true;
+      return `${lead} The goal is reached. Wrap up in two or three sentences: what they now hold and how it fits together. Don't ask anything.`;
+    }
+    const nextId = this.nextTeachClaim(goalId, ctx.jobId, ctx.currentClaimId);
+    if (!nextId) {
+      ctx.goalReached = true;
+      return `${lead} Nothing is left to teach. Wrap up briefly.`;
+    }
+    ctx.currentClaimId = nextId;
+    return `${lead} Next claim:\n${formatClaims([lines.get(nextId)!])}\nStart teaching it.`;
+  }
+
+  private toolPropose(ctx: JobCtx, input: ToolInput<"propose_premise">): string {
+    const goalId = ctx.goalId!;
+    if (!ctx.requirePropose) throw new ToolError("Lati hasn't asked for a missing premise yet. Repair and check again first.");
+    if (ctx.called.has("propose_premise")) throw new ToolError("You already proposed a premise this turn.");
+    if (input.claimId !== ctx.currentClaimId) throw new ToolError(`Propose a premise for the claim being taught (${ctx.currentClaimId}).`);
+    const row = this.repo.goalClaims(goalId).find((r) => r.claimId === input.claimId)!;
+    const dup = this.findDuplicate(input.statement, ctx.jobId);
+    let premiseId: string;
+    if (dup) {
+      premiseId = dup;
+    } else {
+      const claim = this.repo.insertClaim({ name: input.name, statement: input.statement, jobId: ctx.jobId });
+      this.repo.addSource(claim.id, "chat", ctx.chat.id, ctx.chat.title, ctx.jobId);
+      premiseId = claim.id;
+    }
+    this.repo.insertEdge(premiseId, input.claimId, ctx.jobId);
+    const added = this.repo.addGoalClaim(goalId, premiseId, "remediation", row.depth + 1, ctx.jobId, input.claimId);
+    if (added) this.repo.logGoalChange(goalId, premiseId, "added", ctx.jobId);
+    else throw new ToolError("That claim is already part of this goal. Propose a different missing idea.");
+    const known = this.repo.knownSet([premiseId], ctx.jobId).has(premiseId);
+    if (known) {
+      return "That premise is already known. It still counts as a proposal. Re-explain the original claim building on it, then check again.";
+    }
+    ctx.currentClaimId = premiseId;
+    const claim = this.repo.claim(premiseId)!;
+    return `Added. Teach it now, then Lati returns to the original claim:\n${formatClaims([{ id: claim.id, name: claim.name, statement: claim.statement, status: "unknown" }])}`;
+  }
+
+  // ─── After commit ──────────────────────────────────────────────────────
+
+  private afterCommit(ctx: JobCtx): void {
+    const now = new Date();
+    for (const [cardId, update] of ctx.cardUpdates) {
+      this.repo.updateCard(ctx.chat.id, cardId, (c) => ({ ...c, verdict: update.verdict, feedback: update.feedback }));
+    }
+    if (ctx.kind === "teach" && ctx.goalId) this.repo.updateGoal(ctx.goalId, { currentClaimId: ctx.currentClaimId });
+    for (const [claimId, touch] of ctx.touchedClaims) {
+      const current = this.repo.schedule(claimId);
+      if (touch.kind === "problem") {
+        // Practising early is welcome, but only a due review moves the interval up; a miss always resets it.
+        const due = !current || current.dueAt <= now.toISOString();
+        if (!touch.good || due) {
+          const next = current ? nextSchedule(current, touch.good === true, now) : firstSchedule(now);
+          this.repo.setSchedule(claimId, next.step, next.dueAt);
+        }
+      } else if (!current && this.repo.knownSet([claimId]).has(claimId)) {
+        const first = firstSchedule(now);
+        this.repo.setSchedule(claimId, first.step, first.dueAt);
+      }
+    }
+
+    if (!ctx.goalId) return;
+    const goal = this.repo.goal(ctx.goalId)!;
+    if (ctx.kind === "draft" && ctx.draftSubmitted) {
+      this.repo.updateGoal(goal.id, { stage: "measure" });
+      ctx.continueAfter = true;
+      return;
+    }
+    if (goal.stage === "measure" && (ctx.kind === "measure" || ctx.measureComplete)) {
+      const { states, edges } = this.goalState(goal.id, null);
+      if (claimsToMeasure(states, edges).length === 0) {
+        this.repo.updateGoal(goal.id, { stage: "plan" });
+        this.repo.insertMessage(ctx.chat.id, "system", [
+          { type: "notice", tone: "progress", text: "Measuring is done. Your plan is ready.", action: "show-plan" },
+        ]);
+      }
+    }
+    if (goal.stage === "teach") {
+      const { states } = this.goalState(goal.id, null);
+      // A Teach job that commits with no card waiting (say the learner set its claim aside mid-job) needs a next step.
+      if (ctx.kind === "teach" && !this.openCard(ctx.chat.id) && !goalDone(states)) ctx.continueAfter = true;
+      if (goalDone(states)) {
+        this.repo.updateGoal(goal.id, { stage: "done", currentClaimId: null });
+        this.repo.insertMessage(ctx.chat.id, "system", [{ type: "notice", tone: "progress", text: "Goal reached." }]);
+      }
+    }
+  }
+}
+
+export class ToolError extends Error {}

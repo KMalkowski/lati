@@ -1,0 +1,38 @@
+// Bundles the Electron main and preload processes with esbuild.
+import { build, context } from "esbuild";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const watch = process.argv.includes("--watch");
+
+const common = {
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  target: "node24",
+  sourcemap: true,
+  logLevel: "info",
+  outdir: path.join(root, "dist"),
+  outExtension: { ".js": ".cjs" },
+  // Electron provides these; the Agent SDK ships its own native CLI binaries.
+  external: ["electron", "@anthropic-ai/claude-agent-sdk"],
+};
+
+const entries = [
+  // Main is ESM (the Agent SDK is ESM-only); the sandboxed preload must be CJS.
+  {
+    ...common,
+    format: "esm",
+    outExtension: { ".js": ".mjs" },
+    entryPoints: { main: path.join(root, "src/main.ts") },
+    banner: { js: "import { createRequire as __latiCreateRequire } from 'node:module'; const require = __latiCreateRequire(import.meta.url);" },
+  },
+  { ...common, entryPoints: { preload: path.join(root, "src/preload.ts") } },
+];
+
+if (watch) {
+  for (const options of entries) await (await context(options)).watch();
+} else {
+  for (const options of entries) await build(options);
+}

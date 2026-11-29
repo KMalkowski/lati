@@ -1,0 +1,379 @@
+import { z } from "zod";
+
+// ─── Learning vocabulary (see docs/mvp-spec.md "Words we use") ─────────────
+
+export const EvidenceType = z.enum([
+  "taught",
+  "explained_back",
+  "checked_correct",
+  "checked_wrong",
+  "recalled",
+  "missed",
+  "self_reported",
+]);
+export type EvidenceType = z.infer<typeof EvidenceType>;
+
+export const Confidence = z.enum(["sure", "unsure", "guessing"]);
+export type Confidence = z.infer<typeof Confidence>;
+
+export const Stage = z.enum(["draft", "measure", "plan", "teach", "done"]);
+export type Stage = z.infer<typeof Stage>;
+
+export const ChatKind = z.enum(["goal", "practice", "free"]);
+export type ChatKind = z.infer<typeof ChatKind>;
+
+export const ClaimStatus = z.enum(["known", "unknown", "parked", "pending"]);
+export type ClaimStatus = z.infer<typeof ClaimStatus>;
+
+export interface Claim {
+  id: string;
+  name: string;
+  statement: string;
+  aliases: string[];
+  origin: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Edge {
+  id: string;
+  premiseId: string;
+  claimId: string;
+  createdAt: string;
+}
+
+export interface Evidence {
+  id: string;
+  claimId: string;
+  type: EvidenceType;
+  confidence: Confidence | null;
+  chatId: string | null;
+  goalId: string | null;
+  note: string | null;
+  createdAt: string;
+}
+
+export interface Goal {
+  id: string;
+  chatId: string;
+  title: string;
+  stage: Stage;
+  currentClaimId: string | null;
+  startDate: string | null;
+  endDate: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const GoalClaimRole = z.enum(["target", "draft", "remediation"]);
+export type GoalClaimRole = z.infer<typeof GoalClaimRole>;
+
+export interface GoalClaim {
+  goalId: string;
+  claimId: string;
+  role: GoalClaimRole;
+  parked: boolean;
+  checkAttempts: number;
+  proposals: number;
+  depth: number;
+}
+
+export interface Chat {
+  id: string;
+  kind: ChatKind;
+  title: string;
+  goalId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ─── Cards: tutor messages the learner answers in place ───────────────────
+
+export const CardKind = z.enum(["measure", "predict", "check", "problem"]);
+export type CardKind = z.infer<typeof CardKind>;
+
+export const CardAnswer = z.object({
+  text: z.string().max(20_000),
+  choice: z.string().max(2_000).nullable(),
+  confidence: Confidence.nullable(),
+  reasoning: z.string().max(20_000),
+  dontKnow: z.boolean(),
+});
+export type CardAnswer = z.infer<typeof CardAnswer>;
+
+export const Verdict = z.enum(["correct", "partial", "wrong"]);
+export type Verdict = z.infer<typeof Verdict>;
+
+export interface Card {
+  id: string;
+  kind: CardKind;
+  claimIds: string[];
+  question: string;
+  choices: string[] | null;
+  answer: CardAnswer | null;
+  verdict: Verdict | null;
+  feedback: string | null;
+  /** Practice only: the tutor's committed solution, revealed after grading. */
+  modelSolution: string | null;
+}
+
+export type MessagePart =
+  | { type: "text"; text: string }
+  | { type: "card"; card: Card }
+  | { type: "notice"; tone: "info" | "progress" | "warning"; text: string; action?: "show-plan" };
+
+export interface Message {
+  id: string;
+  chatId: string;
+  role: "user" | "tutor" | "system";
+  parts: MessagePart[];
+  createdAt: string;
+}
+
+// ─── Jobs ─────────────────────────────────────────────────────────────────
+
+export const JobKind = z.enum(["draft", "measure", "teach", "practice", "chat"]);
+export type JobKind = z.infer<typeof JobKind>;
+
+export const JobStatus = z.enum(["queued", "running", "done", "failed", "cancelled"]);
+export type JobStatus = z.infer<typeof JobStatus>;
+
+/** T3 Code's failure classes. */
+export const FailureClass = z.enum([
+  "usage_limit",
+  "provider_error",
+  "transport_error",
+  "permission_error",
+  "validation_error",
+  "stalled",
+  "unknown",
+]);
+export type FailureClass = z.infer<typeof FailureClass>;
+
+export interface JobState {
+  id: string;
+  chatId: string;
+  kind: JobKind;
+  status: JobStatus;
+  /** Shown while running: "Thinking", "Searching the web", "Retrying (2/10)". */
+  activity: string | null;
+  error: { class: FailureClass; message: string } | null;
+}
+
+// ─── Views returned to the renderer ───────────────────────────────────────
+
+export interface PlanItem {
+  claim: Claim;
+  status: ClaimStatus;
+  role: GoalClaimRole;
+  selfReported: boolean;
+  /** False when only a known or parked claim rests on it, so it won't be taught. */
+  needed: boolean;
+  /** Ids of plan items this one rests on. */
+  premiseIds: string[];
+}
+
+export interface GoalView {
+  goal: Goal;
+  /** Plan claims in teaching order (premises first). Includes known/parked for context. */
+  plan: PlanItem[];
+  counts: { known: number; unknown: number; parked: number; total: number };
+}
+
+export interface ChatView {
+  chat: Chat;
+  messages: Message[];
+  goal: GoalView | null;
+  job: JobState | null;
+  queued: number;
+  /** "retry": a step failed or was stopped; "continue": a stage is idle with no open card. */
+  resume: "retry" | "continue" | null;
+  /** The card the learner may answer now, decided by the server's rules. */
+  openCardId: string | null;
+}
+
+export interface ChatSummary {
+  id: string;
+  kind: ChatKind;
+  title: string;
+  goalId: string | null;
+  stage: Stage | null;
+  updatedAt: string;
+  running: boolean;
+}
+
+export interface GraphNodeView {
+  id: string;
+  name: string;
+  statement: string;
+  status: ClaimStatus;
+  inGoal: boolean;
+  target: boolean;
+}
+
+export interface GraphView {
+  nodes: GraphNodeView[];
+  edges: { id: string; premiseId: string; claimId: string; pending: boolean }[];
+  totalClaims: number;
+  truncated: boolean;
+}
+
+export interface ClaimDetail {
+  claim: Claim;
+  status: ClaimStatus;
+  premises: Claim[];
+  dependents: Claim[];
+  evidence: Evidence[];
+  sources: { kind: string; ref: string; label: string }[];
+  nextReview: string | null;
+}
+
+/** Providers Lati can drive. Codex and Antigravity (ACP) join this list later. */
+export const ProviderId = z.enum(["claude"]);
+export type ProviderId = z.infer<typeof ProviderId>;
+
+export interface ProviderStatus {
+  id: ProviderId;
+  name: string;
+  installed: boolean;
+  version: string | null;
+  path: string | null;
+  authenticated: boolean | null;
+  message: string | null;
+}
+
+export interface PromptView {
+  id: PromptId;
+  title: string;
+  description: string;
+  body: string;
+  defaultBody: string;
+  edited: boolean;
+  /** The default changed since the user edited this prompt. */
+  defaultChanged: boolean;
+}
+
+export const PromptId = z.enum(["core", "draft", "measure", "teach", "practice"]);
+export type PromptId = z.infer<typeof PromptId>;
+
+export const TutorModel = z.enum(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
+export type TutorModel = z.infer<typeof TutorModel>;
+
+export const Settings = z.object({
+  tutorModel: TutorModel,
+});
+export type Settings = z.infer<typeof Settings>;
+
+export interface ImportResult {
+  claims: number;
+  mergedClaims: number;
+  edges: number;
+  skippedEdges: number;
+  sessions: number;
+  warnings: string[];
+}
+
+export interface PracticeSummary {
+  due: number;
+  known: number;
+  nextDue: string | null;
+}
+
+// ─── RPC surface (renderer → main). Inputs are validated in main. ─────────
+
+/** Row ids are ULIDs; validating them keeps arbitrary strings out of SQL and file paths. */
+const Id = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/, "Invalid id");
+
+export const RpcInputs = {
+  "app.bootstrap": z.object({}),
+  "providers.refresh": z.object({}),
+  "chats.list": z.object({}),
+  "chats.get": z.object({ chatId: Id }),
+  "chats.createGoal": z.object({ text: z.string().trim().min(1).max(4_000) }),
+  "chats.createFree": z.object({}),
+  "chats.createPractice": z.object({}),
+  "chats.send": z.object({ chatId: Id, text: z.string().trim().min(1).max(20_000) }),
+  "chats.answerCard": z.object({ chatId: Id, cardId: Id, answer: CardAnswer }),
+  "chats.nextProblem": z.object({ chatId: Id }),
+  "chats.cancel": z.object({ chatId: Id }),
+  "chats.retry": z.object({ chatId: Id }),
+  "chats.rename": z.object({ chatId: Id, title: z.string().trim().min(1).max(200) }),
+  "chats.delete": z.object({ chatId: Id }),
+  "goals.planAction": z.object({
+    goalId: Id,
+    claimId: Id,
+    action: z.enum(["know", "unknow", "park", "unpark"]),
+  }),
+  "goals.start": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
+  "graph.get": z.object({ goalId: Id.nullable() }),
+  "graph.claim": z.object({ claimId: Id }),
+  "graph.search": z.object({ query: z.string().max(500) }),
+  "import.learnHarness": z.object({ path: z.string().nullable() }),
+  "prompts.list": z.object({}),
+  "prompts.save": z.object({ id: PromptId, body: z.string().min(1).max(100_000) }),
+  "prompts.reset": z.object({ id: PromptId }),
+  "settings.save": Settings.partial(),
+  "data.export": z.object({}),
+} as const;
+
+export type RpcMethod = keyof typeof RpcInputs;
+export type RpcInput<M extends RpcMethod> = z.infer<(typeof RpcInputs)[M]>;
+
+export interface Bootstrap {
+  providers: ProviderStatus[];
+  settings: Settings;
+  chats: ChatSummary[];
+  practice: PracticeSummary;
+  claimCount: number;
+  dataDir: string;
+}
+
+export interface RpcOutputs {
+  "app.bootstrap": Bootstrap;
+  "providers.refresh": ProviderStatus[];
+  "chats.list": ChatSummary[];
+  "chats.get": ChatView;
+  "chats.createGoal": { chatId: string };
+  "chats.createFree": { chatId: string };
+  "chats.createPractice": { chatId: string };
+  "chats.send": { ok: true };
+  "chats.answerCard": { ok: true };
+  "chats.nextProblem": { ok: true };
+  "chats.cancel": { ok: true };
+  "chats.retry": { ok: true };
+  "chats.rename": { ok: true };
+  "chats.delete": { ok: true };
+  "goals.planAction": { ok: true };
+  "goals.start": { ok: true };
+  "graph.get": GraphView;
+  "graph.claim": ClaimDetail;
+  "graph.search": Claim[];
+  "import.learnHarness": ImportResult | null;
+  "prompts.list": PromptView[];
+  "prompts.save": PromptView;
+  "prompts.reset": PromptView;
+  "settings.save": Settings;
+  "data.export": { path: string } | null;
+}
+
+export type RpcResult<M extends RpcMethod> =
+  | { ok: true; value: RpcOutputs[M] }
+  | { ok: false; error: string };
+
+/** Push events (main → renderer). Payloads stay small; the renderer refetches. */
+export type ServerEvent =
+  | { type: "chat.changed"; chatId: string }
+  /** Streaming text of the block that will become part `partIndex` of the message. */
+  | { type: "chat.delta"; chatId: string; messageId: string; partIndex: number; text: string }
+  | { type: "chats.changed" }
+  | { type: "graph.changed" }
+  | { type: "providers.changed" };
+
+export const IPC_INVOKE = "lati:invoke";
+export const IPC_EVENT = "lati:event";
+
+export interface LatiBridge {
+  invoke<M extends RpcMethod>(method: M, input: RpcInput<M>): Promise<RpcResult<M>>;
+  onEvent(listener: (event: ServerEvent) => void): () => void;
+  platform: string;
+}

@@ -1,0 +1,126 @@
+import { CardKind, type JobKind, Verdict } from "@lati/contracts";
+import { z } from "zod";
+
+/**
+ * Tutor tool schemas (served over MCP by the desktop app). Every call is
+ * validated against these; a bad call returns a clear error so the agent can
+ * fix it and retry in the same turn.
+ */
+
+const claimText = {
+  name: z.string().trim().min(1).max(80).describe("2–5 word label, like a glossary headword."),
+  statement: z.string().trim().min(3).max(600).describe("One plain sentence, true as stated."),
+};
+
+export const ToolInputs = {
+  search_claims: {
+    query: z.string().trim().min(1).max(300).describe("Words describing the idea to look for."),
+  },
+  get_claim: {
+    claimId: z.string().min(1),
+  },
+  add_draft_tree: {
+    targets: z
+      .array(z.string().min(1))
+      .min(1)
+      .max(3)
+      .describe("Keys of the target claims: what the learner will hold when the goal is reached."),
+    claims: z
+      .array(
+        z.union([
+          z.object({ key: z.string().min(1).max(40), ...claimText }),
+          z.object({
+            key: z.string().min(1).max(40),
+            existingId: z.string().min(1).describe("Reuse a claim already in the learner's graph."),
+          }),
+        ]),
+      )
+      .min(1)
+      .max(60),
+    edges: z
+      .array(
+        z.object({
+          premise: z.string().min(1).describe("Key of the claim that is rested on."),
+          claim: z.string().min(1).describe("Key of the claim that rests on it."),
+        }),
+      )
+      .max(120),
+  },
+  ask: {
+    kind: CardKind.describe("measure: Measure question. predict / check: Teach cycle. problem: Practice."),
+    question: z.string().trim().min(3).max(8_000).describe("Markdown; LaTeX for math."),
+    choices: z
+      .array(z.string().trim().min(1).max(500))
+      .min(2)
+      .max(6)
+      .optional()
+      .describe("Multiple-choice options. Omit for a free answer."),
+    claimIds: z.array(z.string().min(1)).min(1).max(8).describe("Every claim this question is about."),
+    modelSolution: z
+      .string()
+      .trim()
+      .min(1)
+      .max(8_000)
+      .optional()
+      .describe("The answer you'd accept and why (problem: your worked solution). Required for problems. Hidden until graded."),
+  },
+  grade: {
+    cardId: z.string().min(1),
+    verdict: Verdict.optional().describe("measure / check: the verdict on the answer."),
+    results: z
+      .array(z.object({ claimId: z.string().min(1), verdict: Verdict }))
+      .min(1)
+      .max(8)
+      .optional()
+      .describe("problem: one verdict per claim the problem exercised."),
+    feedback: z.string().trim().max(2_000).optional().describe("One or two sentences shown on the card."),
+  },
+  propose_premise: {
+    claimId: z.string().min(1).describe("The claim the learner is stuck on."),
+    ...claimText,
+  },
+} satisfies Record<string, z.ZodRawShape>;
+
+export type ToolName = keyof typeof ToolInputs;
+export type ToolInput<N extends ToolName> = z.infer<z.ZodObject<(typeof ToolInputs)[N]>>;
+
+export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
+  search_claims: "Search the learner's knowledge graph for claims with a similar meaning. Returns ids, names, statements and status.",
+  get_claim: "Read one claim with its premises, dependents and evidence.",
+  add_draft_tree:
+    "Submit the whole draft tree in one call: target claims, the claims they rest on, and premise → claim edges. Reuse existing claims with existingId.",
+  ask: "Show the learner a question card. They answer in the card with their confidence and reasoning. End your turn after calling it.",
+  grade: "Grade the learner's answer on a card. Lati records the evidence and replies with what to do next.",
+  propose_premise:
+    "Propose a missing premise under a claim the learner is still stuck on after repairs. Lati teaches it next, then returns to the claim.",
+};
+
+export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
+  draft: ["search_claims", "get_claim", "add_draft_tree"],
+  measure: ["search_claims", "get_claim", "ask", "grade"],
+  teach: ["get_claim", "ask", "grade", "propose_premise"],
+  practice: ["get_claim", "ask", "grade"],
+  chat: ["search_claims", "get_claim"],
+};
+
+/** Which card kinds a job may create. */
+export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {
+  draft: [],
+  measure: ["measure"],
+  teach: ["predict", "check"],
+  practice: ["problem"],
+  chat: [],
+};
+
+export function parseToolInput<N extends ToolName>(name: N, input: unknown): ToolInput<N> {
+  return z.object(ToolInputs[name]).parse(input) as unknown as ToolInput<N>;
+}
+
+export function formatZodError(error: unknown): string {
+  if (error instanceof z.ZodError) {
+    return error.issues
+      .map((i) => `${i.path.length > 0 ? i.path.join(".") : "input"}: ${i.message}`)
+      .join("; ");
+  }
+  return error instanceof Error ? error.message : String(error);
+}

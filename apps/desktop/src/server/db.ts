@@ -1,0 +1,298 @@
+import { DatabaseSync } from "node:sqlite";
+import { normalizeStatement } from "@lati/learning-core";
+import { monotonicFactory } from "ulid";
+
+/**
+ * Local SQLite (node:sqlite, built into Electron's Node — no native modules).
+ * Sync-ready: every row has a ULID and updated_at, and an append-only
+ * change_log (filled by triggers) records every write.
+ */
+
+export type Db = DatabaseSync;
+
+const ulidFactory = monotonicFactory();
+export const newId = (): string => ulidFactory();
+export const nowIso = (): string => new Date().toISOString();
+
+const SYNCED_TABLES = [
+  "claims",
+  "edges",
+  "evidence",
+  "claim_sources",
+  "claim_edits",
+  "goals",
+  "goal_claims",
+  "goal_log",
+  "chats",
+  "messages",
+  "schedule",
+  "prompts",
+  "settings",
+] as const;
+
+type Migration = string | ((db: Db) => void);
+
+function rebuildNorms(db: Db): void {
+  const update = db.prepare("UPDATE claims SET norm = ? WHERE id = ?");
+  for (const row of db.prepare("SELECT id, statement FROM claims").all() as { id: string; statement: string }[]) {
+    update.run(normalizeStatement(row.statement), row.id);
+  }
+}
+
+const MIGRATIONS: Migration[] = [
+  `
+  CREATE TABLE claims (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    aliases TEXT NOT NULL DEFAULT '[]',
+    origin TEXT,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX claims_origin ON claims(origin) WHERE origin IS NOT NULL;
+
+  CREATE VIRTUAL TABLE claims_fts USING fts5(name, statement, aliases, content='claims', content_rowid='rowid');
+  CREATE TRIGGER claims_fts_ai AFTER INSERT ON claims BEGIN
+    INSERT INTO claims_fts(rowid, name, statement, aliases) VALUES (new.rowid, new.name, new.statement, new.aliases);
+  END;
+  CREATE TRIGGER claims_fts_ad AFTER DELETE ON claims BEGIN
+    INSERT INTO claims_fts(claims_fts, rowid, name, statement, aliases) VALUES ('delete', old.rowid, old.name, old.statement, old.aliases);
+  END;
+  CREATE TRIGGER claims_fts_au AFTER UPDATE ON claims BEGIN
+    INSERT INTO claims_fts(claims_fts, rowid, name, statement, aliases) VALUES ('delete', old.rowid, old.name, old.statement, old.aliases);
+    INSERT INTO claims_fts(rowid, name, statement, aliases) VALUES (new.rowid, new.name, new.statement, new.aliases);
+  END;
+
+  CREATE TABLE claim_edits (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    old_name TEXT NOT NULL,
+    old_statement TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE edges (
+    id TEXT PRIMARY KEY,
+    premise_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    origin TEXT,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (premise_id, claim_id),
+    CHECK (premise_id <> claim_id)
+  );
+  CREATE INDEX edges_claim ON edges(claim_id);
+  CREATE INDEX edges_premise ON edges(premise_id);
+
+  CREATE TABLE claim_sources (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    label TEXT NOT NULL,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (claim_id, kind, ref)
+  );
+
+  CREATE TABLE chats (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('goal', 'practice', 'free')),
+    title TEXT NOT NULL,
+    goal_id TEXT,
+    provider_session_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE messages (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'tutor', 'system')),
+    parts TEXT NOT NULL,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX messages_chat ON messages(chat_id, id);
+
+  CREATE TABLE goals (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    current_claim_id TEXT,
+    start_date TEXT,
+    end_date TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE goal_claims (
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('target', 'draft', 'remediation')),
+    proposed_for TEXT,
+    depth INTEGER NOT NULL DEFAULT 0,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (goal_id, claim_id)
+  );
+
+  -- Plan changes per goal, for the burndown chart (added by remediation, parked, un-parked).
+  CREATE TABLE goal_log (
+    id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    claim_id TEXT NOT NULL,
+    change TEXT NOT NULL CHECK (change IN ('added', 'parked', 'unparked')),
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE evidence (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    type TEXT NOT NULL,
+    confidence TEXT,
+    chat_id TEXT,
+    goal_id TEXT,
+    card_kind TEXT,
+    note TEXT,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX evidence_claim ON evidence(claim_id, created_at);
+
+  CREATE TABLE schedule (
+    claim_id TEXT PRIMARY KEY REFERENCES claims(id) ON DELETE CASCADE,
+    step INTEGER NOT NULL,
+    due_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    prompt_versions TEXT NOT NULL,
+    input TEXT NOT NULL DEFAULT '{}',
+    turns INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE prompts (
+    id TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    base_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE settings (
+    id TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE imports (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    path TEXT NOT NULL,
+    stats TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE change_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name TEXT NOT NULL,
+    row_id TEXT NOT NULL,
+    op TEXT NOT NULL,
+    at TEXT NOT NULL
+  );
+  `,
+  // 2: exact-duplicate key, so duplicate checks don't depend on search ranking.
+  (db) => {
+    db.exec("ALTER TABLE claims ADD COLUMN norm TEXT");
+    const update = db.prepare("UPDATE claims SET norm = ? WHERE id = ?");
+    for (const row of db.prepare("SELECT id, statement FROM claims").all() as { id: string; statement: string }[]) {
+      update.run(normalizeStatement(row.statement), row.id);
+    }
+    db.exec("CREATE INDEX claims_norm ON claims(norm)");
+  },
+  // 3 and 4: the duplicate key keeps meaning-bearing symbols and grouping (x < 0 vs x > 0, f(a + b) vs f(a) + b).
+  (db) => rebuildNorms(db),
+  (db) => rebuildNorms(db),
+  // 5: primes and apostrophes inside words stay in the key (f'(x) vs f(x)).
+  (db) => rebuildNorms(db),
+  // 6: quoted phrases lose their quotes as a pair.
+  (db) => rebuildNorms(db),
+];
+
+function changeLogTriggers(table: string): string {
+  const key = table === "goal_claims" ? "NEW.goal_id || ':' || NEW.claim_id" : table === "schedule" ? "NEW.claim_id" : "NEW.id";
+  const oldKey = key.replaceAll("NEW.", "OLD.");
+  return `
+  CREATE TRIGGER ${table}_log_i AFTER INSERT ON ${table} BEGIN
+    INSERT INTO change_log(table_name, row_id, op, at) VALUES ('${table}', ${key}, 'insert', strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+  END;
+  CREATE TRIGGER ${table}_log_u AFTER UPDATE ON ${table} BEGIN
+    INSERT INTO change_log(table_name, row_id, op, at) VALUES ('${table}', ${key}, 'update', strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+  END;
+  CREATE TRIGGER ${table}_log_d AFTER DELETE ON ${table} BEGIN
+    INSERT INTO change_log(table_name, row_id, op, at) VALUES ('${table}', ${oldKey}, 'delete', strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+  END;`;
+}
+
+export function openDb(file: string): Db {
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+  migrate(db);
+  return db;
+}
+
+function migrate(db: Db): void {
+  const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  for (let v = version; v < MIGRATIONS.length; v++) {
+    transaction(db, () => {
+      const m = MIGRATIONS[v]!;
+      if (typeof m === "string") db.exec(m);
+      else m(db);
+      if (v === 0) for (const t of SYNCED_TABLES) db.exec(changeLogTriggers(t));
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+    });
+  }
+}
+
+const open = new WeakSet<Db>();
+/** Runs `fn` in one transaction; nested calls join the outer one. */
+export function transaction<T>(db: Db, fn: () => T): T {
+  if (open.has(db)) return fn();
+  db.exec("BEGIN IMMEDIATE");
+  open.add(db);
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  } finally {
+    open.delete(db);
+  }
+}
+
+/** Tables whose rows a job writes as pending (job_id set) until it commits. */
+export const PENDING_TABLES = ["claims", "edges", "claim_sources", "evidence", "goal_claims", "goal_log"] as const;

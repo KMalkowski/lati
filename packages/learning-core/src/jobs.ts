@@ -1,0 +1,133 @@
+import type { CardAnswer, CardKind, ClaimStatus, JobKind, Stage } from "@lati/contracts";
+
+/**
+ * Job instructions: the <job> user turn Lati sends the Tutor. Code steers,
+ * the agent fills in. Kept terse; the method lives in the prompts.
+ */
+
+export interface ClaimLine {
+  id: string;
+  name: string;
+  statement: string;
+  status: ClaimStatus;
+  target?: boolean;
+  premiseIds?: string[];
+}
+
+export interface AnsweredCard {
+  id: string;
+  kind: CardKind;
+  question: string;
+  choices: string[] | null;
+  answer: CardAnswer;
+  answerKey: string | null;
+}
+
+export function formatClaims(claims: readonly ClaimLine[]): string {
+  if (claims.length === 0) return "(none)";
+  return claims
+    .map((c) => {
+      const tags = [c.status, c.target ? "target" : null].filter(Boolean).join(", ");
+      const rests = c.premiseIds && c.premiseIds.length > 0 ? ` — rests on ${c.premiseIds.join(", ")}` : "";
+      return `- [${c.id}] ${c.name} (${tags}): ${c.statement}${rests}`;
+    })
+    .join("\n");
+}
+
+export function formatAnswer(card: AnsweredCard): string {
+  const a = card.answer;
+  const lines = [`Card ${card.id} (${card.kind}): ${card.question}`];
+  if (card.choices) lines.push(`Choices: ${card.choices.map((c, i) => `${String.fromCharCode(65 + i)}) ${c}`).join("  ")}`);
+  if (a.dontKnow) {
+    lines.push("Learner: \"I don't know\" (declined to guess).");
+  } else {
+    if (a.choice) lines.push(`Picked: ${a.choice}`);
+    if (a.text.trim()) lines.push(`Answer: ${a.text.trim()}`);
+    lines.push(`Confidence: ${a.confidence ?? "not given"}`);
+  }
+  if (a.reasoning.trim()) lines.push(`Why they think so: ${a.reasoning.trim()}`);
+  if (card.answerKey) lines.push(`Your answer key: ${card.answerKey}`);
+  return lines.join("\n");
+}
+
+function job(body: string[]): string {
+  return `<job>\n${body.filter((l) => l !== "").join("\n\n")}\n</job>`;
+}
+
+export function draftJob(input: { goal: string; learnerMessage: string | null }): string {
+  return job([
+    `Goal, in the learner's words: ${input.goal}`,
+    input.learnerMessage ? `Learner's latest message: ${input.learnerMessage}` : "",
+    "Draft the claim tree for this goal and submit it with add_draft_tree, unless the goal first needs one clarifying question.",
+  ]);
+}
+
+export function measureJob(input: {
+  goal: string;
+  claims: readonly ClaimLine[];
+  toMeasure: readonly ClaimLine[];
+  answered: AnsweredCard | null;
+}): string {
+  return job([
+    `Goal: ${input.goal}`,
+    `Draft claims:\n${formatClaims(input.claims)}`,
+    input.answered ? `The learner answered:\n${formatAnswer(input.answered)}\n\nGrade it first.` : "",
+    `Still to measure (top-down):\n${formatClaims(input.toMeasure)}`,
+    "Ask the next measure question.",
+  ]);
+}
+
+export function teachJob(input: {
+  goal: string;
+  current: ClaimLine;
+  premises: readonly ClaimLine[];
+  attempt: number;
+  answered: AnsweredCard | null;
+  note: string | null;
+}): string {
+  return job([
+    `Goal: ${input.goal}`,
+    `Claim to teach now:\n${formatClaims([input.current])}`,
+    `It rests on:\n${formatClaims(input.premises)}`,
+    input.attempt > 1 ? `This is check attempt ${input.attempt} for this claim.` : "",
+    input.note ?? "",
+    input.answered
+      ? `The learner answered:\n${formatAnswer(input.answered)}\n\n${input.answered.kind === "check" ? "Grade it first." : "Resolve the prediction, then explain."}`
+      : "Start teaching this claim.",
+  ]);
+}
+
+export function practiceJob(input: {
+  claims: readonly ClaimLine[];
+  answered: AnsweredCard | null;
+  next: boolean;
+}): string {
+  return job([
+    `Claims to practice (due first):\n${formatClaims(input.claims)}`,
+    input.answered
+      ? `The learner submitted:\n${formatAnswer(input.answered)}\n\nIf they solved it or want to stop, grade it. If it's a wrong attempt, point to the first error and let them try again. If they're stuck or ask for help, give the next hint. If they're on track, let them continue.`
+      : "",
+    input.next ? "Pose the next problem." : "",
+  ]);
+}
+
+export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: string | null }): string {
+  return job([
+    `Free message from the learner (stage: ${input.stage}):\n${input.message}`,
+    input.openCard
+      ? `An open card is waiting for their answer: "${input.openCard}". Answer their message, then point them back to it. Don't create a new card.`
+      : "Answer their message.",
+  ]);
+}
+
+export function missingToolFollowUp(missing: string): string {
+  return job([`You ended your turn without calling ${missing}. Call it now.`]);
+}
+
+export const JOB_FOR_STAGE: Record<Stage, JobKind | null> = {
+  draft: "draft",
+  measure: "measure",
+  plan: null,
+  teach: "teach",
+  done: null,
+};

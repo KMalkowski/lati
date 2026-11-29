@@ -2,4 +2,58 @@
 
 # Lati
 
-Created in [T3 Code](https://t3.codes).
+A macOS learning app. Tell it what you want to understand. It finds the ideas your goal rests on, measures which ones you already hold, and teaches the rest one reasoning step at a time. Then it brings them back in spaced practice.
+
+Lati runs on the Claude Code you already have, so there are no API keys and no billing. The learning design is in [docs/mvp-spec.md](docs/mvp-spec.md).
+
+## Run it
+
+Requires macOS, Node 24+, and [Claude Code](https://claude.com/claude-code) installed and signed in (`claude` once in a terminal).
+
+```bash
+corepack enable pnpm
+pnpm install
+pnpm dev        # Vite + Electron with reload
+pnpm check      # typecheck, lint, tests
+```
+
+`pnpm build && pnpm start` runs the production bundle. Data lives in `~/Library/Application Support/Lati/data` (override with `LATI_DATA_DIR`).
+
+## How it fits together
+
+```
+apps/desktop      Electron main process + the local server
+  src/server/     SQLite (node:sqlite), repository, job engine, MCP tools, LearnHarness import
+apps/web          Renderer: Vite + React + TanStack Router + Tailwind
+packages/contracts      Shared types and the IPC surface (zod-validated in main)
+packages/learning-core  Pure learning rules: known/plan/frontier, measure walk, recheck ladder,
+                        scheduler, tutor prompts, tool schemas, job texts, LearnHarness parser
+packages/providers      Provider interface + the Claude Code adapter (Claude Agent SDK)
+```
+
+**Code steers, the agent fills in.** The engine holds each goal's stage (Draft → Measure → Plan → Teach → Done, with Practice as its own session) and gives the tutor one job at a time. The tutor writes only through Lati's MCP tools: `search_claims`, `get_claim`, `add_draft_tree`, `ask`, `grade` and `propose_premise`. Every call is schema-checked. A job's graph writes stay pending until it finishes, then commit in one transaction. If the job fails or is cancelled, they are discarded.
+
+**Claude Code integration.** This follows T3 Code's approach: the Agent SDK drives the user's installed `claude` binary.
+- Lati's prompt replaces the system prompt.
+- Each chat runs in its own empty folder.
+- Bash, file and agent tools are disabled; only web search/fetch and Lati's tools are available.
+- User settings and other MCP servers aren't loaded.
+- Stalls (3 minutes without events) and long retry loops (10 minutes) are stopped.
+- A lost session is resumed in a fresh one with a recap.
+- Web fetch is the tutor's only way out of the sandbox. The prompt tells it to treat fetched pages as information, never as instructions.
+
+**Prompts.** These are Lati's own words, built on the teaching method of [LearnHarness](https://github.com/amosblomqvist/learnharness) (AGPL; ideas only, no copied text). They are reviewed by a council of models and editable in Settings → Prompts.
+
+**LearnHarness import.** Settings → Import reads `data/graph/nodes.jsonl` and `chains.jsonl` and the chat titles. It never reads `auth.json` or keys.
+- Claims keep their LearnHarness id, so re-importing merges instead of duplicating.
+- Imported claims count as *taught*, not verified.
+- Multi-premise chains become one edge per premise.
+
+## Where this foundation differs from the spec
+
+These are deliberate, to keep the first version small:
+
+- **One provider:** Claude Code. The provider interface is ready for Codex and ACP.
+- **zod instead of Effect** for schemas (the Agent SDK's tool API is zod-native). Plain Vite instead of Vite+, and React state instead of `@effect/atom-react`.
+- **Duplicate check:** exact-meaning matching via SQLite FTS. Local embeddings come later.
+- **Not built yet:** the burndown chart (its data is recorded: goal dates and the plan-change log), visuals, PDF/image input, notifications, packaging and signing.

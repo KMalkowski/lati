@@ -1,0 +1,305 @@
+import type { Card, CardAnswer, ChatView, Message, MessagePart, ServerEvent } from "@lati/contracts";
+import { useNavigate, useParams } from "@tanstack/react-router";
+import { AlertTriangle, Info, MoreHorizontal, PanelRight, RotateCw, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CardView } from "../components/CardView.tsx";
+import { Composer } from "../components/Composer.tsx";
+import { GoalPanel } from "../components/GoalPanel.tsx";
+import { cx } from "../lib/format.ts";
+import { Markdown } from "../lib/markdown.tsx";
+import { rpc, useRpc, useServerEvent } from "../lib/rpc.ts";
+
+interface Streaming {
+  messageId: string;
+  partIndex: number;
+  text: string;
+}
+
+export function ChatPage() {
+  const { chatId } = useParams({ from: "/chat/$chatId" });
+  const { data, error } = useRpc("chats.get", { chatId }, (e) => (e.type === "chat.changed" && e.chatId === chatId) || e.type === "graph.changed");
+  const [streaming, setStreaming] = useState<Streaming | null>(null);
+
+  useServerEvent((e: ServerEvent) => {
+    if (e.type === "chat.delta" && e.chatId === chatId) setStreaming({ messageId: e.messageId, partIndex: e.partIndex, text: e.text });
+  });
+  useEffect(() => setStreaming(null), [chatId]);
+  useEffect(() => {
+    if (data && !data.job) setStreaming(null);
+  }, [data]);
+
+  if (error) return <div className="grid h-full place-items-center text-ink-2">{error}</div>;
+  if (!data) return <div className="drag h-[52px]" />;
+  return <ChatBody view={data} streaming={streaming} />;
+}
+
+function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | null }) {
+  const { chat, messages, job, goal } = view;
+  const navigate = useNavigate();
+  const scroller = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const openCardId = view.openCardId;
+  const lastCardId = useMemo(() => findLastCard(messages)?.id ?? null, [messages]);
+  const [menu, setMenu] = useState(false);
+  const narrow = useNarrow(1100);
+  const [panelOpen, setPanelOpen] = useState<boolean | null>(null);
+  const showPanel = goal !== null && (panelOpen ?? !narrow);
+
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [messages, streaming, job?.activity]);
+
+  // A new card to answer is always brought fully into view.
+  useEffect(() => {
+    if (!openCardId) return;
+    const t = setTimeout(() => {
+      document.querySelector(`[data-card-id="${openCardId}"]`)?.scrollIntoView({ block: "end", behavior: "smooth" });
+    }, 80);
+    return () => clearTimeout(t);
+  }, [openCardId]);
+
+  // Late layout (math fonts, images) grows the transcript; stay pinned to the bottom while following.
+  useEffect(() => {
+    const el = scroller.current;
+    const content = el?.firstElementChild;
+    if (!el || !content) return;
+    const ro = new ResizeObserver(() => {
+      if (stick.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(content);
+    return () => ro.disconnect();
+  }, []);
+
+  const onScroll = () => {
+    const el = scroller.current;
+    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  };
+
+  const answer = (cardId: string) => (a: CardAnswer) => rpc("chats.answerCard", { chatId: chat.id, cardId, answer: a });
+  const resume = job ? null : view.resume;
+  // Show what the tutor is doing whenever no streamed text is actually on screen (e.g. during a search or a card).
+  const streamingVisible =
+    streaming !== null &&
+    streaming.text.trim() !== "" &&
+    (messages.find((m) => m.id === streaming.messageId)?.parts.length ?? 0) <= streaming.partIndex;
+
+  const placeholder =
+    chat.kind === "free"
+      ? "Ask anything…"
+      : openCardId
+        ? "Answer in the card above, or ask a side question…"
+        : goal?.goal.stage === "plan"
+          ? "Ask about the plan…"
+          : "Message your tutor…";
+
+  return (
+    <div className="relative flex h-full min-h-0">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="drag flex h-[52px] shrink-0 items-center gap-3 border-b border-line/70 px-5">
+          <h1 className="min-w-0 truncate text-[13.5px] font-medium text-ink">{chat.title}</h1>
+          {chat.kind !== "goal" && <span className="rounded-full bg-raised px-2 py-0.5 text-[11px] text-ink-3 capitalize">{chat.kind === "free" ? "chat" : chat.kind}</span>}
+          {goal && (
+            <button
+              type="button"
+              onClick={() => setPanelOpen(!showPanel)}
+              className={cx("no-drag ml-auto grid size-7 place-items-center rounded-md transition hover:bg-ink/5", showPanel ? "text-ink" : "text-ink-3")}
+              title={showPanel ? "Hide plan" : "Show plan"}
+              aria-pressed={showPanel}
+            >
+              <PanelRight size={16} />
+            </button>
+          )}
+          <div className={cx("no-drag relative", !goal && "ml-auto")}>
+            <button type="button" onClick={() => setMenu((m) => !m)} className="grid size-7 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink" title="More">
+              <MoreHorizontal size={16} />
+            </button>
+            {menu && (
+              <div className="absolute top-8 right-0 z-10 w-44 rounded-lg border border-line bg-surface p-1 shadow-lg" onMouseLeave={() => setMenu(false)}>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setMenu(false);
+                    if (!confirm(`Delete “${chat.title}”? Claims it added stay in your graph.`)) return;
+                    await rpc("chats.delete", { chatId: chat.id });
+                    void navigate({ to: "/" });
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px] text-warn hover:bg-raised"
+                >
+                  <Trash2 size={13} /> Delete
+                </button>
+              </div>
+            )}
+          </div>
+        </header>
+
+        <div ref={scroller} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto max-w-[720px] px-6 pt-6 pb-10">
+            {messages.length === 0 && !job && <EmptyChat kind={chat.kind} />}
+            {messages.map((m) => (
+              <MessageRow
+                key={m.id}
+                message={m}
+                streaming={streaming?.messageId === m.id && m.parts.length <= streaming.partIndex ? streaming.text : null}
+                openCardId={openCardId}
+                lastCardId={lastCardId}
+                running={Boolean(job)}
+                onAnswer={answer}
+                onNextProblem={() => void rpc("chats.nextProblem", { chatId: chat.id })}
+                onShowPlan={() => setPanelOpen(true)}
+              />
+            ))}
+            {job && !streamingVisible && <Activity label={job.activity ?? "Thinking"} />}
+            {resume && (
+              <button
+                type="button"
+                onClick={() => void rpc("chats.retry", { chatId: chat.id })}
+                className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-[12.5px] text-ink-2 transition hover:text-ink"
+              >
+                <RotateCw size={13} /> {resume === "retry" ? "Retry" : "Continue"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="shrink-0 px-6 pb-5">
+          <div className="mx-auto max-w-[720px]">
+            <Composer
+              placeholder={placeholder}
+              running={Boolean(job)}
+              onStop={() => void rpc("chats.cancel", { chatId: chat.id })}
+              onSend={(text) => rpc("chats.send", { chatId: chat.id, text })}
+              autoFocus
+              hint={view.queued > 0 ? `${view.queued} waiting until the tutor finishes` : job ? "The tutor is working. Messages wait their turn." : "Enter to send · Shift+Enter for a new line"}
+            />
+          </div>
+        </div>
+      </div>
+      {goal && showPanel && <GoalPanel view={goal} overlay={narrow} onClose={narrow ? () => setPanelOpen(false) : undefined} />}
+    </div>
+  );
+}
+
+function useNarrow(width: number): boolean {
+  const query = `(max-width: ${width}px)`;
+  const [narrow, setNarrow] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const on = () => setNarrow(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, [query]);
+  return narrow;
+}
+
+function EmptyChat({ kind }: { kind: ChatView["chat"]["kind"] }) {
+  return (
+    <div className="mt-16 text-center">
+      <Sparkles size={20} className="mx-auto text-ink-3" />
+      <p className="mt-3 text-[14px] text-ink-2">{kind === "free" ? "Ask your tutor anything. It can see your knowledge graph." : "Nothing here yet."}</p>
+    </div>
+  );
+}
+
+function Activity({ label }: { label: string }) {
+  return (
+    <div className="mt-3 flex items-center gap-2 text-[13px]">
+      <span className="flex gap-1">
+        {[0, 1, 2].map((i) => (
+          <span key={i} className="size-1.5 animate-pulse rounded-full bg-accent/70" style={{ animationDelay: `${i * 160}ms` }} />
+        ))}
+      </span>
+      <span className="shimmer">{label}</span>
+    </div>
+  );
+}
+
+function MessageRow(props: {
+  message: Message;
+  streaming: string | null;
+  openCardId: string | null;
+  lastCardId: string | null;
+  running: boolean;
+  onAnswer: (cardId: string) => (a: CardAnswer) => Promise<unknown>;
+  onNextProblem: () => void;
+  onShowPlan: () => void;
+}) {
+  const { message } = props;
+  if (message.role === "user") {
+    return (
+      <div className="rise my-4 flex justify-end">
+        <div className="selectable max-w-[85%] rounded-2xl rounded-br-md bg-raised px-3.5 py-2 text-[14px] leading-relaxed whitespace-pre-wrap text-ink">
+          {message.parts.map((p) => (p.type === "text" ? p.text : "")).join("\n")}
+        </div>
+      </div>
+    );
+  }
+  if (message.role === "system") {
+    return (
+      <div className="my-4">
+        {message.parts.map((p, i) => (p.type === "notice" ? <Notice key={i} part={p} onShowPlan={props.onShowPlan} /> : null))}
+      </div>
+    );
+  }
+  return (
+    <div className="my-4 space-y-3">
+      {message.parts.map((p, i) => (
+        <TutorPart key={i} part={p} {...props} />
+      ))}
+      {props.streaming && <Markdown text={props.streaming} className="caret" />}
+    </div>
+  );
+}
+
+function TutorPart(props: {
+  part: MessagePart;
+  openCardId: string | null;
+  lastCardId: string | null;
+  running: boolean;
+  onAnswer: (cardId: string) => (a: CardAnswer) => Promise<unknown>;
+  onNextProblem: () => void;
+}) {
+  const { part } = props;
+  if (part.type === "text") return <Markdown text={part.text} />;
+  if (part.type === "card") {
+    const card: Card = part.card;
+    return (
+      <CardView
+        card={card}
+        active={card.id === props.openCardId || (card.kind === "problem" && card.id === props.lastCardId)}
+        // While the tutor works (say, on a side question) the form stays, with what they've typed; only sending waits.
+        locked={props.running}
+        onAnswer={props.onAnswer(card.id)}
+        onNextProblem={props.onNextProblem}
+      />
+    );
+  }
+  return <Notice part={part} />;
+}
+
+function Notice({ part, onShowPlan }: { part: Extract<MessagePart, { type: "notice" }>; onShowPlan?: () => void }) {
+  const Icon = part.tone === "warning" ? AlertTriangle : part.tone === "progress" ? Sparkles : Info;
+  return (
+    <div
+      className={cx(
+        "rise flex items-start gap-2 rounded-lg px-3 py-2 text-[12.5px]",
+        part.tone === "warning" ? "bg-warn-soft text-warn" : part.tone === "progress" ? "bg-known-soft text-known" : "bg-raised text-ink-2",
+      )}
+    >
+      <Icon size={14} className="mt-px shrink-0" />
+      <span className="selectable">{part.text}</span>
+      {part.action === "show-plan" && onShowPlan && (
+        <button type="button" onClick={onShowPlan} className="ml-auto shrink-0 font-medium underline-offset-2 hover:underline">
+          Show plan
+        </button>
+      )}
+    </div>
+  );
+}
+
+function findLastCard(messages: Message[]): Card | null {
+  for (const m of messages.toReversed()) {
+    for (const p of m.parts.toReversed()) if (p.type === "card") return p.card;
+  }
+  return null;
+}

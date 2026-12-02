@@ -2,7 +2,7 @@
   "name": "@lati/contracts",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": { ".": "./src/index.ts", "./confidence": "./src/confidence.ts" },
   "scripts": { "typecheck": "tsc -p ." },
   "dependencies": { "zod": "^4.6.7" }
 }

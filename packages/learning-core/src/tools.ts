@@ -54,7 +54,7 @@ export const ToolInputs = {
       .min(2)
       .max(6)
       .optional()
-      .describe("Multiple-choice options. Omit for a free answer."),
+      .describe("Multiple-choice options. Measure: required, three or four. Elsewhere: omit for a free answer."),
     claimIds: z.array(z.string().min(1)).min(1).max(8).describe("Every claim this question is about."),
     modelSolution: z
       .string()
@@ -62,7 +62,7 @@ export const ToolInputs = {
       .min(1)
       .max(8_000)
       .optional()
-      .describe("The answer you'd accept and why (problem: your worked solution). Required for problems. Hidden until graded."),
+      .describe("The answer you'd accept and why (problem: your worked solution). Required for measure and problem cards. Hidden until graded."),
   },
   grade: {
     cardId: z.string().min(1),
@@ -111,6 +111,19 @@ export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {
   practice: ["problem"],
   chat: [],
 };
+
+/**
+ * A choice as the learner sees it, for spotting repeats: spacing, a closing full stop, and Markdown escapes in prose
+ * (`Yes\.` renders as `Yes.`) don't make two choices different. Everything else may carry meaning, so it counts:
+ * case (MB vs Mb), signs and operators (-1 vs 1, C vs C++), and anything inside code or math (`\n` vs `n`).
+ */
+export function choiceKey(choice: string): string {
+  const shown = choice
+    .split(/(`[^`]*`|\$[^$]*\$)/)
+    .map((part, i) => (i % 2 === 1 ? part : part.replace(/\\([!-/:-@[-`{-~])/g, "$1")))
+    .join("");
+  return shown.replace(/\s+/g, " ").replace(/[\s.]+$/, "").trim();
+}
 
 export function parseToolInput<N extends ToolName>(name: N, input: unknown): ToolInput<N> {
   return z.object(ToolInputs[name]).parse(input) as unknown as ToolInput<N>;

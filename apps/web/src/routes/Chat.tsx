@@ -212,7 +212,9 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
               running={Boolean(job)}
               onStop={() => void rpc("chats.cancel", { chatId: chat.id })}
               onSend={(text) => rpc("chats.send", { chatId: chat.id, text })}
-              autoFocus
+              // The chat box takes focus only when there's nothing to answer and the tutor is idle; an open card
+              // takes it itself, so the card's keys (A–D, 1–5, ⌘↵) work at once.
+              autoFocus={!openCardId && !job}
               hint={view.queued > 0 ? `${view.queued} waiting until the tutor finishes` : job ? "The tutor is working. Messages wait their turn." : "Enter to send · Shift+Enter for a new line"}
             />
           </div>

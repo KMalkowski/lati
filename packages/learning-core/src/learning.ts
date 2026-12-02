@@ -1,4 +1,4 @@
-import type { Confidence, EvidenceType, Verdict } from "@lati/contracts";
+import { isGuess, type Confidence, type EvidenceType, type Verdict } from "@lati/contracts";
 import { premisesFirst, type EdgeLike } from "./graph.ts";
 
 /** Draft trees go at most this many levels below a target. */
@@ -42,7 +42,7 @@ export function isKnown(evidence: readonly EvidenceLike[]): boolean {
   }
   if (latest === null) return false;
   if (latest.type === "self_reported") return true;
-  return POSITIVE_TYPES.has(latest.type) && latest.confidence !== "guessing";
+  return POSITIVE_TYPES.has(latest.type) && !isGuess(latest.confidence);
 }
 
 export function isSelfReported(evidence: readonly EvidenceLike[]): boolean {

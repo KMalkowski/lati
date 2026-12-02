@@ -13,7 +13,9 @@ export const EvidenceType = z.enum([
 ]);
 export type EvidenceType = z.infer<typeof EvidenceType>;
 
-export const Confidence = z.enum(["sure", "unsure", "guessing"]);
+export * from "./confidence.ts";
+/** How sure the learner is, from 1 (unsure) to 5 (sure). A right answer below CONFIDENT is a guess, not recall. */
+export const Confidence = z.number().int().min(1).max(5);
 export type Confidence = z.infer<typeof Confidence>;
 
 export const Stage = z.enum(["draft", "measure", "plan", "teach", "done"]);
@@ -371,7 +373,10 @@ export interface ImportResult {
 
 export interface PracticeSummary {
   due: number;
-  known: number;
+  /** Ideas Practice can draw on: scheduled ones, plus ones in the graph not practiced yet (taught or known). */
+  available: number;
+  /** Of those, ideas not practiced yet. */
+  fresh: number;
   nextDue: string | null;
 }
 

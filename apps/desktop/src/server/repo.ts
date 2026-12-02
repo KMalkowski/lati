@@ -1,22 +1,23 @@
-import type {
-  Card,
-  Chat,
-  ChatKind,
-  ChatSummary,
-  Claim,
-  ClaimStatus,
-  Confidence,
-  Edge,
-  Evidence,
-  EvidenceType,
-  Goal,
-  GoalClaimRole,
-  JobKind,
-  JobStatus,
-  Message,
-  MessagePart,
-  Settings,
-  Stage,
+import {
+  CONFIDENT,
+  type Card,
+  type Chat,
+  type ChatKind,
+  type ChatSummary,
+  type Claim,
+  type ClaimStatus,
+  type Confidence,
+  type Edge,
+  type Evidence,
+  type EvidenceType,
+  type Goal,
+  type GoalClaimRole,
+  type JobKind,
+  type JobStatus,
+  type Message,
+  type MessagePart,
+  type Settings,
+  type Stage,
 } from "@lati/contracts";
 import { isKnown, isSelfReported, normalizeStatement, wouldCreateCycle } from "@lati/learning-core";
 import { newId, nowIso, PENDING_TABLES, transaction, type Db } from "./db.ts";
@@ -50,7 +51,7 @@ function toEvidence(r: Row): Evidence {
     id: str(r.id),
     claimId: str(r.claim_id),
     type: str(r.type) as EvidenceType,
-    confidence: strOrNull(r.confidence) as Confidence | null,
+    confidence: r.confidence == null ? null : (Number(r.confidence) as Confidence),
     chatId: strOrNull(r.chat_id),
     goalId: strOrNull(r.goal_id),
     note: strOrNull(r.note),
@@ -491,7 +492,7 @@ export class Repo {
           `SELECT e.claim_id FROM evidence e
            WHERE e.chat_id = ? AND e.job_id IS NULL AND e.type IN ('recalled','missed')
              AND e.created_at = (SELECT max(created_at) FROM evidence x WHERE x.chat_id = e.chat_id AND x.claim_id = e.claim_id AND x.job_id IS NULL AND x.type IN ('recalled','missed'))
-             AND (e.type = 'missed' OR e.confidence = 'guessing')
+             AND (e.type = 'missed' OR CAST(e.confidence AS INTEGER) < ${CONFIDENT})
            ORDER BY e.created_at`,
         )
         .all(chatId) as Row[]
@@ -509,11 +510,43 @@ export class Repo {
     return (this.db.prepare("SELECT claim_id FROM schedule ORDER BY due_at LIMIT ?").all(limit) as Row[]).map((r) => str(r.claim_id));
   }
 
-  practiceSummary(now: string): { due: number; known: number; nextDue: string | null } {
+  private unpracticedCache: { key: number; ids: string[] } | null = null;
+
+  /**
+   * Ideas in the graph that Practice can start on though they aren't scheduled yet, oldest first: known ones, and ones
+   * taught somewhere (say, imported from LearnHarness) with no graded result since. One that was checked and missed
+   * isn't held, so it waits for a goal to teach it. A practice result schedules them like any other. Cached until
+   * the next write, since the Home and sidebar counts ask on every refresh.
+   */
+  unpracticedClaims(limit = Infinity): string[] {
+    const key = Number((this.db.prepare("SELECT coalesce(max(rowid), 0) AS k FROM change_log").get() as { k: number }).k);
+    if (this.unpracticedCache?.key !== key) {
+      const rows = this.db
+        .prepare(
+          `SELECT c.id,
+                  EXISTS (SELECT 1 FROM evidence v WHERE v.claim_id = c.id AND v.job_id IS NULL AND v.revoked_at IS NULL AND v.type <> 'taught') AS graded
+           FROM claims c
+           WHERE c.job_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM schedule s WHERE s.claim_id = c.id)
+             AND EXISTS (SELECT 1 FROM evidence e WHERE e.claim_id = c.id AND e.job_id IS NULL AND e.revoked_at IS NULL
+                         AND e.type IN ('taught', 'explained_back', 'checked_correct', 'recalled', 'self_reported'))
+           ORDER BY c.created_at, c.id`,
+        )
+        .all() as Row[];
+      // Never graded: it was taught (that's how it got here). Graded: only if that leaves it known.
+      const known = this.knownSet(rows.filter((r) => r.graded).map((r) => str(r.id)), null);
+      const ids = rows.filter((r) => !r.graded || known.has(str(r.id))).map((r) => str(r.id));
+      this.unpracticedCache = { key, ids };
+    }
+    return this.unpracticedCache.ids.slice(0, limit);
+  }
+
+  practiceSummary(now: string): { due: number; available: number; fresh: number; nextDue: string | null } {
     const due = (this.db.prepare("SELECT count(*) AS n FROM schedule WHERE due_at <= ?").get(now) as { n: number }).n;
-    const known = (this.db.prepare("SELECT count(*) AS n FROM schedule").get() as { n: number }).n;
+    const scheduled = (this.db.prepare("SELECT count(*) AS n FROM schedule").get() as { n: number }).n;
     const next = this.db.prepare("SELECT min(due_at) AS d FROM schedule WHERE due_at > ?").get(now) as { d: string | null };
-    return { due, known, nextDue: next.d };
+    const fresh = this.unpracticedClaims().length;
+    return { due, available: scheduled + fresh, fresh, nextDue: next.d };
   }
 
   // ─── Goals ─────────────────────────────────────────────────────────────

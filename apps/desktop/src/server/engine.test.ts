@@ -110,7 +110,7 @@ const ids = (app: LatiApp, goalId: string) => {
 const ids2 = (app: LatiApp, chatId: string) =>
   Object.fromEntries(app.repo.claims(app.repo.goalClaims(app.repo.chat(chatId)!.goalId!).map((r) => r.claimId)).map((c) => [c.name, c.id])) as Record<string, string>;
 
-const answer = (confidence: "sure" | "unsure" | "guessing", text = "because…") => ({
+const answer = (confidence: number, text = "because…") => ({
   text,
   choice: null,
   confidence,
@@ -140,7 +140,15 @@ describe("engine: the learning loop", () => {
     let goalId = "";
     let id: (n: string) => string = () => "";
     const measureT: Script = async ({ call }) => {
-      await call("ask", { kind: "measure", question: "What does a router do?", claimIds: [id("Routing")], modelSolution: "Forwards hop by hop" });
+      await expect(call("ask", { kind: "measure", question: "What does a router do?", claimIds: [id("Routing")], modelSolution: "Yes" })).rejects.toThrow(/choices/);
+      // Two options make a coin flip; repeated ones aren't real options.
+      await expect(call("ask", { kind: "measure", question: "What does a router do?", choices: ["Forwards", "Stores"], claimIds: [id("Routing")], modelSolution: "Yes" })).rejects.toThrow(/three or four/);
+      await expect(call("ask", { kind: "measure", question: "What does a router do?", choices: ["Forwards", "Forwards ", "Stores"], claimIds: [id("Routing")], modelSolution: "Yes" })).rejects.toThrow(/three or four/);
+      await expect(call("ask", { kind: "measure", question: "What does a router do?", choices: ["Yes.", "Yes", "No"], claimIds: [id("Routing")], modelSolution: "Yes" })).rejects.toThrow(/three or four/);
+      await expect(call("ask", { kind: "measure", question: "What does a router do?", choices: ["Forwards", "Stores", "Drops"], claimIds: [id("Routing")] })).rejects.toThrow(/modelSolution/);
+      await expect(call("ask", { kind: "measure", question: "What does a router do?", choices: ["Forwards", "Stores", "Drops"], claimIds: [id("Routing")], modelSolution: "  " })).rejects.toThrow(/modelSolution/);
+      // Signs and operators make choices different, even when the words match.
+      await call("ask", { kind: "measure", choices: ["Forwards it hop by hop", "Sends it straight to the receiver", "Stores it until asked", "Forwards it hop by hop?"], question: "What does a router do?", claimIds: [id("Routing")], modelSolution: "Forwards hop by hop" });
       return "";
     };
     provider.scripts.push(draft, measureT);
@@ -158,20 +166,20 @@ describe("engine: the learning loop", () => {
     provider.scripts.push(async ({ call }) => {
       const res = await call("grade", { cardId: lastCard(app, chatId).id, verdict: "wrong" });
       expect(res).toContain("Packets");
-      await call("ask", { kind: "measure", question: "How does data travel?", claimIds: [id("Packets")] });
+      await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "How does data travel?", claimIds: [id("Packets")], modelSolution: "Yes" });
       return "";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
     await idle(app, chatId);
 
     // Right (and sure) on Packets → Bits is skipped; Measure is done.
     provider.scripts.push(async ({ call }) => {
       const res = await call("grade", { cardId: lastCard(app, chatId).id, verdict: "correct" });
       expect(res).toContain("Measuring is complete");
-      await expect(call("ask", { kind: "measure", question: "One more?", claimIds: [id("Routing")] })).rejects.toThrow(/Measuring is complete/);
+      await expect(call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "One more?", claimIds: [id("Routing")], modelSolution: "Yes" })).rejects.toThrow(/Measuring is complete/);
       return "You know packets; routing is new.";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
     await idle(app, chatId);
     expect(app.repo.goal(goalId)!.stage).toBe("plan");
     const plan = app.goal(goalId)!;
@@ -196,7 +204,7 @@ describe("engine: the learning loop", () => {
       await call("ask", { kind: "check", question: "Check 1", claimIds: [id("Routing")], modelSolution: "hop by hop" });
       return "";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, { ...answer("unsure"), confidence: null });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { ...answer(3), confidence: null });
     await idle(app, chatId);
 
     for (const n of [1, 2]) {
@@ -207,7 +215,7 @@ describe("engine: the learning loop", () => {
         await call("ask", { kind: "check", question: `Check ${n + 1}`, claimIds: [id("Routing")] });
         return "";
       });
-      app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+      app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
       await idle(app, chatId);
     }
 
@@ -220,7 +228,7 @@ describe("engine: the learning loop", () => {
       await call("ask", { kind: "check", question: "What does a packet carry?", claimIds: [id("Addresses")] });
       return "";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("unsure"));
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(3));
     await idle(app, chatId);
     expect(app.repo.goalClaims(goalId).find((r) => r.claimId === id("Addresses"))!.role).toBe("remediation");
 
@@ -232,7 +240,7 @@ describe("engine: the learning loop", () => {
       await call("ask", { kind: "check", question: "Now routing?", claimIds: [id("Routing")] });
       return "";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
     await idle(app, chatId);
 
     provider.scripts.push(async ({ call }) => {
@@ -240,7 +248,7 @@ describe("engine: the learning loop", () => {
       expect(res).toContain("goal is reached");
       return "You now hold routing.";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
     await idle(app, chatId);
     expect(app.repo.goal(goalId)!.stage).toBe("done");
     // Known claims entered the practice schedule.
@@ -277,7 +285,7 @@ describe("engine: the learning loop", () => {
         return "";
       },
       async ({ call }) => {
-        await call("ask", { kind: "measure", question: "Y?", claimIds: [app.repo.goalClaims(app.repo.chat(chatId)!.goalId!)[0]!.claimId] });
+        await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Y?", claimIds: [app.repo.goalClaims(app.repo.chat(chatId)!.goalId!)[0]!.claimId], modelSolution: "Yes" });
         return "";
       },
     );
@@ -319,7 +327,7 @@ describe("engine: the learning loop", () => {
       expect(res).toContain("model solution");
       return "You were stuck at how the data is divided.";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "It goes as one big stream", choice: null, confidence: "unsure", reasoning: "", dontKnow: false });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "It goes as one big stream", choice: null, confidence: 3, reasoning: "", dontKnow: false });
     await idle(app, chatId);
     // A miss sends the claim back to one day and makes it unknown again.
     const sched = app.repo.schedule(a.id)!;
@@ -347,7 +355,7 @@ describe("engine: the learning loop", () => {
         return "Draft.";
       },
       async ({ call }) => {
-        await call("ask", { kind: "measure", question: "Does Z hold?", claimIds: [app.repo.goalClaims(app.repo.chat(chatId)!.goalId!)[0]!.claimId] });
+        await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Does Z hold?", claimIds: [app.repo.goalClaims(app.repo.chat(chatId)!.goalId!)[0]!.claimId], modelSolution: "Yes" });
         return "";
       },
     );
@@ -360,7 +368,7 @@ describe("engine: the learning loop", () => {
       await call("grade", { cardId: card.id, verdict: "correct" });
       throw new Error("provider exited");
     });
-    app.engine.answerCard(chatId, card.id, answer("sure"));
+    app.engine.answerCard(chatId, card.id, answer(5));
     await idle(app, chatId);
     expect(app.repo.findCard(chatId, card.id)!.card.verdict).toBeNull();
     expect(app.repo.evidence(zId)).toHaveLength(0);
@@ -381,7 +389,7 @@ describe("engine: the learning loop", () => {
   it("skips stages with nothing to do", async () => {
     const { app, provider } = setup();
     const known = app.repo.insertClaim({ name: "K", statement: "K is already known.", jobId: null });
-    app.repo.insertEvidence({ claimId: known.id, type: "checked_correct", confidence: "sure", chatId: null, goalId: null, note: null, jobId: null });
+    app.repo.insertEvidence({ claimId: known.id, type: "checked_correct", confidence: 5, chatId: null, goalId: null, note: null, jobId: null });
     provider.scripts.push(async ({ call }) => {
       await call("add_draft_tree", { targets: ["k"], claims: [{ key: "k", existingId: known.id }], edges: [] });
       return "It rests on something you know.";
@@ -440,8 +448,8 @@ describe("engine: the learning loop", () => {
       },
       async ({ call }) => {
         const byName = ids2(app, chatId);
-        await expect(call("ask", { kind: "measure", question: "Both?", claimIds: [byName.Top, byName.Base] })).rejects.toThrow(/current list/);
-        await call("ask", { kind: "measure", question: "Top?", claimIds: [byName.Top] });
+        await expect(call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Both?", claimIds: [byName.Top, byName.Base], modelSolution: "Yes" })).rejects.toThrow(/current list/);
+        await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Top?", claimIds: [byName.Top], modelSolution: "Yes" });
         return "";
       },
     );
@@ -469,12 +477,12 @@ describe("engine: the learning loop", () => {
     });
     // Measure: target wrong, then both leaves wrong.
     const measure = (name: string): Script => async ({ call }) => {
-      await call("ask", { kind: "measure", question: `Do you know ${name}?`, claimIds: [ids2(app, chatId)[name]!] });
+      await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: `Do you know ${name}?`, claimIds: [ids2(app, chatId)[name]!], modelSolution: "Yes" });
       return "";
     };
     const gradeThen = (next: string | null): Script => async ({ call }) => {
       await call("grade", { cardId: lastCard(app, chatId).id, verdict: "wrong" });
-      if (next) await call("ask", { kind: "measure", question: `Do you know ${next}?`, claimIds: [ids2(app, chatId)[next]!] });
+      if (next) await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: `Do you know ${next}?`, claimIds: [ids2(app, chatId)[next]!], modelSolution: "Yes" });
       return "";
     };
     provider.scripts.push(measure("Target"));
@@ -482,7 +490,7 @@ describe("engine: the learning loop", () => {
     await idle(app, chatId);
     for (const next of ["LeafX", "LeafZ", null]) {
       provider.scripts.push(gradeThen(next));
-      app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+      app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
       await idle(app, chatId);
     }
     const goalId = app.repo.chat(chatId)!.goalId!;
@@ -505,7 +513,7 @@ describe("engine: the learning loop", () => {
         await call("ask", { kind: "check", question: "Check X again", claimIds: [id.LeafX!] });
         return "";
       });
-      app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+      app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
       await idle(app, chatId);
     }
     let pId = "";
@@ -517,7 +525,7 @@ describe("engine: the learning loop", () => {
       await call("ask", { kind: "check", question: "Check P", claimIds: [pId] });
       return "";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
     await idle(app, chatId);
 
     // Next job: the answer is about P (not LeafZ, which also became ready). Held → back to X.
@@ -533,7 +541,7 @@ describe("engine: the learning loop", () => {
       await call("ask", { kind: "check", question: "Check X once more", claimIds: [id.LeafX!] });
       return "";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer("sure"));
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
     await idle(app, chatId);
     expect(app.repo.goal(goalId)!.currentClaimId).toBe(id.LeafX);
   });
@@ -546,7 +554,7 @@ describe("engine: the learning loop", () => {
         return "Draft.";
       },
       async ({ call }) => {
-        await call("ask", { kind: "measure", question: "Does W hold?", claimIds: [ids2(app, chatId).W!] });
+        await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Does W hold?", claimIds: [ids2(app, chatId).W!], modelSolution: "Yes" });
         return "";
       },
     );
@@ -556,7 +564,7 @@ describe("engine: the learning loop", () => {
     provider.scripts.push(async () => {
       throw new Error("usage limit");
     });
-    app.engine.answerCard(chatId, card.id, answer("sure"));
+    app.engine.answerCard(chatId, card.id, answer(5));
     await idle(app, chatId);
     provider.scripts.push(async () => {
       throw new Error("side question failed too");
@@ -591,7 +599,7 @@ describe("engine: the learning loop", () => {
     const goal = app.repo.insertGoal(chat.id, "Learn T");
     app.repo.setChatGoal(chat.id, goal.id);
     for (const [id, role] of [[t.id, "target"], [a.id, "draft"], [b.id, "draft"]] as const) app.repo.addGoalClaim(goal.id, id, role, role === "target" ? 0 : 1, null);
-    for (const id of [t.id, a.id, b.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    for (const id of [t.id, a.id, b.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
 
     provider.scripts.push(async ({ call, say }) => {
@@ -627,7 +635,7 @@ describe("engine: the learning loop", () => {
     const goal = app.repo.insertGoal(chat.id, "Learn T");
     app.repo.setChatGoal(chat.id, goal.id);
     for (const [id, role] of [[t.id, "target"], [a.id, "draft"], [b.id, "draft"]] as const) app.repo.addGoalClaim(goal.id, id, role, role === "target" ? 0 : 1, null);
-    for (const id of [t.id, a.id, b.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    for (const id of [t.id, a.id, b.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
 
     provider.scripts.push(async ({ call, say }) => {
@@ -655,7 +663,7 @@ describe("engine: the learning loop", () => {
     const goal = app.repo.insertGoal(chat.id, "Learn A");
     app.repo.setChatGoal(chat.id, goal.id);
     app.repo.addGoalClaim(goal.id, a.id, "target", 0, null);
-    app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
     provider.scripts.push(async ({ call }) => {
       await call("ask", { kind: "predict", question: "Guess what A says?", claimIds: [a.id] });
@@ -669,7 +677,7 @@ describe("engine: the learning loop", () => {
       await call("ask", { kind: "check", question: "Check A", claimIds: [a.id] });
       return "";
     });
-    app.engine.answerCard(chat.id, lastCard(app, chat.id).id, { ...answer("unsure"), confidence: null });
+    app.engine.answerCard(chat.id, lastCard(app, chat.id).id, { ...answer(3), confidence: null });
     await idle(app, chat.id);
     expect(lastCard(app, chat.id).kind).toBe("check");
   });
@@ -708,7 +716,7 @@ describe("engine: the learning loop", () => {
     const goal = app.repo.insertGoal(chat.id, "Learn A");
     app.repo.setChatGoal(chat.id, goal.id);
     app.repo.addGoalClaim(goal.id, a.id, "target", 0, null);
-    app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
     provider.scripts.push(async ({ call, say }) => {
       await say("Here is A, explained from what you already hold, step by step.");
@@ -725,7 +733,7 @@ describe("engine: the learning loop", () => {
       expect(res).toContain("isn't graded");
       return "Fine, moving on.";
     });
-    app.engine.answerCard(chat.id, card.id, answer("sure"));
+    app.engine.answerCard(chat.id, card.id, answer(5));
     await idle(app, chat.id);
     expect(app.repo.knownSet([a.id]).has(a.id)).toBe(true);
     expect(app.repo.goal(goal.id)!.stage).toBe("done");
@@ -764,7 +772,7 @@ describe("engine: the learning loop", () => {
     const goal = app.repo.insertGoal(chat.id, "Learn A");
     app.repo.setChatGoal(chat.id, goal.id);
     app.repo.addGoalClaim(goal.id, a.id, "target", 0, null);
-    app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
     provider.scripts.push(async ({ call, say }) => {
       await say("Here is A, explained from what you already hold, step by step.");
@@ -780,7 +788,7 @@ describe("engine: the learning loop", () => {
       await app.handle("goals.planAction", { goalId: goal.id, claimId: a.id, action: "know" });
       return "Held.";
     });
-    app.engine.answerCard(chat.id, card.id, answer("sure"));
+    app.engine.answerCard(chat.id, card.id, answer(5));
     await idle(app, chat.id);
     expect(app.repo.findCard(chat.id, card.id)!.card.verdict).toBeNull();
     expect(app.repo.evidence(a.id).map((e) => e.type)).toEqual(["checked_wrong", "self_reported"]);
@@ -793,9 +801,9 @@ describe("engine: the learning loop", () => {
     const goal = app.repo.insertGoal(chat.id, "Learn X");
     app.repo.setChatGoal(chat.id, goal.id);
     app.repo.addGoalClaim(goal.id, x.id, "target", 0, null);
-    app.repo.insertEvidence({ claimId: x.id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    app.repo.insertEvidence({ claimId: x.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     // Two missed checks already: the next miss asks for a premise.
-    for (let i = 0; i < 2; i++) app.repo.insertEvidence({ claimId: x.id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "check", note: null, jobId: null });
+    for (let i = 0; i < 2; i++) app.repo.insertEvidence({ claimId: x.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "check", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
     provider.scripts.push(async ({ call, say }) => {
       await say("One more try at X, built from what you already hold, step by step.");
@@ -815,7 +823,7 @@ describe("engine: the learning loop", () => {
       await app.handle("goals.planAction", { goalId: goal.id, claimId: x.id, action: "know" });
       return "";
     });
-    app.engine.answerCard(chat.id, card.id, answer("sure"));
+    app.engine.answerCard(chat.id, card.id, answer(5));
     await idle(app, chat.id);
     // The job committed, but without the premise it proposed under X, and without its card.
     expect(app.repo.db.prepare("SELECT status FROM jobs ORDER BY id DESC LIMIT 1").get()).toEqual({ status: "done" });
@@ -837,8 +845,8 @@ describe("engine: the learning loop", () => {
     app.repo.addGoalClaim(goal.id, x.id, "target", 0, null);
     // P is a proposed premise: it can't propose its own, so its third miss parks it.
     app.repo.addGoalClaim(goal.id, p.id, "remediation", 1, null, x.id);
-    for (const id of [x.id, p.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
-    for (let i = 0; i < 2; i++) app.repo.insertEvidence({ claimId: p.id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "check", note: null, jobId: null });
+    for (const id of [x.id, p.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    for (let i = 0; i < 2; i++) app.repo.insertEvidence({ claimId: p.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "check", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
 
     provider.scripts.push(async ({ call, say, input }) => {
@@ -858,7 +866,7 @@ describe("engine: the learning loop", () => {
       await call("ask", { kind: "check", question: "Check X", claimIds: [x.id] });
       return "";
     });
-    app.engine.answerCard(chat.id, card.id, answer("sure"));
+    app.engine.answerCard(chat.id, card.id, answer(5));
     await idle(app, chat.id);
     expect(app.repo.parkedSet(goal.id).has(p.id)).toBe(true);
     expect(app.repo.checkAttempts(goal.id, p.id)).toBe(3);
@@ -878,7 +886,7 @@ describe("engine: the learning loop", () => {
     const goal = app.repo.insertGoal(chat.id, "Learn T");
     app.repo.setChatGoal(chat.id, goal.id);
     for (const [id, role] of [[t.id, "target"], [a.id, "draft"], [b.id, "draft"]] as const) app.repo.addGoalClaim(goal.id, id, role, role === "target" ? 0 : 1, null);
-    for (const id of [t.id, a.id, b.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: "sure", chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    for (const id of [t.id, a.id, b.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
     provider.scripts.push(async ({ call, say }) => {
       await say("Here is A, explained from what you already hold, step by step.");
@@ -905,7 +913,7 @@ describe("engine: the learning loop", () => {
         return "";
       },
     );
-    app.engine.answerCard(chat.id, card.id, answer("sure"));
+    app.engine.answerCard(chat.id, card.id, answer(5));
     await idle(app, chat.id);
     await new Promise((r) => setTimeout(r, 20));
     await idle(app, chat.id);
@@ -949,7 +957,7 @@ describe("engine: the learning loop", () => {
       await call("grade", { cardId: lastCard(app, chatId).id, results: [{ claimId: a.id, verdict: "correct" }] });
       return "";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "In packets", choice: null, confidence: "sure", reasoning: "", dontKnow: false });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "In packets", choice: null, confidence: 5, reasoning: "", dontKnow: false });
     await idle(app, chatId);
     expect(app.repo.schedule(a.id)).toEqual({ step: 1, dueAt: later });
   });
@@ -968,6 +976,59 @@ describe("engine: the learning loop", () => {
     await idle(app, chatId);
   });
 
+  it("makes each practice problem cover a due review while one is waiting", async () => {
+    const { app, provider } = setup();
+    const due = app.repo.insertClaim({ name: "Packets", statement: "All internet data travels in packets.", jobId: null });
+    app.repo.setSchedule(due.id, 1, new Date(Date.now() - 1000).toISOString());
+    const fresh = app.repo.insertClaim({ name: "DNS", statement: "DNS maps names to addresses.", jobId: null });
+    app.repo.insertEvidence({ claimId: fresh.id, type: "taught", confidence: null, chatId: null, goalId: null, note: "Imported from LearnHarness", jobId: null });
+    provider.scripts.push(async ({ call, input }) => {
+      expect(input.prompt).toContain("Due for review");
+      expect(input.prompt).toContain("not practiced here yet");
+      await expect(call("ask", { kind: "problem", question: "How does a name become an address?", claimIds: [fresh.id], modelSolution: "DNS." })).rejects.toThrow(/due for review/);
+      await call("ask", { kind: "problem", question: "A file crosses the internet by name. How?", claimIds: [due.id, fresh.id], modelSolution: "DNS, then packets." });
+      return "";
+    });
+    const chatId = app.engine.createPractice();
+    await idle(app, chatId);
+    expect(lastCard(app, chatId).claimIds).toEqual([due.id, fresh.id]);
+  });
+
+  it("practices ideas from the graph that no goal taught", async () => {
+    const { app, provider } = setup();
+    // Imported from LearnHarness: taught there, never scheduled here.
+    const a = app.repo.insertClaim({ name: "Packets", statement: "All internet data travels in packets.", jobId: null });
+    app.repo.insertEvidence({ claimId: a.id, type: "taught", confidence: null, chatId: null, goalId: null, note: "Imported from LearnHarness", jobId: null });
+    // Only missed while measuring a goal: not learned, so not practiced.
+    const b = app.repo.insertClaim({ name: "Routing", statement: "Routers forward packets hop by hop.", jobId: null });
+    app.repo.insertEvidence({ claimId: b.id, type: "checked_wrong", confidence: 5, chatId: null, goalId: null, note: null, jobId: null });
+    // Imported, then missed while measuring a goal: not held, so not practiced either.
+    const c = app.repo.insertClaim({ name: "Checksums", statement: "A checksum catches most corrupted packets.", jobId: null });
+    app.repo.insertEvidence({ claimId: c.id, type: "taught", confidence: null, chatId: null, goalId: null, note: "Imported from LearnHarness", jobId: null });
+    app.repo.insertEvidence({ claimId: c.id, type: "checked_wrong", confidence: 4, chatId: null, goalId: null, note: null, jobId: null });
+    expect(app.repo.practiceSummary(new Date().toISOString())).toMatchObject({ due: 0, available: 1, fresh: 1 });
+
+    provider.scripts.push(async ({ call, input }) => {
+      expect(input.prompt).toContain("Packets");
+      expect(input.prompt).not.toContain("Routing");
+      expect(input.prompt).not.toContain("Checksums");
+      await expect(call("ask", { kind: "problem", question: "How do routers work?", claimIds: [b.id], modelSolution: "Hop by hop." })).rejects.toThrow(/aren't in this practice session/);
+      await call("ask", { kind: "problem", question: "A file crosses the internet. How?", claimIds: [a.id], modelSolution: "In packets." });
+      return "";
+    });
+    const chatId = app.engine.createPractice();
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call }) => {
+      await call("grade", { cardId: lastCard(app, chatId).id, results: [{ claimId: a.id, verdict: "correct" }] });
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "In packets", choice: null, confidence: 4, reasoning: "", dontKnow: false });
+    await idle(app, chatId);
+    // Practising it scheduled it like any other idea.
+    expect(app.repo.schedule(a.id)!.step).toBe(0);
+    expect(app.repo.practiceSummary(new Date().toISOString())).toMatchObject({ available: 1, fresh: 0 });
+  });
+
   it("brings a correct guess back for a retest", async () => {
     const { app, provider } = setup();
     const a = app.repo.insertClaim({ name: "Packets", statement: "All internet data travels in packets.", jobId: null });
@@ -982,7 +1043,7 @@ describe("engine: the learning loop", () => {
       await call("grade", { cardId: lastCard(app, chatId).id, results: [{ claimId: a.id, verdict: "correct" }] });
       return "";
     });
-    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "In packets", choice: null, confidence: "guessing", reasoning: "", dontKnow: false });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "In packets", choice: null, confidence: 1, reasoning: "", dontKnow: false });
     await idle(app, chatId);
     expect(app.repo.schedule(a.id)!.step).toBe(0);
     expect(app.repo.missedInChat(chatId)).toEqual([a.id]);

@@ -6,7 +6,7 @@ const at = (day: string, hour = 12, minute = 0) => {
   const [y, m, d] = day.split("-").map(Number) as [number, number, number];
   return new Date(y, m - 1, d, hour, minute).toISOString();
 };
-const known = (claimId: string, when: string) => ({ claimId, type: "checked_correct" as const, confidence: "sure" as const, createdAt: when });
+const known = (claimId: string, when: string) => ({ claimId, type: "checked_correct" as const, confidence: 5 as const, createdAt: when });
 const missed = (claimId: string, when: string) => ({ claimId, type: "missed" as const, confidence: null, createdAt: when });
 const edge = (premiseId: string, claimId: string, when = at("2026-11-30")) => ({ premiseId, claimId, createdAt: when });
 
@@ -139,7 +139,7 @@ describe("burndown", () => {
 
   it("doesn't count a failed check that sets the idea aside at the same instant as progress", () => {
     const t = at("2026-12-05", 15);
-    const wrong = { claimId: "c0", type: "checked_wrong" as const, confidence: "sure" as const, createdAt: t };
+    const wrong = { claimId: "c0", type: "checked_wrong" as const, confidence: 5 as const, createdAt: t };
     const plain = burndown(base());
     const b = burndown(base({ evidence: [wrong], parkLog: [{ claimId: "c0", change: "parked", at: t }] }));
     expect(b.left).toBe(9);
@@ -203,7 +203,7 @@ describe("burndown", () => {
   });
 
   it("doesn't credit a check made while the idea was set aside, even if it was once on the pile", () => {
-    const wrong = { claimId: "c0", type: "checked_wrong" as const, confidence: "sure" as const, createdAt: at("2026-12-02") };
+    const wrong = { claimId: "c0", type: "checked_wrong" as const, confidence: 5 as const, createdAt: at("2026-12-02") };
     const b = burndown(base({ evidence: [wrong, known("c0", at("2026-12-04"))], parkLog: [{ claimId: "c0", change: "parked", at: at("2026-12-03") }] }));
     expect(b.learnedTotal).toBe(0);
   });
@@ -214,7 +214,7 @@ describe("burndown", () => {
     // Each idea learned once, then recalled again and again in Practice (which changes nothing).
     const evidence = claims.flatMap((c, i) => [
       known(c.id, new Date(2026, 11, 2 + (i % 100), 10).toISOString()),
-      ...Array.from({ length: 40 }, (_, j) => ({ claimId: c.id, type: "recalled" as const, confidence: "sure" as const, createdAt: new Date(2026, 11, 3 + (i % 100) + j * 7, 11, i % 60).toISOString() })),
+      ...Array.from({ length: 40 }, (_, j) => ({ claimId: c.id, type: "recalled" as const, confidence: 5 as const, createdAt: new Date(2026, 11, 3 + (i % 100) + j * 7, 11, i % 60).toISOString() })),
     ]);
     const t = performance.now();
     burndown(base({ claims, edges, evidence, end: "2027-11-30", now: at("2027-11-01") }));

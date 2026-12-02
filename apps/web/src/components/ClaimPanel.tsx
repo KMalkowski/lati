@@ -1,4 +1,5 @@
 import type { Claim, EvidenceType, ServerEvent } from "@lati/contracts";
+import { confidenceLabel, isGuess } from "@lati/contracts/confidence";
 import { ArrowDown, ArrowUp, BookOpen, X } from "lucide-react";
 import { cx, dueLabel, relativeTime, STATUS_LABEL } from "../lib/format.ts";
 import { useRpc } from "../lib/rpc.ts";
@@ -67,15 +68,20 @@ export function ClaimPanel({ claimId, onClose, onSelect, overlay = false }: { cl
                       <span
                         className={cx(
                           "size-1.5 shrink-0 translate-y-[-1px] rounded-full",
-                          e.type === "checked_correct" || e.type === "recalled" || e.type === "explained_back"
+                          (e.type === "checked_correct" || e.type === "recalled" || e.type === "explained_back") && !isGuess(e.confidence)
                             ? "bg-known"
-                            : e.type === "checked_wrong" || e.type === "missed"
+                            : e.type === "checked_wrong" || e.type === "missed" || isGuess(e.confidence)
                               ? "bg-parked"
                               : "bg-ink-3",
                         )}
                       />
                       <span className="text-ink">{EVIDENCE_LABEL[e.type]}</span>
-                      {e.confidence && <span className="text-ink-3">{e.confidence}</span>}
+                      {e.confidence !== null && (
+                        <span className="text-ink-3" title={`Confidence ${e.confidence} of 5`}>
+                          {confidenceLabel(e.confidence)}
+                          {isGuess(e.confidence) && " · a guess"}
+                        </span>
+                      )}
                       <span className="ml-auto shrink-0 text-[11px] text-ink-3">{relativeTime(e.createdAt)}</span>
                     </li>
                   ))}

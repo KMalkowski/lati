@@ -90,6 +90,13 @@ function createWindow(): BrowserWindow {
   if (shot) {
     win.webContents.once("did-finish-load", () => {
       setTimeout(async () => {
+        // LATI_SCREENSHOT_JS runs in the page first (say, to click an option), so interactive states can be captured.
+        const js = process.env.LATI_SCREENSHOT_JS;
+        if (js) {
+          // A failing script still gets its screenshot (and the app still quits); the error goes to the log.
+          await win.webContents.executeJavaScript(js).catch((error: unknown) => console.error("LATI_SCREENSHOT_JS failed:", error));
+          await new Promise((r) => setTimeout(r, 400));
+        }
         const image = await win.webContents.capturePage();
         const { writeFile } = await import("node:fs/promises");
         await writeFile(shot, image.toPNG());

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { depthsFromTargets, normalizeStatement, premisesFirst, wouldCreateCycle } from "./graph.ts";
+import { choiceKey } from "./tools.ts";
 import {
   claimsToMeasure,
   decideAfterCheck,
@@ -57,22 +58,25 @@ describe("graph rules", () => {
 
 describe("known rule", () => {
   it("needs a positive verdict that isn't a guess", () => {
-    expect(isKnown([{ type: "checked_correct", confidence: "sure", createdAt: t(1) }])).toBe(true);
-    expect(isKnown([{ type: "checked_correct", confidence: "guessing", createdAt: t(1) }])).toBe(false);
+    expect(isKnown([{ type: "checked_correct", confidence: 5, createdAt: t(1) }])).toBe(true);
+    expect(isKnown([{ type: "checked_correct", confidence: 1, createdAt: t(1) }])).toBe(false);
+    // On the 1–5 scale, 1 and 2 are guesses; 3 and up count.
+    expect(isKnown([{ type: "checked_correct", confidence: 2, createdAt: t(1) }])).toBe(false);
+    expect(isKnown([{ type: "checked_correct", confidence: 3, createdAt: t(1) }])).toBe(true);
     expect(isKnown([{ type: "self_reported", confidence: null, createdAt: t(1) }])).toBe(true);
   });
 
   it("uses the latest verdict and ignores later 'taught' entries", () => {
     expect(
       isKnown([
-        { type: "checked_correct", confidence: "sure", createdAt: t(1) },
-        { type: "missed", confidence: "unsure", createdAt: t(2) },
+        { type: "checked_correct", confidence: 5, createdAt: t(1) },
+        { type: "missed", confidence: 3, createdAt: t(2) },
       ]),
     ).toBe(false);
     expect(
       isKnown([
         { type: "taught", confidence: null, createdAt: t(3) },
-        { type: "recalled", confidence: "unsure", createdAt: t(2) },
+        { type: "recalled", confidence: 3, createdAt: t(2) },
       ]),
     ).toBe(true);
   });
@@ -208,5 +212,22 @@ describe("setAsideCount", () => {
   });
   it("keeps a set-aside idea listed after the target it served is known (what's only behind it isn't needed)", () => {
     expect(setAsideCount([st("t", { target: true, known: true }), st("m", { parked: true }), st("p")], edges)).toBe(1);
+  });
+});
+
+describe("choiceKey", () => {
+  it("treats choices that read the same as repeats", () => {
+    expect(choiceKey("Yes.")).toBe(choiceKey("Yes"));
+    expect(choiceKey("Yes\\.")).toBe(choiceKey("Yes."));
+    expect(choiceKey("a \\* b")).toBe(choiceKey("a * b"));
+    expect(choiceKey("  Forwards  it ")).toBe(choiceKey("Forwards it."));
+  });
+  it("keeps signs and operators that change the answer", () => {
+    const distinct = (xs: string[]) => new Set(xs.map(choiceKey)).size;
+    expect(distinct(["-1", "1", "+1"])).toBe(3);
+    expect(distinct(["C", "C++", "C#"])).toBe(3);
+    expect(distinct(["$x < 0$", "$x > 0$", "$x = 0$"])).toBe(3);
+    expect(distinct(["MB", "Mb", "mb"])).toBe(3);
+    expect(distinct(["`\\n`", "`n`", "`\\\\n`"])).toBe(3);
   });
 });

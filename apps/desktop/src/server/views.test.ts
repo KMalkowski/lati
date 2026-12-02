@@ -16,6 +16,30 @@ function claim(repo: Repo, name: string, session?: string) {
   return c.id;
 }
 
+describe("migrations", () => {
+  it("moves old confidence words onto the 1–5 scale, in evidence and in answered cards", () => {
+    const file = path.join(mkdtempSync(path.join(tmpdir(), "lati-migrate-")), "lati.db");
+    const repo = new Repo(openDb(file));
+    const c = claim(repo, "A");
+    const chat = repo.insertChat("free", "C");
+    for (const word of ["guessing", "unsure", "sure"]) {
+      repo.db.prepare("INSERT INTO evidence (id, claim_id, type, confidence, created_at, updated_at) VALUES (?, ?, 'checked_correct', ?, ?, ?)").run(word, c, word, "2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z");
+    }
+    const card = { id: "k", kind: "check", claimIds: [c], question: "Q", choices: null, verdict: null, feedback: null, modelSolution: null, answer: { text: "x", choice: null, confidence: "unsure", reasoning: "", dontKnow: false } };
+    const msg = repo.insertMessage(chat.id, "tutor", [{ type: "text", text: "said \"confidence\":\"sure\" in passing" }, { type: "card", card } as never]);
+    repo.db.exec("PRAGMA user_version = 8");
+    repo.db.close();
+
+    const after = new Repo(openDb(file));
+    const rows = after.db.prepare("SELECT id, confidence FROM evidence ORDER BY id").all() as { id: string; confidence: unknown }[];
+    expect(Object.fromEntries(rows.map((r) => [r.id, Number(r.confidence)]))).toEqual({ guessing: 1, sure: 5, unsure: 3 });
+    expect(after.evidence(c).map((e) => e.confidence).toSorted()).toEqual([1, 3, 5]);
+    const parts = after.messages(chat.id).find((m) => m.id === msg.id)!.parts;
+    expect(parts[0]).toEqual({ type: "text", text: 'said "confidence":"sure" in passing' });
+    expect((parts[1] as { card: { answer: { confidence: unknown } } }).card.answer.confidence).toBe(3);
+  });
+});
+
 describe("goalView burndown", () => {
   it("shows a check as soon as the tutor's turn commits it", () => {
     const repo = freshRepo();
@@ -30,7 +54,7 @@ describe("goalView burndown", () => {
     expect(goalView(repo, goal.id)!.burndown!.left).toBe(2);
     // A turn grades A correct: pending until it commits, and a view fetched meanwhile doesn't count it yet.
     const jobId = repo.insertJob(chat.id, "teach" as never, {}, {});
-    repo.insertEvidence({ claimId: a, type: "checked_correct", confidence: "sure", chatId: chat.id, goalId: goal.id, note: null, jobId });
+    repo.insertEvidence({ claimId: a, type: "checked_correct", confidence: 5, chatId: chat.id, goalId: goal.id, note: null, jobId });
     expect(goalView(repo, goal.id)!.burndown!.left).toBe(2);
     repo.commitJob(jobId);
     expect(goalView(repo, goal.id)!.burndown!.left).toBe(1);
@@ -41,7 +65,7 @@ describe("goalView burndown", () => {
     const chat = repo.insertChat("goal", "G");
     const a = claim(repo, "A");
     const jobId = repo.insertJob(chat.id, "teach" as never, {}, {});
-    repo.insertEvidence({ claimId: a, type: "checked_correct", confidence: "sure", chatId: chat.id, goalId: null, note: null, jobId });
+    repo.insertEvidence({ claimId: a, type: "checked_correct", confidence: 5, chatId: chat.id, goalId: null, note: null, jobId });
     repo.db.prepare("UPDATE evidence SET created_at = '2020-01-01T00:00:00.000Z' WHERE job_id = ?").run(jobId);
     const before = new Date().toISOString();
     repo.commitJob(jobId);
@@ -60,7 +84,7 @@ describe("goalView statuses", () => {
     repo.addGoalClaim(goal.id, p, "draft", 1, null);
     repo.addGoalClaim(goal.id, t, "target", 0, null);
     repo.logGoalChange(goal.id, p, "parked", null);
-    repo.insertEvidence({ claimId: p, type: "checked_correct", confidence: "sure", chatId: null, goalId: null, note: null, jobId: null });
+    repo.insertEvidence({ claimId: p, type: "checked_correct", confidence: 5, chatId: null, goalId: null, note: null, jobId: null });
     const view = goalView(repo, goal.id)!;
     const item = view.plan.find((i) => i.claim.id === p)!;
     expect(item.status).toBe("known");

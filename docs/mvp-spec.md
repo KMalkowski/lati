@@ -78,7 +78,7 @@ These are coding agents with file and shell access, so each one is boxed in:
 
 - **Goal:** what the user wants to understand, in their own words. It points at one or more **target claims**.
 - **Claim:** one node in the graph, a single idea in plain words.
-- **Known:** a claim's latest evidence is `checked_correct`, `explained_back` or `recalled` with confidence that isn't "guessing", or it is `self_reported` (the user tapped "I know this"). Every other claim is **unknown**.
+- **Known:** a claim's latest evidence is `checked_correct`, `explained_back` or `recalled` with confidence of at least 3 on the 1–5 scale (1 unsure … 5 sure; 1 and 2 are guesses), or it is `self_reported` (the user tapped "I know this"). Every other claim is **unknown**.
 - **Parked:** set **per goal**. It covers a claim the user is still stuck on after remediation, or chose to skip for this goal.
   - It doesn't block the goal, stays visible, and can be retried.
   - In another goal, the same claim starts out as plain unknown.
@@ -105,14 +105,14 @@ These are coding agents with file and shell access, so each one is boxed in:
    - **Remove:** parks the claim for this goal.
    - Plan ends when the user clicks Start.
 4. **Teach:** one Teach item per claim, in plan order: predict → explanation → check. The Check card asks for confidence.
-   - **Right, and not "guessing":** the claim becomes known.
-   - **Wrong, or right but "guessing":** the Tutor addresses the misconception and asks a new check. This happens at most twice.
+   - **Right, and not a guess (confidence 3+):** the claim becomes known.
+   - **Wrong, or right but a guess (confidence 1–2):** the Tutor addresses the misconception and asks a new check. This happens at most twice.
    - **Still not right:** the Tutor proposes a missing premise. Code adds it, measures it, teaches it if it's unknown, then checks the original claim again.
      - At most 2 proposals per claim. A proposal that turns out to be already known still counts.
      - Proposed premises can't propose their own, and they stay within the depth limit.
      - If the claim is already at the depth limit, or the cap is reached, it is parked.
    - **The goal is done** when every target claim is known or parked. Parked claims are listed as "still to crack".
-5. **Practice:** fresh problems that mix due claims from all goals.
+5. **Practice:** fresh problems that mix due claims from all goals, topped up with ideas from the knowledge graph not practiced yet (taught somewhere, such as an imported LearnHarness graph, or known). Practice needs a graph, not a goal.
    - Each problem names the claims it tests.
    - Grading records a result and the user's confidence for each claim.
 
@@ -169,8 +169,8 @@ A full zoomable, interactive graph.
 ## Practice scheduling (simple)
 
 - **A claim enters the schedule** when it first becomes known.
-- **Good recall** (correct and not "guessing"): the next review is 1, 3, 7, 21, then 60 days later, and stays at 60 after that.
-- **A miss, or a correct "guessing" answer,** sends it back to 1 day.
+- **Good recall** (correct and not a guess): the next review is 1, 3, 7, 21, then 60 days later, and stays at 60 after that.
+- **A miss, or a correct guess,** sends it back to 1 day.
 - **No daily cap.** Due claims come oldest first, and the user can keep going as long as they like.
 - **One macOS notification a day** when something is due, at a time the user picks.
 - Swap in FSRS later.
@@ -263,7 +263,7 @@ Like T3 Code, the agents do their own retries for network and rate-limit errors.
 
 A chat in which some tutor messages become interactive cards:
 
-- **Measure question:** answer, confidence (sure / unsure / guessing), and "why I think so".
+- **Measure question:** multiple choice with three or four options, so it's answered with a click; confidence on a five-step scale from unsure to sure; an optional reason. A right pick counts unless the reason shows luck. Other cards take one answer box that holds the answer and the thinking behind it.
 - **Predict.**
 - **Check.**
 - **Inline visual.**

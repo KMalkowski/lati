@@ -42,10 +42,10 @@ for (const a of answers) {
   }
   const open = app.repo.openCard(chatId);
   if (!open) break;
-  const [text = "", confidence = "unsure", reasoning = ""] = a.split("|");
+  const [text = "", confidence = "3", reasoning = ""] = a.split("|");
   const choice = open.choices ? (open.choices.find((c) => c.toLowerCase().includes(text.toLowerCase())) ?? open.choices[0]!) : null;
   console.log(`\n>>> answering ${open.kind}: ${choice ?? text} (${confidence})`);
-  app.engine.answerCard(chatId, open.id, { text: open.choices ? "" : text, choice, confidence: confidence as "sure", reasoning, dontKnow: false });
+  app.engine.answerCard(chatId, open.id, { text: open.choices ? "" : text, choice, confidence: Number(confidence), reasoning, dontKnow: false });
   await idle(chatId);
   seen = print(chatId, seen);
 }

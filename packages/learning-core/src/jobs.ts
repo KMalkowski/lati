@@ -43,9 +43,9 @@ export function formatAnswer(card: AnsweredCard): string {
   } else {
     if (a.choice) lines.push(`Picked: ${a.choice}`);
     if (a.text.trim()) lines.push(`Answer: ${a.text.trim()}`);
-    lines.push(`Confidence: ${a.confidence ?? "not given"}`);
+    lines.push(`Confidence: ${a.confidence === null ? "not given" : `${a.confidence}/5`}`);
   }
-  if (a.reasoning.trim()) lines.push(`Why they think so: ${a.reasoning.trim()}`);
+  if (a.reasoning.trim()) lines.push(`Their thinking: ${a.reasoning.trim()}`);
   if (card.answerKey) lines.push(`Your answer key: ${card.answerKey}`);
   return lines.join("\n");
 }
@@ -98,12 +98,23 @@ export function teachJob(input: {
 }
 
 export function practiceJob(input: {
-  claims: readonly ClaimLine[];
+  review: readonly ClaimLine[];
+  /** Whether any review is actually due (otherwise they're early practice on scheduled ideas, or retests). */
+  due: boolean;
+  /** Missed (or guessed) earlier this session: retest each in a new situation. */
+  retest: readonly ClaimLine[];
+  fresh: readonly ClaimLine[];
   answered: AnsweredCard | null;
   next: boolean;
 }): string {
   return job([
-    `Claims to practice (due first):\n${formatClaims(input.claims)}`,
+    input.review.length > 0
+      ? `${input.due ? "Due for review (these come first)" : "To review (none due yet; practicing early is fine)"}:\n${formatClaims(input.review)}`
+      : "",
+    input.retest.length > 0 ? `Missed or guessed earlier this session (retest each in a new situation):\n${formatClaims(input.retest)}` : "",
+    input.fresh.length > 0
+      ? `From their graph, not practiced here yet (taught elsewhere, say in LearnHarness; start each with an easy recall):\n${formatClaims(input.fresh)}`
+      : "",
     input.answered
       ? `The learner submitted:\n${formatAnswer(input.answered)}\n\nIf they solved it or want to stop, grade it. If it's a wrong attempt, point to the first error and let them try again. If they're stuck or ask for help, give the next hint. If they're on track, let them continue.`
       : "",

@@ -1,21 +1,19 @@
 import type { Card, CardAnswer, Confidence } from "@lati/contracts";
-import { Check, ChevronRight, CircleHelp, Eye, Lightbulb, Puzzle, X } from "lucide-react";
-import { useState } from "react";
+import { CONFIDENCE_LEVELS, CONFIDENT, confidenceLabel, isGuess as guessed } from "@lati/contracts/confidence";
+import { Check, ChevronRight, CircleHelp, Eye, Lightbulb, Plus, Puzzle, X } from "lucide-react";
+import { type RefObject, useEffect, useId, useRef, useState } from "react";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
 
 const KIND: Record<Card["kind"], { label: string; icon: typeof Lightbulb; tone: string }> = {
   measure: { label: "Where you are", icon: CircleHelp, tone: "text-accent" },
   predict: { label: "Predict", icon: Lightbulb, tone: "text-parked" },
-  check: { label: "Check", icon: Check, tone: "text-known" },
+  check: { label: "Check", icon: Check, tone: "text-accent" },
   problem: { label: "Problem", icon: Puzzle, tone: "text-accent" },
 };
 
-const CONFIDENCE: { id: Confidence; label: string }[] = [
-  { id: "sure", label: "Sure" },
-  { id: "unsure", label: "Unsure" },
-  { id: "guessing", label: "Guessing" },
-];
+/** A right answer given below CONFIDENT is a guess: it's graded right but doesn't count as known. */
+const isGuess = (a: CardAnswer | null) => !!a && !a.dontKnow && guessed(a.confidence);
 
 export function CardView(props: {
   card: Card;
@@ -30,13 +28,22 @@ export function CardView(props: {
   const Icon = meta.icon;
   const isProblem = card.kind === "problem";
   const open = props.active && (card.answer === null || (isProblem && card.verdict === null));
+  // An open card is one focus scope: clicking anywhere on it (header, question, form) brings its keys back.
+  const scopeRef = useRef<HTMLDivElement>(null);
 
   return (
-    <div data-card-id={card.id} className="rise my-1 scroll-mb-4 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.03)]">
+    <div
+      ref={scopeRef}
+      data-card-id={card.id}
+      tabIndex={open ? -1 : undefined}
+      role={open ? "group" : undefined}
+      aria-label={open ? meta.label : undefined}
+      className="rise my-1 scroll-mb-4 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.03)] outline-none"
+    >
       <div className="flex items-center gap-2 border-b border-line/70 px-4 py-2">
         <Icon size={14} className={meta.tone} />
         <span className="text-[12px] font-medium tracking-wide text-ink-2 uppercase">{meta.label}</span>
-        {card.verdict && <VerdictBadge verdict={card.verdict} />}
+        {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && isGuess(card.answer)} />}
       </div>
       <div className="px-4 pt-3 pb-4">
         <Markdown text={card.question} />
@@ -48,7 +55,7 @@ export function CardView(props: {
                 <span className="selectable whitespace-pre-wrap">{card.answer.dontKnow ? "I'm stuck" : card.answer.choice ?? card.answer.text}</span>
               </div>
             )}
-            <AnswerForm card={card} onAnswer={props.onAnswer} locked={props.locked ?? false} />
+            <AnswerForm card={card} onAnswer={props.onAnswer} locked={props.locked ?? false} scopeRef={scopeRef} />
           </>
         ) : (
           card.answer && <AnsweredView card={card} />
@@ -67,13 +74,14 @@ export function CardView(props: {
   );
 }
 
-function VerdictBadge({ verdict }: { verdict: NonNullable<Card["verdict"]> }) {
+function VerdictBadge({ verdict, guess }: { verdict: NonNullable<Card["verdict"]>; guess: boolean }) {
   const map = {
     correct: { label: "Got it", cls: "bg-known-soft text-known", icon: Check },
     partial: { label: "Partly", cls: "bg-parked-soft text-parked", icon: CircleHelp },
     wrong: { label: "Not yet", cls: "bg-sunken text-ink-2", icon: X },
   } as const;
-  const v = map[verdict];
+  // Right, but given as a guess: say so, since the idea isn't marked known (Teach checks it again, Practice resets).
+  const v = verdict === "correct" && guess ? { label: "Right, but a guess", cls: "bg-parked-soft text-parked", icon: CircleHelp } : map[verdict];
   return (
     <span className={cx("ml-auto inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium", v.cls)}>
       <v.icon size={11} strokeWidth={2.6} />
@@ -97,8 +105,10 @@ function AnsweredView({ card }: { card: Card }) {
           </>
         )}
         {a.reasoning && <div className="selectable mt-1.5 whitespace-pre-wrap text-ink-2">{a.reasoning}</div>}
-        {a.confidence && card.kind !== "predict" && (
-          <div className="mt-1.5 text-[11.5px] text-ink-3">Confidence: {CONFIDENCE.find((c) => c.id === a.confidence)?.label}</div>
+        {a.confidence !== null && card.kind !== "predict" && (
+          <div className="mt-1.5 text-[11.5px] text-ink-3">
+            How sure: {confidenceLabel(a.confidence)} ({a.confidence}/5){a.confidence < CONFIDENT && ", a guess"}
+          </div>
         )}
       </div>
       {card.feedback && <Markdown text={card.feedback} className="!text-[13px] text-ink-2" />}
@@ -118,44 +128,125 @@ function AnsweredView({ card }: { card: Card }) {
   );
 }
 
-function AnswerForm({ card, onAnswer, locked }: { card: Card; onAnswer: (a: CardAnswer) => Promise<unknown>; locked: boolean }) {
+function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<unknown>; locked: boolean; scopeRef: RefObject<HTMLDivElement | null> }) {
+  const { card, onAnswer, locked, scopeRef } = props;
   const [choice, setChoice] = useState<string | null>(null);
   const [text, setText] = useState("");
-  const [reasoning, setReasoning] = useState("");
   const [confidence, setConfidence] = useState<Confidence | null>(null);
+  const [showWhy, setShowWhy] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Tried to answer without saying how sure: the label says what's missing.
+  const [tried, setTried] = useState(false);
+  const textRef = useRef<HTMLTextAreaElement>(null);
   const isPredict = card.kind === "predict";
   const isProblem = card.kind === "problem";
   // Confidence matters for every graded answer: a right guess shouldn't count as recall.
   const needsConfidence = !isPredict;
   const hasAnswer = card.choices ? choice !== null : text.trim().length > 0;
   const canSubmit = !busy && !locked && hasAnswer && (!needsConfidence || confidence !== null);
+  // Answered but not said how sure: Answer stays clickable, and a click says what's missing.
+  const missingConfidence = !busy && !locked && hasAnswer && needsConfidence && confidence === null;
 
   const submit = async (dontKnow = false) => {
     setBusy(true);
     try {
+      // One box: with choices it holds an optional reason for the pick; without, the answer and the thinking behind it.
       await onAnswer({
-        text: dontKnow ? "" : text.trim(),
+        text: dontKnow || card.choices ? "" : text.trim(),
         choice: dontKnow ? null : choice,
         confidence: dontKnow ? null : confidence,
-        reasoning: reasoning.trim(),
+        reasoning: dontKnow || !card.choices ? "" : text.trim(),
         dontKnow,
       });
+      // A practice problem stays open for another attempt: start it fresh, so an old pick or "how sure" isn't reused.
       setText("");
-      setReasoning("");
+      setChoice(null);
+      setConfidence(null);
+      setShowWhy(false);
+      setTried(false);
+      // The reason box is gone, and a removed node doesn't always fire blur.
+      setTypingHere(false);
     } finally {
       setBusy(false);
     }
   };
 
+  // The card takes focus when it opens, and again when the tutor finishes a reply (say to a side question), unless
+  // the learner is typing something elsewhere. Only those two moments: a refetch mustn't pull focus out of the chat
+  // box. A free answer focuses its box; a choice card focuses the card, so its keys work at once.
+  const hasChoices = !!card.choices;
+  const wasLocked = useRef<boolean | null>(null);
+  useEffect(() => {
+    const opening = wasLocked.current === null || (wasLocked.current && !locked);
+    wasLocked.current = locked;
+    if (!opening || locked) return;
+    const el = document.activeElement as HTMLElement | null;
+    if (el && scopeRef.current?.contains(el)) return;
+    const typingElsewhere = el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value.trim().length > 0 : false;
+    if (typingElsewhere) return;
+    (hasChoices ? scopeRef.current : textRef.current)?.focus({ preventScroll: true });
+  }, [locked, hasChoices, scopeRef]);
+
+  // Keys while focus is in this card: A–D pick a choice and 1–5 say how sure (not while typing), ⌘↵ answers.
+  const keys = useRef({ canSubmit, submit, missingConfidence });
+  keys.current = { canSubmit, submit, missingConfidence };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (!el || !scopeRef.current?.contains(el)) return;
+      const typing = el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable;
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        if (keys.current.canSubmit) void keys.current.submit(false);
+        else if (keys.current.missingConfidence) setTried(true);
+        return;
+      }
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+      const letter = e.key.length === 1 ? e.key.toLowerCase().charCodeAt(0) - 97 : -1;
+      if (card.choices && letter >= 0 && letter < card.choices.length) {
+        e.preventDefault();
+        setChoice(card.choices[letter]!);
+      } else if (needsConfidence && /^[1-5]$/.test(e.key)) {
+        e.preventDefault();
+        setConfidence(Number(e.key) as Confidence);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [card.choices, needsConfidence, scopeRef]);
+
+  // Keys that work where focus is: in a text box only ⌘↵ does; elsewhere in a choice card, letters and digits too.
+  const [typingHere, setTypingHere] = useState(false);
+  const keysHint = (
+    <span className="ml-auto text-[11.5px] text-ink-2" aria-hidden>
+      {card.choices && !typingHere ? (
+        <>
+          Keys: <Kbd>A</Kbd>–<Kbd>{String.fromCharCode(64 + card.choices.length)}</Kbd> pick
+          {needsConfidence && (
+            <>
+              {" "}· <Kbd>1</Kbd>–<Kbd>5</Kbd> how sure
+            </>
+          )}{" "}
+          · <Kbd>⌘↵</Kbd> answer
+        </>
+      ) : (
+        <>
+          <Kbd>⌘↵</Kbd> answer
+        </>
+      )}
+    </span>
+  );
+
   return (
     <div className="mt-3 space-y-3">
-      {card.choices ? (
-        <div className="grid gap-1.5">
+      {card.choices && (
+        <div className="grid gap-1.5" role="radiogroup" aria-label="Choices">
           {card.choices.map((c, i) => (
             <button
-              key={c}
+              key={i}
               type="button"
+              role="radio"
+              aria-checked={choice === c}
               onClick={() => setChoice(c)}
               className={cx(
                 "flex items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-[13.5px] transition",
@@ -171,44 +262,46 @@ function AnswerForm({ card, onAnswer, locked }: { card: Card; onAnswer: (a: Card
             </button>
           ))}
         </div>
+      )}
+      {card.choices && !showWhy ? (
+        <div className="flex items-center gap-3">
+          <button type="button" onClick={() => setShowWhy(true)} className="inline-flex items-center gap-1 text-[12.5px] text-ink-2 transition hover:text-ink">
+            <Plus size={13} /> Add a reason
+          </button>
+          {keysHint}
+        </div>
       ) : (
         <textarea
+          ref={textRef}
           value={text}
-          onChange={(e) => setText(e.target.value)}
-          rows={isProblem ? 4 : 2}
-          placeholder={isPredict ? "Your guess…" : isProblem ? "Work it through here. Say when it's your final answer." : "Your answer…"}
-          className="block w-full resize-y rounded-lg border border-line bg-canvas px-3 py-2 text-[13.5px] outline-none placeholder:text-ink-3 focus:border-line-strong"
+          onFocus={() => setTypingHere(true)}
+          onBlur={() => setTypingHere(false)}
+          onChange={(e) => {
+            setText(e.target.value);
+            // Starting over clears the "pick how sure" nudge until they try to answer again.
+            if (!e.target.value.trim()) setTried(false);
+          }}
+          autoFocus={!!card.choices /* the reason box, opened by a click */}
+          rows={card.choices ? 2 : isProblem ? 4 : 3}
+          aria-label={card.choices ? "Your reason (optional)" : "Your answer"}
+          placeholder={
+            card.choices
+              ? "Why this one? Optional; it helps the tutor see how you think."
+              : isPredict
+                ? "Your guess, and what makes you think so."
+                : isProblem
+                  ? "Work it through here. Say when it's your final answer."
+                  : "Your answer, and how you got there. Thinking out loud is fine."
+          }
+          className={cx(
+            "block w-full rounded-lg border border-line bg-canvas px-3 py-2 outline-none placeholder:text-ink-3 focus:border-line-strong",
+            card.choices ? "resize-none text-[13px] text-ink-2" : "resize-y text-[13.5px]",
+          )}
         />
       )}
-      {!isProblem && (
-        <textarea
-          value={reasoning}
-          onChange={(e) => setReasoning(e.target.value)}
-          rows={2}
-          placeholder={isPredict ? "What makes you think so? (optional)" : "Why I think so: think out loud, half-formed is fine."}
-          className="block w-full resize-y rounded-lg border border-line bg-canvas px-3 py-2 text-[13px] text-ink-2 outline-none placeholder:text-ink-3 focus:border-line-strong"
-        />
-      )}
-      <div className="flex flex-wrap items-center gap-2">
-        {needsConfidence && (
-          <div className="inline-flex rounded-lg border border-line p-0.5" role="radiogroup" aria-label="How sure are you?">
-            {CONFIDENCE.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                role="radio"
-                aria-checked={confidence === c.id}
-                onClick={() => setConfidence(c.id)}
-                className={cx(
-                  "rounded-md px-2.5 py-1 text-[12.5px] transition",
-                  confidence === c.id ? "bg-ink text-canvas" : "text-ink-2 hover:bg-raised",
-                )}
-              >
-                {c.label}
-              </button>
-            ))}
-          </div>
-        )}
+      {(showWhy || !card.choices) && <div className="-mt-1.5 flex">{keysHint}</div>}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        {needsConfidence && <ConfidenceScale value={confidence} onChange={setConfidence} nudge={tried && missingConfidence} />}
         <div className="ml-auto flex items-center gap-2">
           {!isPredict && (
             <button type="button" disabled={busy || locked} title={locked ? "Wait for the tutor to finish" : undefined} onClick={() => void submit(true)} className="rounded-lg px-2.5 py-1.5 text-[12.5px] text-ink-2 transition hover:bg-raised hover:text-ink">
@@ -217,9 +310,18 @@ function AnswerForm({ card, onAnswer, locked }: { card: Card; onAnswer: (a: Card
           )}
           <button
             type="button"
-            disabled={!canSubmit}
-            onClick={() => void submit(false)}
-            className="rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-medium text-accent-ink transition enabled:hover:opacity-90 disabled:bg-sunken disabled:text-ink-3"
+            disabled={!canSubmit && !missingConfidence}
+            title={locked ? "Wait for the tutor to finish" : missingConfidence ? "Say how sure you are first" : "⌘↵"}
+            onClick={() => (canSubmit ? void submit(false) : setTried(true))}
+            className={cx(
+              "rounded-lg px-3.5 py-1.5 text-[13px] font-medium transition",
+              canSubmit
+                ? "bg-accent text-accent-ink hover:opacity-90"
+                : // Only "how sure" is missing: still a button (a click says what's missing), just not the go-ahead yet.
+                  missingConfidence
+                  ? "bg-accent-soft text-accent hover:brightness-95"
+                  : "bg-sunken text-ink-3",
+            )}
           >
             {isPredict ? "Commit guess" : isProblem ? "Submit" : "Answer"}
           </button>
@@ -227,4 +329,92 @@ function AnswerForm({ card, onAnswer, locked }: { card: Card; onAnswer: (a: Card
       </div>
     </div>
   );
+}
+
+/**
+ * Five numbered steps from unsure (1) to sure (5), filled up to the pick. Steps 1 and 2 are tinted as the guess zone
+ * before anything's picked, so the line is visible up front. Arrow keys move the pick; 1–5 work anywhere in the card
+ * except a text box.
+ */
+function ConfidenceScale({ value, onChange, nudge }: { value: Confidence | null; onChange: (c: Confidence) => void; nudge: boolean }) {
+  const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const move = (to: number) => {
+    const c = CONFIDENCE_LEVELS[Math.max(0, Math.min(CONFIDENCE_LEVELS.length - 1, to))]!;
+    onChange(c.id);
+    refs.current[c.id - 1]?.focus();
+  };
+  const guess = value !== null && value < CONFIDENT;
+  const labelId = useId();
+  // A digit key changes the pick while a step has focus: keep focus on the picked step (roving focus).
+  useEffect(() => {
+    if (value !== null && refs.current.includes(document.activeElement as HTMLButtonElement)) refs.current[value - 1]?.focus();
+  }, [value]);
+  return (
+    <div className="flex items-center gap-2.5">
+      <span id={labelId} className="text-[12.5px] text-ink-2">
+        How sure?
+      </span>
+      <div role="radiogroup" aria-labelledby={labelId} className="flex overflow-hidden rounded-lg border border-line-strong">
+        {CONFIDENCE_LEVELS.map((c, i) => {
+          const filled = value !== null && c.id <= value;
+          const zone = c.id < CONFIDENT;
+          return (
+            <button
+              key={c.id}
+              ref={(el) => {
+                refs.current[i] = el;
+              }}
+              type="button"
+              role="radio"
+              aria-checked={value === c.id}
+              aria-label={`${c.label}, ${c.id} of 5${zone ? ", counts as a guess" : ""}`}
+              title={`${c.label}${zone ? " (counts as a guess)" : ""}`}
+              tabIndex={value === null ? (i === 0 ? 0 : -1) : value === c.id ? 0 : -1}
+              onClick={() => onChange(c.id)}
+              onKeyDown={(e) => {
+                const step = e.key === "ArrowRight" || e.key === "ArrowUp" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -1 : 0;
+                if (step === 0) return;
+                e.preventDefault();
+                move(i + step);
+              }}
+              className={cx(
+                "grid h-7 w-7 place-items-center text-[12px] tabular-nums outline-none transition focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-accent/50 focus-visible:ring-inset",
+                i > 0 && "border-l border-line",
+                // A filled step's focus ring contrasts with its fill.
+                filled
+                  ? guess
+                    ? "bg-parked text-canvas focus-visible:ring-canvas/80"
+                    : "bg-accent text-accent-ink focus-visible:ring-accent-ink/80"
+                  : zone
+                    ? "bg-parked-soft text-parked hover:brightness-95"
+                    : "text-ink-2 hover:bg-raised hover:text-ink",
+              )}
+            >
+              {c.id}
+            </button>
+          );
+        })}
+      </div>
+      <span className="w-[10.5rem] text-[12px] leading-tight" aria-live="polite">
+        {value !== null ? (
+          <>
+            <span className="font-medium text-ink">{confidenceLabel(value)}</span>
+            {/* Say it up front: a right answer this unsure won't mark the idea known. */}
+            {guess && <span className="text-ink-2"> · counts as a guess</span>}
+          </>
+        ) : nudge ? (
+          <>
+            <span className="block font-medium text-ink">Pick how sure you are</span>
+            <span className="block text-parked">1–2 count as a guess</span>
+          </>
+        ) : (
+          <span className="text-parked">1–2 count as a guess</span>
+        )}
+      </span>
+    </div>
+  );
+}
+
+function Kbd({ children }: { children: string }) {
+  return <kbd className="rounded border border-line bg-raised px-1 font-sans text-[10.5px] text-ink-2">{children}</kbd>;
 }

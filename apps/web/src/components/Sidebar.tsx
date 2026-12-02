@@ -17,6 +17,7 @@ export function Sidebar() {
   const claude = data?.providers.find((p) => p.id === "claude");
   const claudeOk = claude?.installed && claude.authenticated !== false;
   const due = data?.practice.due ?? 0;
+  const fresh = data?.practice.fresh ?? 0;
 
   const startPractice = async () => {
     const { chatId } = await rpc("chats.createPractice", {});
@@ -42,7 +43,15 @@ export function Sidebar() {
       </div>
 
       <nav className="mt-3 space-y-px px-2">
-        <NavItem icon={<Dumbbell size={15} />} label="Practice" onClick={startPractice} badge={due > 0 ? String(due) : null} />
+        {/* Due reviews get the loud badge; with none due, ideas from the graph not practiced yet get a quiet one. */}
+        <NavItem
+          icon={<Dumbbell size={15} />}
+          label="Practice"
+          onClick={startPractice}
+          badge={due > 0 ? String(due) : fresh > 0 ? `${fresh} new` : null}
+          badgeTitle={due > 0 ? `${due} due for review` : fresh > 0 ? `${fresh} ideas in your graph not practiced yet` : undefined}
+          muted={due === 0}
+        />
         <NavItem icon={<Network size={15} />} label="Knowledge graph" to="/graph" active={path === "/graph"} badge={data ? String(data.claimCount) : null} muted />
         <NavItem icon={<MessageSquare size={15} />} label="Free chat" onClick={newChat} />
       </nav>
@@ -80,7 +89,7 @@ export function Sidebar() {
   );
 }
 
-function NavItem(props: { icon: ReactNode; label: string; to?: string; onClick?: () => void; active?: boolean; badge?: string | null; muted?: boolean }) {
+function NavItem(props: { icon: ReactNode; label: string; to?: string; onClick?: () => void; active?: boolean; badge?: string | null; badgeTitle?: string; muted?: boolean }) {
   const cls = cx(
     "flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-[13px] text-ink-2 transition hover:bg-ink/5 hover:text-ink",
     props.active && "bg-ink/[0.07] text-ink",
@@ -90,7 +99,9 @@ function NavItem(props: { icon: ReactNode; label: string; to?: string; onClick?:
       <span className="text-ink-3">{props.icon}</span>
       {props.label}
       {props.badge && (
-        <span className={cx("ml-auto rounded-full px-1.5 text-[11px] tabular-nums", props.muted ? "text-ink-3" : "bg-accent text-accent-ink")}>{props.badge}</span>
+        <span title={props.badgeTitle} className={cx("ml-auto rounded-full px-1.5 text-[11px] tabular-nums", props.muted ? "text-ink-3" : "bg-accent text-accent-ink")}>
+          {props.badge}
+        </span>
       )}
     </>
   );

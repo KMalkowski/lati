@@ -15,6 +15,7 @@ import type {
   Settings,
   Stage,
 } from "@lati/contracts";
+import { isGuess } from "@lati/contracts";
 import {
   CARD_KINDS_BY_JOB,
   MAX_DEPTH,
@@ -24,6 +25,7 @@ import {
   TOOLS_BY_JOB,
   ToolInputs,
   chatJob,
+  choiceKey,
   claimsToMeasure,
   decideAfterCheck,
   depthsFromTargets,
@@ -191,7 +193,7 @@ export class Engine {
     this.deps.emit({ type: "chats.changed" });
     if (this.practiceClaims().length === 0) {
       this.repo.insertMessage(chat.id, "system", [
-        { type: "notice", tone: "info", text: "Nothing to practice yet. Claims enter practice once you've shown you know them in a goal." },
+        { type: "notice", tone: "info", text: "Nothing to practice yet. Ideas come here once they're in your knowledge graph: learn one in a goal, or bring your LearnHarness graph." },
       ]);
     } else {
       this.enqueue(chat.id, { type: "next" });
@@ -859,12 +861,27 @@ export class Engine {
     return this.nextTeachClaim(goalId, null, current);
   }
 
-  /** Due claims (or the soonest due when nothing is), plus this session's misses so they can be retested. */
+  /**
+   * Due claims, topped up with ideas from the graph not practiced yet (or the soonest due when there are none),
+   * plus this session's misses so they can be retested. Practice needs a graph, not a goal.
+   */
   private practiceClaims(chatId?: string): string[] {
+    const { review, retest, fresh } = this.practicePools(chatId);
+    return [...review, ...retest, ...fresh];
+  }
+
+  /**
+   * The claims in three pools: reviews (due, or the soonest scheduled when nothing is), this session's misses to
+   * retest, and ideas from the graph not practiced yet. `due` says whether any review is actually due.
+   */
+  private practicePools(chatId?: string): { review: string[]; retest: string[]; fresh: string[]; due: boolean } {
     const due = this.repo.dueClaims(nowIso(), 8);
-    const base = due.length > 0 ? due : this.repo.scheduledClaims(8);
+    const fresh = due.length < 8 ? this.repo.unpracticedClaims(8 - due.length) : [];
+    const base = due.length + fresh.length > 0 ? due : this.repo.scheduledClaims(8);
     const missed = chatId ? this.repo.missedInChat(chatId) : [];
-    return [...new Set([...base, ...missed])];
+    const retest = [...new Set(missed)];
+    const review = base.filter((id) => !retest.includes(id));
+    return { review, retest, fresh: fresh.filter((id) => !review.includes(id) && !retest.includes(id)), due: due.length > 0 };
   }
 
   private toAnswered(card: Card | null): AnsweredCard | null {
@@ -894,10 +911,12 @@ export class Engine {
         return teachJob({ goal: goal!.title, current, premises, attempt, answered, note: null });
       }
       case "practice": {
-        const ids = this.practiceClaims(chat.id);
+        const pools = this.practicePools(chat.id);
+        const ids = [...pools.review, ...pools.retest, ...pools.fresh];
         const status = this.repo.status(ids, null, ctx.jobId);
-        const lines = this.repo.claims(ids).map((c) => ({ id: c.id, name: c.name, statement: c.statement, status: status.get(c.id) ?? "unknown" }));
-        return practiceJob({ claims: lines, answered, next: input.type === "next" });
+        const byId = new Map(this.repo.claims(ids).map((c) => [c.id, { id: c.id, name: c.name, statement: c.statement, status: status.get(c.id) ?? "unknown" }]));
+        const lines = (list: string[]) => list.flatMap((id) => byId.get(id) ?? []);
+        return practiceJob({ review: lines(pools.review), due: pools.due, retest: lines(pools.retest), fresh: lines(pools.fresh), answered, next: input.type === "next" });
       }
       case "chat": {
         const open = this.openCard(chat.id);
@@ -964,7 +983,7 @@ export class Engine {
       `Status: ${isKnown(ev) ? "known" : "unknown"}`,
       `Rests on:\n${formatClaims(this.repo.premisesOf(claim.id, ctx.jobId).map((c) => ({ ...c, status: "unknown" as const })))}`,
       `Supports:\n${formatClaims(this.repo.dependentsOf(claim.id, ctx.jobId).map((c) => ({ ...c, status: "unknown" as const })))}`,
-      `Recent evidence: ${ev.map((e) => `${e.type}${e.confidence ? ` (${e.confidence})` : ""}`).join(", ") || "none"}`,
+      `Recent evidence: ${ev.map((e) => `${e.type}${e.confidence ? ` (sure ${e.confidence}/5)` : ""}`).join(", ") || "none"}`,
     ].join("\n");
   }
 
@@ -1096,16 +1115,22 @@ export class Engine {
       throw new ToolError("Teach before you check: write the explanation (or the repair) for the learner first, then ask the check.");
     }
     if (input.kind === "problem" && this.openCard(ctx.chat.id)) throw new ToolError("A problem is still open. Grade it before posing another.");
+    // Measuring has to be quick: the learner answers with a click, not an essay.
+    if (input.kind === "measure") {
+      const distinct = new Set((input.choices ?? []).map(choiceKey)).size;
+      if (!input.choices || input.choices.length < 3 || input.choices.length > 4 || distinct !== input.choices.length) {
+        throw new ToolError("Give a measure question three or four different choices: the right answer and the picks a wrong picture leads to.");
+      }
+      if (!input.modelSolution?.trim()) throw new ToolError("Give a measure question a modelSolution: which choice is right, and why.");
+    }
     // The rules decide which claims a card may speak for.
     if (input.kind === "predict" || input.kind === "check") {
       if (input.claimIds.length !== 1 || input.claimIds[0] !== ctx.currentClaimId) {
         throw new ToolError(`A ${input.kind} card is about the claim being taught: claimIds must be ["${ctx.currentClaimId}"].`);
       }
     } else {
-      const allowed =
-        input.kind === "measure"
-          ? new Set(this.claimsStillToMeasure(ctx.goalId!, ctx.jobId))
-          : new Set(this.practiceClaims(ctx.chat.id));
+      const pools = input.kind === "measure" ? null : this.practicePools(ctx.chat.id);
+      const allowed = pools ? new Set([...pools.review, ...pools.retest, ...pools.fresh]) : new Set(this.claimsStillToMeasure(ctx.goalId!, ctx.jobId));
       const outside = input.claimIds.filter((id) => !allowed.has(id));
       if (outside.length > 0) {
         throw new ToolError(
@@ -1113,6 +1138,11 @@ export class Engine {
             ? `Measure only claims on Lati's current list; these aren't on it: ${outside.join(", ")}.`
             : `These claims aren't in this practice session: ${outside.join(", ")}.`,
         );
+      }
+      // Reviews come first: while any idea is due, each problem covers at least one review or retest.
+      const reviews = pools ? [...pools.review, ...pools.retest] : [];
+      if (pools?.due && !input.claimIds.some((id) => reviews.includes(id))) {
+        throw new ToolError(`Ideas are due for review, so this problem must cover at least one of them: ${reviews.join(", ")}.`);
       }
     }
     const card: Card = {
@@ -1187,7 +1217,7 @@ export class Engine {
         note: input.feedback ?? null,
         jobId: ctx.jobId,
       });
-      ctx.touchedClaims.set(r.claimId, { kind: card.kind, good: r.verdict === "correct" && confidence !== "guessing" });
+      ctx.touchedClaims.set(r.claimId, { kind: card.kind, good: r.verdict === "correct" && !isGuess(confidence) });
     }
     const overall =
       results.every((r) => r.verdict === "correct") ? "correct" : results.some((r) => r.verdict !== "wrong") ? "partial" : "wrong";

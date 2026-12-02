@@ -87,19 +87,24 @@ export function HomePage() {
             <button
               type="button"
               onClick={() => void practice()}
-              disabled={!data || data.practice.known === 0}
+              disabled={!data || data.practice.available === 0}
               className="group flex flex-col items-stretch justify-start rounded-xl border border-line bg-surface p-4 text-left transition enabled:hover:border-line-strong disabled:opacity-60"
             >
               <div className="flex items-center gap-2 text-[13px] font-medium text-ink">
                 <Dumbbell size={15} className="text-accent" /> Practice
                 {data && data.practice.due > 0 && <span className="ml-auto rounded-full bg-accent px-1.5 text-[11px] text-accent-ink">{data.practice.due} due</span>}
+                {data && data.practice.due === 0 && data.practice.fresh > 0 && <span className="ml-auto text-[11.5px] text-ink-3">{data.practice.fresh} new</span>}
               </div>
               <p className="mt-1.5 text-[12.5px] leading-relaxed text-ink-2">
-                {!data || data.practice.known === 0
-                  ? "Ideas you've shown you know come back here, spaced out so they stick."
+                {!data || data.practice.available === 0
+                  ? "Ideas in your knowledge graph come back here, spaced out so they stick."
                   : data.practice.due > 0
-                    ? "Fresh problems on ideas that are due. Keep going as long as you like."
-                    : `Nothing due. Next review ${dueLabel(data.practice.nextDue)}.`}
+                    ? data.practice.fresh > 0
+                      ? `Fresh problems on ideas that are due, then ${data.practice.fresh} from your graph not practiced yet.`
+                      : "Fresh problems on ideas that are due. Keep going as long as you like."
+                    : data.practice.fresh > 0
+                      ? `Start with ${data.practice.fresh === 1 ? "the idea" : `${data.practice.fresh} ideas`} from your graph you haven't practiced yet.`
+                      : `Nothing due. Next review ${dueLabel(data.practice.nextDue)}.`}
               </p>
             </button>
             <Link to="/settings" hash="import" className="group rounded-xl border border-line bg-surface p-4 text-left transition hover:border-line-strong">

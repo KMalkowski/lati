@@ -244,6 +244,22 @@ const MIGRATIONS: Migration[] = [
    UPDATE chats SET read_at = updated_at;`,
   // 8: undoing "I know this" revokes the tap instead of deleting it, so a goal's burndown keeps its history.
   `ALTER TABLE evidence ADD COLUMN revoked_at TEXT;`,
+  // 9: confidence is a 1–5 scale (1 unsure … 5 sure): guessing → 1, unsure → 3, sure → 5.
+  (db) => {
+    const scale: Record<string, number> = { guessing: 1, unsure: 3, sure: 5 };
+    db.exec(`UPDATE evidence SET confidence = CASE confidence WHEN 'guessing' THEN 1 WHEN 'unsure' THEN 3 WHEN 'sure' THEN 5 ELSE confidence END
+             WHERE confidence IN ('guessing', 'unsure', 'sure')`);
+    const update = db.prepare("UPDATE messages SET parts = ? WHERE id = ?");
+    const rows = db.prepare("SELECT id, parts FROM messages WHERE parts LIKE '%\"confidence\":\"%'").all() as { id: string; parts: string }[];
+    for (const row of rows) {
+      const parts = JSON.parse(row.parts) as { type: string; card?: { answer?: { confidence?: unknown } | null } }[];
+      for (const p of parts) {
+        const a = p.type === "card" ? p.card?.answer : null;
+        if (a && typeof a.confidence === "string") a.confidence = scale[a.confidence] ?? null;
+      }
+      update.run(JSON.stringify(parts), row.id);
+    }
+  },
 ];
 
 function changeLogTriggers(table: string): string {

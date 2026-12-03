@@ -55,11 +55,13 @@ packages/providers      Provider interface + the Claude Code adapter (Claude Age
 - Multi-premise chains become one edge per premise.
 
 **Goals and the burndown.** A new goal asks what to learn and by when.
-- Draft and Measure size it: the ideas it rests on, minus what you already know.
-- Plan shows the pace to the date (a suggestion from the plan's size if you didn't pick one; untick it for no date).
+- Draft and Measure size it: the ideas it rests on, minus what you already know. Draft asks the first "Where you are" question in the same turn. Every question is multiple choice, at most six per goal, with progress on the card; "I don't know" is recorded at once, a right pick on a big idea with no reason gets one confirming question, and you can skip the rest ("New to this?") or redraft with a new scope ("Not what you meant?").
+- Plan is a card in the chat: what's left, and the pace to the date you gave on Home (or a suggestion from the plan's size; or no date). Path edits stay in the side panel.
 - Teaching burns the line down. The goal panel leads with a burndown: what's left, stepping down at the moments it changes, against a target that falls to zero at the end of the end date.
 - The card says where you stand ("3 ahead of the line", "Right on the line", "2 behind the line"), and when you're behind it offers a one-click "Move to <date>" at your pace so far. Finished goals keep a "Reached" mark and list anything Practice has missed since.
 - It's computed from the evidence log, the plan-change log and dated links (`packages/learning-core/src/burndown.ts`, heavily tested). Only checked understanding moves your line, and a Practice miss raises it again. Everything that changes the plan's size is scope, sized by its real effect at that moment: found missing pieces and new links never put you behind, and setting work aside or tapping "I know this" never looks like progress. Set-aside work shows as a separate "still to crack" band, and bringing it back gives back exactly what it took.
+
+**Practice** needs a knowledge graph, not a goal: due reviews first, then this session's retests, then ideas from the graph not practiced yet (taught somewhere, such as LearnHarness, or known). Today's session carries on when you come back. A session can also be limited to one idea, a map island, or a finished goal. Problems offer a hint ladder ("Hint") and a way out ("Show solution", which counts as a miss).
 
 **Knowledge map.** Each learning path is an island: a LearnHarness session or a Lati goal. A claim lives in the first topic that brought it in. A goal that mostly builds on an earlier topic joins that island instead of starting its own. Inside an island, claims grow outward as a radial skill tree, with foundations by the core and the claims built on them on rings further out. Claims with no links sit on an outer orbit. Links between topics are bundled into one "N links" bridge per pair; the Cross-links toggle draws each one. The layout (`apps/web/src/lib/islands.ts`) is pure and deterministic, and is tested.
 

@@ -7,6 +7,8 @@ export const MAX_DEPTH = 4;
 export const MAX_RECHECKS = 2;
 /** Premise proposals per claim before it is parked. */
 export const MAX_PROPOSALS = 2;
+/** "Where you are" asks at most this many questions per goal; what's still unmeasured then counts as to learn. */
+export const MAX_MEASURE_QUESTIONS = 6;
 /** First turn plus follow-ups per job. */
 export const MAX_TURNS_PER_JOB = 3;
 

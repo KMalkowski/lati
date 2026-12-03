@@ -68,6 +68,8 @@ function toGoal(r: Row): Goal {
     currentClaimId: strOrNull(r.current_claim_id),
     startDate: strOrNull(r.start_date),
     endDate: strOrNull(r.end_date),
+    noDate: Number(r.no_date ?? 0) === 1,
+    measureFrom: strOrNull(r.measure_from),
     createdAt: str(r.created_at),
     updatedAt: str(r.updated_at),
   };
@@ -79,6 +81,7 @@ function toChat(r: Row): Chat {
     kind: str(r.kind) as ChatKind,
     title: str(r.title),
     goalId: strOrNull(r.goal_id),
+    focus: r.focus == null ? null : (JSON.parse(str(r.focus)) as string[]),
     createdAt: str(r.created_at),
     updatedAt: str(r.updated_at),
   };
@@ -541,6 +544,12 @@ export class Repo {
     return this.unpracticedCache.ids.slice(0, limit);
   }
 
+  /** Everything Practice can pose problems on: scheduled, or learned and not practiced yet. */
+  practicableSet(): Set<string> {
+    const scheduled = (this.db.prepare("SELECT claim_id FROM schedule").all() as Row[]).map((r) => str(r.claim_id));
+    return new Set([...scheduled, ...this.unpracticedClaims()]);
+  }
+
   practiceSummary(now: string): { due: number; available: number; fresh: number; nextDue: string | null } {
     const due = (this.db.prepare("SELECT count(*) AS n FROM schedule WHERE due_at <= ?").get(now) as { n: number }).n;
     const scheduled = (this.db.prepare("SELECT count(*) AS n FROM schedule").get() as { n: number }).n;
@@ -563,6 +572,54 @@ export class Repo {
       .prepare("INSERT INTO goals (id, chat_id, title, stage, created_at, updated_at) VALUES (?, ?, ?, 'draft', ?, ?)")
       .run(id, chatId, title, now, now);
     return this.goal(id)!;
+  }
+
+  setGoalMeasureFrom(id: string, at: string): void {
+    this.db.prepare("UPDATE goals SET measure_from = ?, updated_at = ? WHERE id = ?").run(at, nowIso(), id);
+  }
+
+  setGoalNoDate(id: string, noDate: boolean): void {
+    this.db.prepare("UPDATE goals SET no_date = ?, updated_at = ? WHERE id = ?").run(noDate ? 1 : 0, nowIso(), id);
+  }
+
+  /**
+   * Before teaching, a goal redrafted with a new scope drops its draft: its claim rows, and the claims its own chat
+   * created that nothing else uses (no other goal, no other source, no evidence from elsewhere). Reused claims stay.
+   */
+  clearGoalDraft(goalId: string, chatId: string): void {
+    transaction(this.db, () => {
+      const ids = this.goalClaims(goalId).map((r) => r.claimId);
+      this.db.prepare("DELETE FROM goal_claims WHERE goal_id = ?").run(goalId);
+      this.db.prepare("DELETE FROM goal_log WHERE goal_id = ?").run(goalId);
+      // Only claims with nothing else riding on them: drafted by this chat alone, in no other goal, never imported,
+      // not scheduled, not linked to anything outside this draft, and with no evidence but misses measured here.
+      // Anything the learner showed they know (a right answer, "I know this") stays in their graph.
+      const draft = new Set(ids);
+      const own = this.db.prepare(
+        `SELECT 1 FROM claims c WHERE c.id = ? AND c.origin IS NULL
+           AND EXISTS (SELECT 1 FROM claim_sources s WHERE s.claim_id = c.id AND s.kind = 'chat' AND s.ref = ?)
+           AND NOT EXISTS (SELECT 1 FROM claim_sources s WHERE s.claim_id = c.id AND NOT (s.kind = 'chat' AND s.ref = ?))
+           AND NOT EXISTS (SELECT 1 FROM goal_claims g WHERE g.claim_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM schedule s WHERE s.claim_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.claim_id = c.id AND e.job_id IS NULL AND e.revoked_at IS NULL
+                           AND NOT (e.goal_id = ? AND e.type = 'checked_wrong'))`,
+      );
+      const links = this.db.prepare("SELECT premise_id AS p, claim_id AS c FROM edges WHERE premise_id = ? OR claim_id = ?");
+      const edgesOf = (id: string) => links.all(id, id) as { p: string; c: string }[];
+      // Kept: anything with value of its own, then everything a kept claim rests on (its premises stay with it).
+      const kept = new Set(ids.filter((id) => !own.get(id, chatId, chatId, goalId) || edgesOf(id).some((e) => !draft.has(e.p) || !draft.has(e.c))));
+      const stack = [...kept];
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        for (const e of edgesOf(id)) {
+          if (e.c !== id || !draft.has(e.p) || kept.has(e.p)) continue;
+          kept.add(e.p);
+          stack.push(e.p);
+        }
+      }
+      const del = this.db.prepare("DELETE FROM claims WHERE id = ?");
+      for (const id of ids) if (!kept.has(id)) del.run(id);
+    });
   }
 
   updateGoal(id: string, patch: Partial<Pick<Goal, "stage" | "currentClaimId" | "startDate" | "endDate" | "title">>): void {
@@ -717,6 +774,30 @@ export class Repo {
   }
 
   /**
+   * Failed or stopped learning steps of a given kind (or all but side questions) are no longer offered for Retry: the
+   * learner moved on, or the card settled. Marked "retired", not "not sent": side questions keep their Retry, and a
+   * message that was answered on a retry stays in the recap.
+   */
+  retireFailedJobs(chatId: string, kind: JobKind | null = null, includeSideQuestions = false): void {
+    this.db
+      .prepare(
+        `UPDATE jobs SET error = 'retired' WHERE chat_id = ? AND status IN ('failed', 'cancelled') AND coalesce(error, '') <> 'not sent'
+           ${includeSideQuestions ? "" : "AND kind <> 'chat'"} ${kind ? "AND kind = ?" : ""}`,
+      )
+      .run(...(kind ? [chatId, kind] : [chatId]));
+  }
+
+  /** Claims on measure cards graded right since `since`, in one pass (the progress label asks about several). */
+  rightMeasureClaims(chatId: string, since: string | null): Set<string> {
+    const out = new Set<string>();
+    for (const m of this.messages(chatId)) {
+      if (since && m.createdAt < since) continue;
+      for (const p of m.parts) if (p.type === "card" && p.card.kind === "measure" && p.card.verdict === "correct") for (const id of p.card.claimIds) out.add(id);
+    }
+    return out;
+  }
+
+  /**
    * The input to retry, if any. A learning step (non-chat job) counts when its
    * latest run failed or was stopped. Otherwise, the newest failed side question
    * that a later run of the same message didn't answer.
@@ -725,14 +806,14 @@ export class Repo {
     // Jobs Stop dropped before they ran ("not sent") are never offered again.
     const latestStep = this.db
       .prepare(
-        "SELECT status, input FROM jobs WHERE chat_id = ? AND kind <> 'chat' AND status NOT IN ('queued','running') AND coalesce(error, '') <> 'not sent' ORDER BY id DESC LIMIT 1",
+        "SELECT status, input FROM jobs WHERE chat_id = ? AND kind <> 'chat' AND status NOT IN ('queued','running') AND coalesce(error, '') NOT IN ('not sent', 'retired') ORDER BY id DESC LIMIT 1",
       )
       .get(chatId) as Row | undefined;
     if (latestStep && (latestStep.status === "failed" || latestStep.status === "cancelled")) return JSON.parse(str(latestStep.input));
     const answered = new Set<string>();
     const chats = this.db
       .prepare(
-        "SELECT status, input FROM jobs WHERE chat_id = ? AND kind = 'chat' AND status NOT IN ('queued','running') AND coalesce(error, '') <> 'not sent' ORDER BY id DESC LIMIT 50",
+        "SELECT status, input FROM jobs WHERE chat_id = ? AND kind = 'chat' AND status NOT IN ('queued','running') AND coalesce(error, '') NOT IN ('not sent', 'retired') ORDER BY id DESC LIMIT 50",
       )
       .all(chatId) as Row[];
     for (const j of chats) {
@@ -753,10 +834,11 @@ export class Repo {
   }
 
   /** On startup: jobs left running by a crash are discarded; returns them so they can rerun once. */
-  discardInterruptedJobs(): { jobId: string; chatId: string; input: unknown }[] {
-    const rows = this.db.prepare("SELECT id, chat_id, input FROM jobs WHERE status = 'running'").all() as Row[];
-    for (const r of rows) this.discardJob(str(r.id), "failed", "Lati quit while this was running.");
-    return rows.map((r) => ({ jobId: str(r.id), chatId: str(r.chat_id), input: JSON.parse(str(r.input)) as unknown }));
+  discardInterruptedJobs(): { jobId: string; chatId: string; input: unknown; retired: boolean }[] {
+    const rows = this.db.prepare("SELECT id, chat_id, input, error FROM jobs WHERE status = 'running'").all() as Row[];
+    // A step already retired (the learner moved on) stays retired: no Retry for it after a restart.
+    for (const r of rows) this.discardJob(str(r.id), "failed", r.error === "retired" ? "retired" : "Lati quit while this was running.");
+    return rows.map((r) => ({ jobId: str(r.id), chatId: str(r.chat_id), input: JSON.parse(str(r.input)) as unknown, retired: r.error === "retired" }));
   }
 
   // ─── Chats & messages ──────────────────────────────────────────────────
@@ -775,12 +857,47 @@ export class Repo {
     this.db.prepare("UPDATE chats SET provider_session_id = ? WHERE id = ?").run(sessionId, chatId);
   }
 
-  insertChat(kind: ChatKind, title: string): Chat {
+  insertChat(kind: ChatKind, title: string, focus: string[] | null = null): Chat {
     const now = nowIso();
     const id = newId();
-    this.db.prepare("INSERT INTO chats (id, kind, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(id, kind, title, now, now);
+    this.db
+      .prepare("INSERT INTO chats (id, kind, title, focus, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, kind, title, focus ? JSON.stringify(focus) : null, now, now);
     return this.chat(id)!;
   }
+
+  /** The newest Practice chat on the same ideas (null: the whole graph) created since `since`, to carry on in. */
+  practiceChatSince(since: string, focus: string[] | null): Chat | null {
+    const r = focus
+      ? (this.db
+          .prepare("SELECT * FROM chats WHERE kind = 'practice' AND focus = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1")
+          .get(JSON.stringify(focus), since) as Row | undefined)
+      : (this.db
+          .prepare("SELECT * FROM chats WHERE kind = 'practice' AND focus IS NULL AND created_at >= ? ORDER BY created_at DESC LIMIT 1")
+          .get(since) as Row | undefined);
+    return r ? toChat(r) : null;
+  }
+
+  /** Cards of one kind in a chat (since `since`, an ISO time, if given), including a job's pending ones. */
+  countCards(chatId: string, kind: Card["kind"], since: string | null = null): number {
+    let n = 0;
+    for (const m of this.messages(chatId)) {
+      if (since && m.createdAt < since) continue;
+      for (const p of m.parts) if (p.type === "card" && p.card.kind === kind) n++;
+    }
+    return n;
+  }
+
+  /** Measure cards graded right that covered this claim, since `since` (a confirmation is the second). */
+  rightMeasureCards(chatId: string, claimId: string, since: string | null = null): number {
+    let n = 0;
+    for (const m of this.messages(chatId)) {
+      if (since && m.createdAt < since) continue;
+      for (const p of m.parts) if (p.type === "card" && p.card.kind === "measure" && p.card.verdict === "correct" && p.card.claimIds.includes(claimId)) n++;
+    }
+    return n;
+  }
+
 
   setChatGoal(chatId: string, goalId: string): void {
     this.db.prepare("UPDATE chats SET goal_id = ? WHERE id = ?").run(goalId, chatId);

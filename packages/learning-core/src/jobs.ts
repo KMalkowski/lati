@@ -38,7 +38,15 @@ export function formatAnswer(card: AnsweredCard): string {
   const a = card.answer;
   const lines = [`Card ${card.id} (${card.kind}): ${card.question}`];
   if (card.choices) lines.push(`Choices: ${card.choices.map((c, i) => `${String.fromCharCode(65 + i)}) ${c}`).join("  ")}`);
-  if (a.dontKnow) {
+  if (a.reveal) {
+    lines.push("Learner: stopped and asked to see the worked solution.");
+  } else if (a.dontKnow && card.kind === "predict") {
+    lines.push("Learner: skipped the prediction (\"Just explain it\").");
+  } else if (a.dontKnow && card.kind === "problem") {
+    lines.push("Learner: asked for a hint (stuck).");
+    if (a.choice) lines.push(`Leaning towards: ${a.choice}`);
+    if (a.text.trim()) lines.push(`Their work so far: ${a.text.trim()}`);
+  } else if (a.dontKnow) {
     lines.push("Learner: \"I don't know\" (declined to guess).");
   } else {
     if (a.choice) lines.push(`Picked: ${a.choice}`);
@@ -67,11 +75,14 @@ export function measureJob(input: {
   claims: readonly ClaimLine[];
   toMeasure: readonly ClaimLine[];
   answered: AnsweredCard | null;
+  /** The last question got "I don't know", which Lati recorded itself (no grading needed). */
+  skippedLast?: boolean;
 }): string {
   return job([
     `Goal: ${input.goal}`,
     `Draft claims:\n${formatClaims(input.claims)}`,
     input.answered ? `The learner answered:\n${formatAnswer(input.answered)}\n\nGrade it first.` : "",
+    input.skippedLast && !input.answered ? "They answered \"I don't know\" to your last question; Lati recorded it as not held." : "",
     `Still to measure (top-down):\n${formatClaims(input.toMeasure)}`,
     "Ask the next measure question.",
   ]);
@@ -92,7 +103,9 @@ export function teachJob(input: {
     input.attempt > 1 ? `This is check attempt ${input.attempt} for this claim.` : "",
     input.note ?? "",
     input.answered
-      ? `The learner answered:\n${formatAnswer(input.answered)}\n\n${input.answered.kind === "check" ? "Grade it first." : "Resolve the prediction, then explain."}`
+      ? `The learner answered:\n${formatAnswer(input.answered)}\n\n${
+          input.answered.kind === "check" ? "Grade it first." : input.answered.answer.dontKnow ? "Explain it directly, then check." : "Resolve the prediction, then explain."
+        }`
       : "Start teaching this claim.",
   ]);
 }

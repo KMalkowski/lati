@@ -64,6 +64,10 @@ export interface Goal {
   /** When teaching started: an ISO time (goals started before exact times were stored have a YYYY-MM-DD day). */
   startDate: string | null;
   endDate: string | null;
+  /** The learner chose "No date" when creating it: the plan doesn't propose one. */
+  noDate: boolean;
+  /** "Where you are" counts its questions from here (reset when the scope changes); null: from the start. */
+  measureFrom: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -86,6 +90,8 @@ export interface Chat {
   kind: ChatKind;
   title: string;
   goalId: string | null;
+  /** Practice only: the ideas this session is limited to (a topic, an idea, a goal); null for all of them. */
+  focus: string[] | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -100,7 +106,10 @@ export const CardAnswer = z.object({
   choice: z.string().max(2_000).nullable(),
   confidence: Confidence.nullable(),
   reasoning: z.string().max(20_000),
+  /** "I don't know" (measure, check), "I'm stuck: a hint" (problem), "Just explain it" (predict). */
   dontKnow: z.boolean(),
+  /** Problem only: stop and show the worked solution. Graded as a miss. */
+  reveal: z.boolean().optional(),
 });
 export type CardAnswer = z.infer<typeof CardAnswer>;
 
@@ -118,6 +127,8 @@ export interface Card {
   feedback: string | null;
   /** Practice only: the tutor's committed solution, revealed after grading. */
   modelSolution: string | null;
+  /** Measure: picked right with no reason on a big idea; not counted until confirmed. */
+  unconfirmed?: boolean;
 }
 
 export type MessagePart =
@@ -234,6 +245,10 @@ export interface GoalView {
   counts: { known: number; unknown: number; parked: number; total: number };
   /** Once teaching has started. */
   burndown: BurndownView | null;
+  /** While measuring: questions asked so far (the open one included), and roughly how many more at most. */
+  measure: { asked: number; more: number } | null;
+  /** Of the goal's ideas, how many Practice can pose problems on. */
+  practicable: number;
 }
 
 export interface ChatView {
@@ -288,6 +303,8 @@ export interface GraphTopicView {
   due: number;
   /** Known, and due for review. */
   dueKnown: number;
+  /** Ideas Practice can pose problems on (scheduled, or learned and not practiced yet). */
+  practicable: number;
   parked: number;
 }
 
@@ -311,6 +328,8 @@ export interface ClaimDetail {
   evidence: Evidence[];
   sources: { kind: string; ref: string; label: string }[];
   nextReview: string | null;
+  /** Practice can pose problems on it: scheduled, or learned somewhere (taught, known) and not missed since. */
+  practicable: boolean;
 }
 
 /** Providers Lati can drive. Codex and Antigravity (ACP) join this list later. */
@@ -390,9 +409,20 @@ export const RpcInputs = {
   "providers.refresh": z.object({}),
   "chats.list": z.object({}),
   "chats.get": z.object({ chatId: Id }),
-  "chats.createGoal": z.object({ text: z.string().trim().min(1).max(4_000), endDate: z.string().date().nullable().optional() }),
+  "chats.createGoal": z.object({
+    text: z.string().trim().min(1).max(4_000),
+    endDate: z.string().date().nullable().optional(),
+    /** "No date" on Home: don't propose one at the plan step either. */
+    noDate: z.boolean().optional(),
+  }),
   "chats.createFree": z.object({}),
-  "chats.createPractice": z.object({}),
+  /** With claimIds: practice just those (a topic, an idea, a finished goal), titled after `title`. */
+  "chats.createPractice": z.object({
+    claimIds: z.array(Id).max(2_000).optional(),
+    /** A knowledge-map island: practice every idea in it (worked out over the whole graph, not just what's drawn). */
+    topicId: z.string().max(2_000).optional(),
+    title: z.string().trim().max(120).optional(),
+  }),
   "chats.send": z.object({ chatId: Id, text: z.string().trim().min(1).max(20_000) }),
   "chats.answerCard": z.object({ chatId: Id, cardId: Id, answer: CardAnswer }),
   "chats.nextProblem": z.object({ chatId: Id }),
@@ -407,10 +437,19 @@ export const RpcInputs = {
     action: z.enum(["know", "unknow", "park", "unpark"]),
   }),
   "goals.start": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
+  /** Skip the remaining "Where you are" questions: what's unmeasured counts as to learn. */
+  "goals.skipMeasure": z.object({ goalId: Id }),
+  /** Before teaching: redraft the goal with a change of scope, in the learner's words. */
+  "goals.rescope": z.object({ goalId: Id, text: z.string().trim().min(1).max(4_000) }),
   "goals.setEndDate": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
   "graph.get": z.object({ goalId: Id.nullable(), claimId: Id.nullable().optional() }),
   "graph.claim": z.object({ claimId: Id }),
-  "graph.search": z.object({ query: z.string().max(500) }),
+  "graph.search": z.object({
+    query: z.string().max(500),
+    limit: z.number().int().min(1).max(200).optional(),
+    /** Ideas to leave out before the limit applies (say, the ones the map already draws). */
+    exclude: z.array(Id).max(2_000).optional(),
+  }),
   "import.learnHarness": z.object({ path: z.string().nullable() }),
   "prompts.list": z.object({}),
   "prompts.save": z.object({ id: PromptId, body: z.string().min(1).max(100_000) }),
@@ -460,6 +499,8 @@ export interface RpcOutputs {
   "chats.read": { ok: true };
   "goals.planAction": { ok: true };
   "goals.start": { ok: true };
+  "goals.skipMeasure": { ok: true };
+  "goals.rescope": { ok: true };
   "goals.setEndDate": { ok: true };
   "graph.get": GraphView;
   "graph.claim": ClaimDetail;

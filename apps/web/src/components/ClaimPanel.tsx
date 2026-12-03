@@ -1,8 +1,9 @@
 import type { Claim, EvidenceType, ServerEvent } from "@lati/contracts";
 import { confidenceLabel, isGuess } from "@lati/contracts/confidence";
-import { ArrowDown, ArrowUp, BookOpen, X } from "lucide-react";
+import { useNavigate } from "@tanstack/react-router";
+import { ArrowDown, ArrowUp, BookOpen, Dumbbell, X } from "lucide-react";
 import { cx, dueLabel, relativeTime, STATUS_LABEL } from "../lib/format.ts";
-import { useRpc } from "../lib/rpc.ts";
+import { rpc, useAction, useRpc } from "../lib/rpc.ts";
 
 const EVIDENCE_LABEL: Record<EvidenceType, string> = {
   taught: "Taught",
@@ -53,6 +54,8 @@ export function ClaimPanel({ claimId, onClose, onSelect, overlay = false }: { cl
               <p className="selectable mt-2 text-[12px] text-ink-3">Also said as: {data.claim.aliases.slice(0, 4).join(" · ")}</p>
             )}
             {data.nextReview && <p className="mt-2 text-[12px] text-ink-2">Next practice {dueLabel(data.nextReview)}</p>}
+            {/* Learned somewhere (known, scheduled, or brought in from LearnHarness): practice it now, on its own. */}
+            {data.practicable && <PracticeIdea claimId={data.claim.id} name={data.claim.name} />}
 
             <Links title="Rests on" icon={<ArrowDown size={12} />} claims={data.premises} onSelect={onSelect} empty="Nothing below it: a foundation." />
             <Links title="Supports" icon={<ArrowUp size={12} />} claims={data.dependents} onSelect={onSelect} empty="Nothing rests on it yet." />
@@ -135,5 +138,23 @@ function Links(props: { title: string; icon: React.ReactNode; claims: Claim[]; o
         </ul>
       )}
     </section>
+  );
+}
+
+function PracticeIdea({ claimId, name }: { claimId: string; name: string }) {
+  const navigate = useNavigate();
+  const go = useAction(async () => {
+    const { chatId } = await rpc("chats.createPractice", { claimIds: [claimId], title: name.length > 60 ? `${name.slice(0, 57)}…` : name });
+    void navigate({ to: "/chat/$chatId", params: { chatId } });
+  });
+  return (
+    <button
+      type="button"
+      disabled={go.busy}
+      onClick={() => void go.run()}
+      className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] text-ink-2 transition hover:border-line-strong hover:text-ink disabled:opacity-60"
+    >
+      <Dumbbell size={12} className="text-accent" /> Practice this idea
+    </button>
   );
 }

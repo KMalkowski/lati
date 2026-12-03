@@ -1,11 +1,11 @@
-import type { ServerEvent } from "@lati/contracts";
+import type { Claim, ServerEvent } from "@lati/contracts";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import { ArrowLeftRight, ChevronRight, Network, Search, Target, X } from "lucide-react";
+import { ArrowLeftRight, ChevronRight, Dumbbell, Network, Search, Target, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ClaimPanel } from "../components/ClaimPanel.tsx";
 import { FILTERS, IslandMap, matchesFilter, topicColor, type MapFilter } from "../components/IslandMap.tsx";
 import { cx } from "../lib/format.ts";
-import { useRpc } from "../lib/rpc.ts";
+import { rpc, useAction, useRpc } from "../lib/rpc.ts";
 
 type GraphSearch = { goal?: string; topic?: string; claim?: string };
 
@@ -124,6 +124,28 @@ export function GraphPage() {
     if (!q || !data) return [];
     return data.nodes.filter((n) => matchesFilter(n, filter) && (n.name.toLowerCase().includes(q) || n.statement.toLowerCase().includes(q)));
   }, [query, data, filter]);
+  // Past the size cap, the map doesn't draw every idea: ask the server too, and offer what it finds off the map.
+  // Results belong to the query that produced them, so an edit never shows the previous query's list.
+  const [offMap, setOffMapState] = useState<{ query: string; items: Claim[] }>({ query: "", items: [] });
+  const setOffMap = (items: Claim[], q = query.trim()) => setOffMapState({ query: q, items });
+  // A dismissed result list (Escape, a pick, leaving the box) stays closed until the query changes.
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const showOffMap = offMap.items.length > 0 && offMap.query === query.trim() && dismissed !== query;
+  useEffect(() => {
+    const q = query.trim();
+    if (!data?.truncated || q.length < 2) return setOffMap([]);
+    let live = true;
+    const t = setTimeout(() => {
+      // Drawn ideas are excluded on the server, before its limit, so they can't crowd out the undrawn ones.
+      void rpc("graph.search", { query: q, limit: 8, exclude: data.nodes.map((n) => n.id) })
+        .then((found) => live && setOffMap(found, q))
+        .catch(() => live && setOffMap([]));
+    }, 200);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [query, data]);
   const [matchIndex, setMatchIndex] = useState(-1);
   useEffect(() => setMatchIndex(-1), [query, filter]);
   // A refresh can shrink the result set; never point past its end.
@@ -193,6 +215,7 @@ export function GraphPage() {
               </>
             )}
           </nav>
+          {focusTopic && focusTopic.practicable > 0 && <PracticeTopic topicId={focusTopic.id} name={focusTopic.name} />}
           {data && !empty && (
             <span className="hidden shrink-0 text-[12px] text-ink-3 tabular-nums lg:inline">
               {focusTopic ? (
@@ -206,13 +229,29 @@ export function GraphPage() {
               )}
             </span>
           )}
-          <div className="no-drag relative ml-auto w-56 shrink-0">
+          <div
+            className="no-drag relative ml-auto w-56 shrink-0"
+            // The list closes when focus leaves the whole search control (the box and its results), not the box alone.
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDismissed(query);
+            }}
+          >
             <Search size={13} className="absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-3" />
             <input
               ref={searchBox}
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && jumpToMatch(e.shiftKey)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setDismissed(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") jumpToMatch(e.shiftKey);
+                if (e.key === "Escape" && showOffMap) {
+                  e.preventDefault();
+                  setDismissed(query);
+                }
+              }}
+              onFocus={() => setDismissed(null)}
               placeholder="Find an idea…"
               aria-label="Find an idea"
               className={cx("w-full rounded-md border border-line bg-surface py-1 pl-7 text-[12.5px] outline-none placeholder:text-ink-3 focus:border-line-strong", query ? "pr-16" : "pr-9")}
@@ -226,6 +265,25 @@ export function GraphPage() {
               </span>
             ) : (
               <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 font-sans text-[10.5px] text-ink-3">⌘F</kbd>
+            )}
+            {showOffMap && (
+              <div className="absolute top-full right-0 z-30 mt-1 w-72 rounded-lg border border-line bg-surface p-1 shadow-lg">
+                <p className="px-2 pt-1 pb-1.5 text-[11px] text-ink-3">Not drawn on the map</p>
+                {offMap.items.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => {
+                      setSelected(c.id);
+                      setDismissed(query);
+                    }}
+                    className="block w-full rounded-md px-2 py-1.5 text-left hover:bg-raised"
+                  >
+                    <span className="block truncate text-[12.5px] text-ink">{c.name}</span>
+                    <span className="block truncate text-[11.5px] text-ink-3">{c.statement}</span>
+                  </button>
+                ))}
+              </div>
             )}
           </div>
         </header>
@@ -344,6 +402,26 @@ export function GraphPage() {
       </div>
 
     </div>
+  );
+}
+
+/** Practice every idea in this island that's been learned or brought in (worked out on the server, past the cap). */
+function PracticeTopic({ topicId, name }: { topicId: string; name: string }) {
+  const navigate = useNavigate();
+  const go = useAction(async () => {
+    const { chatId } = await rpc("chats.createPractice", { topicId, title: name.length > 60 ? `${name.slice(0, 57)}…` : name });
+    void navigate({ to: "/chat/$chatId", params: { chatId } });
+  });
+  return (
+    <button
+      type="button"
+      disabled={go.busy}
+      onClick={() => void go.run()}
+      className="no-drag inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-0.5 text-[12px] text-ink-2 transition hover:border-line-strong hover:text-ink disabled:opacity-60"
+      title="A practice session on this topic's ideas"
+    >
+      <Dumbbell size={12} className="text-accent" /> Practice this topic
+    </button>
   );
 }
 

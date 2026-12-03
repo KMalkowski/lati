@@ -19,6 +19,7 @@ import { isGuess } from "@lati/contracts";
 import {
   CARD_KINDS_BY_JOB,
   MAX_DEPTH,
+  MAX_MEASURE_QUESTIONS,
   MAX_RECHECKS,
   MAX_TURNS_PER_JOB,
   TOOL_DESCRIPTIONS,
@@ -68,13 +69,15 @@ export const TURN_LIMIT_MS = 20 * 60 * 1000;
 
 export type JobInput =
   | { type: "start" }
-  | { type: "message"; text: string; messageId?: string }
+  /** `fresh`: start a new provider session (a redraft: the old one remembers the deleted draft's claims). */
+  | { type: "message"; text: string; messageId?: string; fresh?: boolean }
   | { type: "answer"; cardId: string }
   | { type: "next" }
   | { type: "continue" };
 
 interface ChatRuntime {
-  running: { jobId: string; abort: AbortController; state: JobState } | null;
+  /** `superseded`: stopped because the learner moved on (skipped measuring, changed the scope); no notice, no Retry. */
+  running: { jobId: string; abort: AbortController; state: JobState; superseded?: boolean } | null;
   /** Waiting inputs; each is already a "queued" row in the jobs table, so restarts keep them. */
   queue: { input: JobInput; jobId: string }[];
 }
@@ -94,10 +97,12 @@ interface JobCtx {
   goalReached: boolean;
   requirePropose: boolean;
   draftSubmitted: boolean;
+  /** Measure: a big idea picked right with no reason, to confirm with one more question before skipping under it. */
+  confirmClaim: string | null;
   /** Teach: the claim being taught. Written to the goal only when the job commits. */
   currentClaimId: string | null;
   /** Card verdicts, applied when the job commits so a failed job leaves cards ungraded. */
-  cardUpdates: Map<string, { verdict: Card["verdict"]; feedback: string | null }>;
+  cardUpdates: Map<string, { verdict: Card["verdict"]; feedback: string | null; unconfirmed?: boolean }>;
   /** Characters of tutor text since the last grade: a check needs teaching (or repair) above it. */
   textSinceGrade: number;
   lastDeltaAt: number;
@@ -166,13 +171,14 @@ export class Engine {
 
   // ─── Public actions ────────────────────────────────────────────────────
 
-  createGoal(text: string, endDate: string | null = null): string {
+  createGoal(text: string, endDate: string | null = null, noDate = false): string {
     const title = text.length > 80 ? `${text.slice(0, 77)}…` : text;
     const chat = transaction(this.repo.db, () => {
       const created = this.repo.insertChat("goal", title);
       const goal = this.repo.insertGoal(created.id, text);
       // "By when" asked up front; teaching starts (and the line begins) when the plan is confirmed.
       if (endDate) this.repo.updateGoal(goal.id, { endDate });
+      else if (noDate) this.repo.setGoalNoDate(goal.id, true);
       this.repo.setChatGoal(created.id, goal.id);
       this.repo.insertMessage(created.id, "user", [{ type: "text", text }]);
       return created;
@@ -188,12 +194,46 @@ export class Engine {
     return chat.id;
   }
 
-  createPractice(): string {
-    const chat = this.repo.insertChat("practice", `Practice · ${new Date().toLocaleDateString()}`);
+  /**
+   * Practice over the whole graph carries on in today's session if there is one. With `claimIds`, a new session
+   * limited to those ideas (a topic, an idea, a finished goal).
+   */
+  createPractice(opts: { claimIds?: string[]; title?: string } = {}): string {
+    // Asked for some ideas (even none, say an empty island): a session limited to them. Otherwise the whole graph.
+    const focus = opts.claimIds ? [...new Set(opts.claimIds)].toSorted() : null;
+    if (focus) {
+      const practicable = this.repo.practicableSet();
+      // Refused up front rather than opening an empty session.
+      if (!focus.some((id) => practicable.has(id))) {
+        throw new Error(focus.length === 1 ? "Nothing to practice here yet: an idea comes to Practice once you've learned it." : "Nothing here to practice yet: ideas come to Practice once you've learned them.");
+      }
+    }
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    // Today's session on the same ideas (or the whole graph) carries on.
+    const today = this.repo.practiceChatSince(midnight.toISOString(), focus);
+    if (today) {
+      const rt = this.runtimes.get(today.id);
+      const busy = rt?.running || (rt?.queue.length ?? 0) > 0;
+      // Pick up where it left off: an open problem waits; a failed step waits for Retry; otherwise pose the next one.
+      if (!busy && !this.openCard(today.id) && this.resumable(today.id)?.kind !== "retry" && this.practiceClaims(today.id).length > 0) {
+        if (this.repo.countCards(today.id, "problem") > 0) this.nextProblem(today.id);
+        else this.enqueue(today.id, { type: "next" });
+      }
+      return today.id;
+    }
+    const title = focus ? `Practice · ${opts.title ?? (focus.length === 1 ? "one idea" : `${focus.length} ideas`)}` : `Practice · ${new Date().toLocaleDateString()}`;
+    const chat = this.repo.insertChat("practice", title, focus);
     this.deps.emit({ type: "chats.changed" });
-    if (this.practiceClaims().length === 0) {
+    if (this.practiceClaims(chat.id).length === 0) {
       this.repo.insertMessage(chat.id, "system", [
-        { type: "notice", tone: "info", text: "Nothing to practice yet. Ideas come here once they're in your knowledge graph: learn one in a goal, or bring your LearnHarness graph." },
+        {
+          type: "notice",
+          tone: "info",
+          text: focus
+            ? "Nothing here to practice yet. An idea comes to Practice once you've learned it (in a goal) or brought it in from LearnHarness."
+            : "Nothing to practice yet. Ideas come here once they're in your knowledge graph: learn one in a goal, or bring your LearnHarness graph.",
+        },
       ]);
     } else {
       this.enqueue(chat.id, { type: "next" });
@@ -227,18 +267,127 @@ export class Engine {
     if (card.answer === null && this.isStaleCard(chatId, card)) {
       throw new Error("That idea was set aside or marked known, so this card is closed.");
     }
-    if (card.kind !== "predict" && !answer.dontKnow && answer.confidence === null) {
+    if (answer.reveal && card.kind !== "problem") throw new Error("Only a practice problem has a solution to show.");
+    if (card.kind !== "predict" && !answer.dontKnow && !answer.reveal && answer.confidence === null) {
       throw new Error("Pick how sure you are.");
+    }
+    const goalId = this.repo.chat(chatId)?.goalId ?? null;
+    // "I don't know" while measuring is graded by code at once: nothing to read, so no tutor turn just to grade it.
+    if (card.kind === "measure" && answer.dontKnow && goalId) {
+      transaction(this.repo.db, () => {
+        this.repo.updateCard(chatId, cardId, (c) => ({ ...c, answer, verdict: "wrong", feedback: null }));
+        for (const claimId of card.claimIds) {
+          this.repo.insertEvidence({ claimId, type: "checked_wrong", confidence: null, chatId, goalId, cardKind: "measure", note: "I don't know", jobId: null });
+        }
+        const after = this.measureState(goalId, null);
+        if (after.toMeasure.length === 0) {
+          this.finishMeasuring(goalId, chatId, after.asked >= MAX_MEASURE_QUESTIONS ? "That's enough questions. Your plan is ready; anything not asked about is on it to learn." : "Measuring is done. Your plan is ready.");
+        } else this.enqueue(chatId, { type: "next" });
+      });
+      this.deps.emit({ type: "graph.changed" });
+      this.deps.emit({ type: "chats.changed" });
+      this.deps.emit({ type: "chat.changed", chatId });
+      return;
+    }
+    // "Show solution" ends the problem as a miss, settled by code: the worked solution shows at once, and the ideas
+    // come back for review soon.
+    if (card.kind === "problem" && answer.reveal) {
+      transaction(this.repo.db, () => {
+        this.repo.updateCard(chatId, cardId, (c) => ({ ...c, answer, verdict: "wrong", feedback: null }));
+        if (card.answer !== null) this.repo.insertMessage(chatId, "user", [{ type: "text", text: "Show me the solution." }]);
+        // A failed step on this problem is moot now that it's settled.
+        this.repo.retireFailedJobs(chatId, "practice");
+        const now = new Date();
+        for (const claimId of card.claimIds) {
+          this.repo.insertEvidence({ claimId, type: "missed", confidence: null, chatId, goalId: null, cardKind: "problem", note: "Asked for the solution", jobId: null });
+          const current = this.repo.schedule(claimId);
+          const next = current ? nextSchedule(current, false, now) : firstSchedule(now);
+          this.repo.setSchedule(claimId, next.step, next.dueAt);
+        }
+      });
+      this.deps.emit({ type: "graph.changed" });
+      this.deps.emit({ type: "chats.changed" });
+      this.deps.emit({ type: "chat.changed", chatId });
+      return;
     }
     transaction(this.repo.db, () => {
       this.repo.updateCard(chatId, cardId, (c) => ({ ...c, answer }));
       if (card.kind === "problem" && card.answer !== null) {
         // Later attempts on a practice problem also go into the transcript.
-        this.repo.insertMessage(chatId, "user", [{ type: "text", text: answer.dontKnow ? "I'm stuck." : answer.choice ?? (answer.text || answer.reasoning) }]);
+        const said = answer.dontKnow ? "A hint, please." : answer.choice ?? (answer.text || answer.reasoning);
+        this.repo.insertMessage(chatId, "user", [{ type: "text", text: said }]);
       }
       this.enqueue(chatId, { type: "answer", cardId });
     });
     this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  /** Measuring ends (all measured, the question budget spent, or skipped): the plan is next. */
+  private finishMeasuring(goalId: string, chatId: string, text: string): void {
+    this.repo.updateGoal(goalId, { stage: "plan" });
+    this.repo.insertMessage(chatId, "system", [{ type: "notice", tone: "progress", text, action: "show-plan" }]);
+  }
+
+  /**
+   * What's left to measure within the question budget: claimsToMeasure until MAX_MEASURE_QUESTIONS have been asked,
+   * then nothing (what's unmeasured counts as to learn; Teach checks it anyway).
+   */
+  private measureState(goalId: string, jobId: string | null): { asked: number; toMeasure: string[] } {
+    const goal = this.repo.goal(goalId);
+    const asked = goal ? this.repo.countCards(goal.chatId, "measure", goal.measureFrom) : 0;
+    const { states, edges } = this.goalState(goalId, jobId);
+    return { asked, toMeasure: asked >= MAX_MEASURE_QUESTIONS ? [] : claimsToMeasure(states, edges) };
+  }
+
+  /** "New to this": skip the remaining questions; what's unmeasured counts as to learn. */
+  skipMeasure(goalId: string): void {
+    const goal = this.repo.goal(goalId);
+    if (!goal) throw new Error("Goal not found.");
+    if (goal.stage !== "measure") throw new Error("This goal isn't asking where you are any more.");
+    this.supersede(goal.chatId);
+    transaction(this.repo.db, () => {
+      const open = this.repo.openCard(goal.chatId);
+      if (open?.kind === "measure") this.repo.removeCard(goal.chatId, open.id);
+      this.finishMeasuring(goal.id, goal.chatId, "Skipped the questions: your plan starts from the basics. Mark anything you already know.");
+    });
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
+  }
+
+  /** Before teaching: redraft with a change of scope. The old draft (and what was measured against it) goes. */
+  rescope(goalId: string, text: string): void {
+    const goal = this.repo.goal(goalId);
+    if (!goal) throw new Error("Goal not found.");
+    if (goal.stage !== "measure" && goal.stage !== "plan") throw new Error("The scope can change only before teaching starts.");
+    this.supersede(goal.chatId);
+    transaction(this.repo.db, () => {
+      const open = this.repo.openCard(goal.chatId);
+      if (open?.kind === "measure") this.repo.removeCard(goal.chatId, open.id);
+      this.repo.clearGoalDraft(goal.id, goal.chatId);
+      this.repo.updateGoal(goal.id, { stage: "draft", currentClaimId: null });
+      // The question budget starts over for the new scope.
+      this.repo.setGoalMeasureFrom(goal.id, nowIso());
+      // Side questions still waiting would run as drafting turns once the goal is back in Draft: they aren't sent
+      // (with the usual notice). One being answered now finishes.
+      // A failed side question would also come back as a drafting turn through Retry: retired (it stays in the recap).
+      this.repo.retireFailedJobs(goal.chatId, null, true);
+      const rt = this.rt(goal.chatId);
+      const waiting = rt.queue.filter((q) => q.input.type === "message");
+      for (const q of waiting) this.repo.updateJob(q.jobId, { status: "cancelled", error: NOT_SENT });
+      rt.queue = rt.queue.filter((q) => q.input.type !== "message");
+      if (waiting.length > 0) {
+        this.repo.insertMessage(goal.chatId, "system", [
+          { type: "notice", tone: "info", text: waiting.length === 1 ? "Your waiting message wasn't sent to the tutor. Send it again if you still need it." : `${waiting.length} waiting messages weren't sent to the tutor. Send them again if you still need them.` },
+        ]);
+      }
+      const message = this.repo.insertMessage(goal.chatId, "user", [{ type: "text", text: `Change of scope: ${text}` }]);
+      // A fresh tutor session when the redraft starts (a side question finishing first can't hand it the old one).
+      const jobId = this.enqueue(goal.chatId, { type: "message", text: `Change of scope: ${text}`, messageId: message.id, fresh: true });
+      this.repo.setMessageJob(message.id, jobId);
+    });
+    this.deps.emit({ type: "graph.changed" });
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
   }
 
   /**
@@ -268,6 +417,11 @@ export class Engine {
 
   /** A Teach card whose claim was set aside or marked known after it was asked. */
   private isStaleCard(chatId: string, card: Card): boolean {
+    // A measure question left open after measuring ended (skipped, or the scope changed) can't be answered usefully.
+    if (card.kind === "measure") {
+      const goalId = this.repo.chat(chatId)?.goalId;
+      return card.answer === null && !!goalId && this.repo.goal(goalId)?.stage !== "measure";
+    }
     if (card.kind !== "check" && card.kind !== "predict") return false;
     const goalId = this.repo.chat(chatId)?.goalId;
     if (!goalId) return false;
@@ -313,6 +467,26 @@ export class Engine {
     this.repo.insertMessage(goal.chatId, "system", [{ type: "notice", tone: "progress", text: "Plan confirmed. Teaching starts." }]);
     this.deps.emit({ type: "chats.changed" });
     this.enqueue(goal.chatId, { type: "continue" });
+  }
+
+  /**
+   * The learner moved on (skipped measuring, changed the scope): stop the step in flight and drop waiting steps
+   * without a "Stopped" notice or a Retry. Waiting side questions stay queued; they still get answered.
+   */
+  private supersede(chatId: string): void {
+    const rt = this.rt(chatId);
+    const keep = rt.queue.filter((q) => q.input.type === "message");
+    for (const q of rt.queue) if (q.input.type !== "message") this.repo.updateJob(q.jobId, { status: "cancelled", error: NOT_SENT });
+    rt.queue = keep;
+    // A side question being answered isn't part of the step the learner moved on from: let it finish.
+    if (rt.running && rt.running.state.kind !== "chat") {
+      rt.running.superseded = true;
+      // Marked now, so a quit before the step unwinds still doesn't bring it back as a Retry.
+      this.repo.updateJob(rt.running.jobId, { error: "retired" });
+      rt.running.abort.abort();
+    }
+    // A failed learning step of the stage being left is no longer something to retry (side questions keep theirs).
+    this.repo.retireFailedJobs(chatId);
   }
 
   cancel(chatId: string): void {
@@ -361,10 +535,12 @@ export class Engine {
    * with one click); inputs that were still waiting in a queue run in order.
    */
   recover(): void {
-    for (const { jobId, chatId } of this.repo.discardInterruptedJobs()) {
+    for (const { jobId, chatId, retired } of this.repo.discardInterruptedJobs()) {
       if (!this.repo.chat(chatId)) continue;
       this.stripJobCards(chatId, jobId);
       this.repo.setProviderSession(chatId, null);
+      // A step the learner had already moved on from (skipped, rescoped) goes quietly.
+      if (retired) continue;
       this.repo.insertMessage(chatId, "system", [
         { type: "notice", tone: "warning", text: "Lati closed during the last step, so it was undone. Retry to run it again." },
       ]);
@@ -454,6 +630,7 @@ export class Engine {
     if (stale && this.isStaleCard(chatId, stale)) this.repo.removeCard(chatId, stale.id);
     if (!answered && this.finishIfNoWork(chat, kind)) return skip();
 
+    if (input.type === "message" && input.fresh) this.repo.setProviderSession(chatId, null);
     const promptIds = this.promptIdsFor(chat, kind);
     const systemPrompt = promptIds.map((id) => this.deps.prompts.body(id)).join("\n\n---\n\n");
     const versions = Object.fromEntries(promptIds.map((id) => [id, this.deps.prompts.version(id)]));
@@ -478,6 +655,7 @@ export class Engine {
       goalReached: false,
       requirePropose: false,
       draftSubmitted: false,
+      confirmClaim: null,
       currentClaimId: kind === "teach" && chat.goalId ? this.currentTeachClaim(chat.goalId) : null,
       cardUpdates: new Map(),
       textSinceGrade: 0,
@@ -510,6 +688,7 @@ export class Engine {
       failure = { class: "unknown", message: error instanceof Error ? error.message : String(error) };
     }
 
+    const running = rt.running;
     rt.running = null;
     if (!this.repo.chat(chatId)) {
       // The chat was deleted while this ran.
@@ -526,7 +705,12 @@ export class Engine {
       this.repo.insertMessage(chatId, "system", [notice]);
     };
     // Stop/quit wins over any error the CLI sent while shutting down (watchdogs abort a separate controller).
-    if (abort.signal.aborted) {
+    if (abort.signal.aborted && running?.superseded) {
+      this.repo.discardJob(jobId, "cancelled", "retired");
+      // The learner moved on: what this step half-wrote goes too, cards and text alike.
+      for (const m of this.repo.messagesForJob(chatId, jobId)) this.repo.deleteMessage(m.id);
+      this.repo.setProviderSession(chatId, null);
+    } else if (abort.signal.aborted) {
       discard("cancelled", null, {
         type: "notice",
         tone: "info",
@@ -559,9 +743,10 @@ export class Engine {
   private finishIfNoWork(chat: Chat, kind: JobKind): boolean {
     if (!chat.goalId || (kind !== "measure" && kind !== "teach")) return false;
     const { states, edges } = this.goalState(chat.goalId, null);
-    if (kind === "measure" && claimsToMeasure(states, edges).length === 0) {
-      this.repo.updateGoal(chat.goalId, { stage: "plan" });
-      this.notice(chat.id, "progress", "Measuring is done. Your plan is ready.", "show-plan");
+    if (kind === "measure" && this.measureState(chat.goalId, null).toMeasure.length === 0) {
+      this.finishMeasuring(chat.goalId, chat.id, "Measuring is done. Your plan is ready.");
+      this.deps.emit({ type: "chats.changed" });
+      this.deps.emit({ type: "chat.changed", chatId: chat.id });
       return true;
     }
     if (kind === "teach" && planOrder(states, edges).length === 0) {
@@ -597,6 +782,8 @@ export class Engine {
       if (stage === "draft" || stage === "measure" || stage === "teach") return ["core", stage];
       return ["core"];
     }
+    // Drafting ends by asking the first "Where you are" question, so it follows Measure's rules too.
+    if (kind === "draft") return ["core", "draft", "measure"];
     return ["core", kind as PromptId];
   }
 
@@ -606,6 +793,8 @@ export class Engine {
     if (answeredNeedsGrade && !ctx.called.has("grade")) missing.push("grade");
     switch (ctx.kind) {
       case "draft": {
+        // Asking the first measure question in the same turn saves a turn, but isn't required: without it, Measure
+        // picks up after the commit (a follow-up could fail the job and lose a good draft).
         if (ctx.draftSubmitted) break;
         // A clarifying question in plain text is allowed instead of the tree.
         const lastText = ctx.parts.toReversed().find((p) => p.type === "text");
@@ -703,7 +892,8 @@ export class Engine {
       if (ctx.deltaTimer) clearTimeout(ctx.deltaTimer);
       ctx.deltaTimer = null;
       signal.removeEventListener("abort", onParentAbort);
-      if (streaming.trim() && !ctx.askedCard) this.appendPart(ctx, { type: "text", text: streaming });
+      const superseded = this.runtimes.get(chatId)?.running?.superseded === true;
+      if (streaming.trim() && !ctx.askedCard && !superseded) this.appendPart(ctx, { type: "text", text: streaming });
     }
   }
 
@@ -875,9 +1065,13 @@ export class Engine {
    * retest, and ideas from the graph not practiced yet. `due` says whether any review is actually due.
    */
   private practicePools(chatId?: string): { review: string[]; retest: string[]; fresh: string[]; due: boolean } {
-    const due = this.repo.dueClaims(nowIso(), 8);
-    const fresh = due.length < 8 ? this.repo.unpracticedClaims(8 - due.length) : [];
-    const base = due.length + fresh.length > 0 ? due : this.repo.scheduledClaims(8);
+    // A session limited to some ideas (a topic, an idea, a goal) draws only on those.
+    const focus = chatId ? this.repo.chat(chatId)?.focus : null;
+    const within = focus ? new Set(focus) : null;
+    const pick = (all: (limit: number) => string[], limit: number) => (within ? all(Number.MAX_SAFE_INTEGER).filter((id) => within.has(id)).slice(0, limit) : all(limit));
+    const due = pick((n) => this.repo.dueClaims(nowIso(), n), 8);
+    const fresh = due.length < 8 ? pick((n) => this.repo.unpracticedClaims(n), 8 - due.length) : [];
+    const base = due.length + fresh.length > 0 ? due : pick((n) => this.repo.scheduledClaims(n), 8);
     const missed = chatId ? this.repo.missedInChat(chatId) : [];
     const retest = [...new Set(missed)];
     const review = base.filter((id) => !retest.includes(id));
@@ -897,9 +1091,10 @@ export class Engine {
       case "draft":
         return draftJob({ goal: goal!.title, learnerMessage: input.type === "message" ? input.text : null });
       case "measure": {
-        const { states, lines, edges } = this.goalState(goal!.id, null);
-        const toMeasure = claimsToMeasure(states, edges).map((id) => lines.get(id)!);
-        return measureJob({ goal: goal!.title, claims: [...lines.values()], toMeasure, answered });
+        const { lines } = this.goalState(goal!.id, null);
+        const toMeasure = this.measureState(goal!.id, null).toMeasure.map((id) => lines.get(id)!);
+        const skippedLast = input.type === "next";
+        return measureJob({ goal: goal!.title, claims: [...lines.values()], toMeasure, answered, skippedLast });
       }
       case "teach": {
         const { lines } = this.goalState(goal!.id, null);
@@ -935,7 +1130,8 @@ export class Engine {
       shape: ToolInputs[name],
       handler: async (raw: unknown): Promise<ToolResult> => {
         // A call that arrives after the job ended must not write rows nobody will commit or discard.
-        if (this.runtimes.get(ctx.chat.id)?.running?.jobId !== ctx.jobId) {
+        const live = this.runtimes.get(ctx.chat.id)?.running;
+        if (live?.jobId !== ctx.jobId || live.abort.signal.aborted) {
           return { text: "Error: this step has ended. Stop here.", isError: true };
         }
         try {
@@ -1074,7 +1270,11 @@ export class Engine {
       this.repo.addGoalClaim(goalId, id, targets.includes(id) ? "target" : "draft", depths.get(id) ?? 0, ctx.jobId);
     }
     ctx.draftSubmitted = true;
-    return `Draft saved: ${ids.length} claims (${reused} reused), ${linked} links. Now tell the learner what their goal rests on, in two or three sentences.`;
+    const { lines } = this.goalState(goalId, ctx.jobId);
+    const toMeasure = this.measureState(goalId, ctx.jobId).toMeasure.map((id) => lines.get(id)).filter((l) => l !== undefined);
+    const saved = `Draft saved: ${ids.length} claims (${reused} reused), ${linked} links.`;
+    if (toMeasure.length === 0) return `${saved} Tell the learner what their goal rests on, in two or three sentences; they already hold what it needs.`;
+    return `${saved} Tell the learner what their goal rests on, in two or three sentences, then ask the first measure question (ask, kind "measure", following Measure's rules) about the highest of these they can plausibly reason about:\n${formatClaims(toMeasure)}`;
   }
 
   private toolAsk(ctx: JobCtx, input: ToolInput<"ask">): string {
@@ -1084,6 +1284,7 @@ export class Engine {
     if (ctx.askedCard) throw new ToolError("You already showed a card this turn. End your turn and wait for the answer.");
     if (ctx.measureComplete) throw new ToolError("Measuring is complete. Don't ask another question; tell the learner briefly what you found.");
     if (ctx.goalReached) throw new ToolError("The goal is reached. Don't ask anything; wrap up.");
+    if (ctx.kind === "draft" && !ctx.draftSubmitted) throw new ToolError("Submit the draft tree first, then ask the first measure question.");
     if (ctx.answered && ctx.answered.kind !== "predict" && ctx.kind !== "practice" && !ctx.called.has("grade")) {
       throw new ToolError(`Grade card ${ctx.answered.id} first.`);
     }
@@ -1130,12 +1331,18 @@ export class Engine {
       }
     } else {
       const pools = input.kind === "measure" ? null : this.practicePools(ctx.chat.id);
-      const allowed = pools ? new Set([...pools.review, ...pools.retest, ...pools.fresh]) : new Set(this.claimsStillToMeasure(ctx.goalId!, ctx.jobId));
+      const allowed = pools
+        ? new Set([...pools.review, ...pools.retest, ...pools.fresh])
+        : ctx.confirmClaim
+          ? new Set([ctx.confirmClaim])
+          : new Set(this.claimsStillToMeasure(ctx.goalId!, ctx.jobId));
       const outside = input.claimIds.filter((id) => !allowed.has(id));
       if (outside.length > 0) {
         throw new ToolError(
           input.kind === "measure"
-            ? `Measure only claims on Lati's current list; these aren't on it: ${outside.join(", ")}.`
+            ? ctx.confirmClaim
+              ? `Confirm only [${ctx.confirmClaim}] with this question.`
+              : `Measure only claims on Lati's current list; these aren't on it: ${outside.join(", ")}.`
             : `These claims aren't in this practice session: ${outside.join(", ")}.`,
         );
       }
@@ -1190,6 +1397,7 @@ export class Engine {
 
     let results: { claimId: string; verdict: "correct" | "partial" | "wrong" }[];
     if (card.kind === "problem") {
+      if (answer.dontKnow) throw new ToolError("They asked for a hint, not to stop: give the next hint and let them carry on. Don't grade.");
       if (!input.results) throw new ToolError("Grade a problem with results: one verdict per claim.");
       const given = input.results.map((r) => r.claimId);
       const bad = given.filter((id) => !card.claimIds.includes(id));
@@ -1198,13 +1406,26 @@ export class Engine {
       if (missing.length > 0 || new Set(given).size !== given.length) {
         throw new ToolError(`Give exactly one verdict for each claim on the card: ${card.claimIds.join(", ")}.`);
       }
-      // A problem that ended on "I'm stuck" is a miss, whatever came before.
-      results = input.results.map((r) => ({ claimId: r.claimId, verdict: answer.dontKnow ? "wrong" : r.verdict }));
+      // (A hint request can't be graded, above; "Show solution" is settled by code before any tutor turn.)
+      results = input.results.map((r) => ({ claimId: r.claimId, verdict: r.verdict }));
     } else {
       if (!input.verdict) throw new ToolError("Give a verdict: correct, partial or wrong.");
       results = card.claimIds.map((claimId) => ({ claimId, verdict: answer.dontKnow ? "wrong" : input.verdict! }));
     }
 
+    // A right pick with no reason on a big idea (a target, or one with 3+ ideas under it) would skip its whole branch:
+    // it isn't recorded until one more question confirms it. Not for a guess (that doesn't count anyway), and only
+    // while the question budget allows; unconfirmed, the branch stays on the plan.
+    let heldBack: string[] = [];
+    if (card.kind === "measure" && ctx.goalId && !ctx.confirmClaim && card.choices && !answer.reasoning.trim() && !isGuess(confidence) && results.every((r) => r.verdict === "correct")) {
+      const since = this.repo.goal(ctx.goalId)?.measureFrom ?? null;
+      heldBack = card.claimIds.filter((id) => this.isBigClaim(ctx.goalId!, id, ctx.jobId) && this.repo.rightMeasureCards(ctx.chat.id, id, since) === 0);
+      if (heldBack.length > 0) {
+        results = results.filter((r) => !heldBack.includes(r.claimId));
+        // Confirm one now if the budget allows; otherwise (or for the rest) they stay on the plan, unmeasured.
+        if (this.measureState(ctx.goalId, ctx.jobId).asked < MAX_MEASURE_QUESTIONS) ctx.confirmClaim = heldBack[0]!;
+      }
+    }
     for (const r of results) {
       const type = evidenceForVerdict(card.kind, r.verdict);
       this.repo.insertEvidence({
@@ -1220,28 +1441,63 @@ export class Engine {
       ctx.touchedClaims.set(r.claimId, { kind: card.kind, good: r.verdict === "correct" && !isGuess(confidence) });
     }
     const overall =
-      results.every((r) => r.verdict === "correct") ? "correct" : results.some((r) => r.verdict !== "wrong") ? "partial" : "wrong";
-    ctx.cardUpdates.set(card.id, { verdict: overall, feedback: input.feedback ?? null });
+      heldBack.length > 0
+        ? "correct"
+        : results.every((r) => r.verdict === "correct")
+          ? "correct"
+          : results.some((r) => r.verdict !== "wrong")
+            ? "partial"
+            : "wrong";
+    ctx.cardUpdates.set(card.id, { verdict: overall, feedback: input.feedback ?? null, ...(heldBack.length > 0 ? { unconfirmed: true } : {}) });
     ctx.textSinceGrade = 0;
 
     if (card.kind === "problem") return "Graded; the learner now sees your model solution. In one line, credit a move they made or name where they got stuck, then end your turn.";
-    if (card.kind === "measure") return this.afterMeasureGrade(ctx);
+    if (card.kind === "measure") return this.afterMeasureGrade(ctx, heldBack);
     return this.afterCheckGrade(ctx, card);
   }
 
   private claimsStillToMeasure(goalId: string, jobId: string | null): string[] {
-    const { states, edges } = this.goalState(goalId, jobId);
-    return claimsToMeasure(states, edges);
+    return this.measureState(goalId, jobId).toMeasure;
   }
 
-  private afterMeasureGrade(ctx: JobCtx): string {
-    const { states, lines, edges } = this.goalState(ctx.goalId!, ctx.jobId);
-    const toMeasure = claimsToMeasure(states, edges);
+  /** A target, or an idea with at least three ideas under it in this goal: skipping it skips a lot. */
+  private isBigClaim(goalId: string, claimId: string, jobId: string | null): boolean {
+    const { states, edges } = this.goalState(goalId, jobId);
+    if (states.find((s) => s.claimId === claimId)?.target) return true;
+    const inGoal = new Set(states.map((s) => s.claimId));
+    const below = new Set<string>();
+    const stack = [claimId];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      for (const e of edges) {
+        if (e.claimId !== id || !inGoal.has(e.premiseId) || below.has(e.premiseId)) continue;
+        below.add(e.premiseId);
+        stack.push(e.premiseId);
+      }
+    }
+    return below.size >= 3;
+  }
+
+  private afterMeasureGrade(ctx: JobCtx, heldBack: string[] = []): string {
+    const goalId = ctx.goalId!;
+    const { lines } = this.goalState(goalId, ctx.jobId);
+    const { toMeasure } = this.measureState(goalId, ctx.jobId);
+    if (ctx.confirmClaim) {
+      const big = ctx.confirmClaim;
+      const line = lines.get(big);
+      const also = heldBack.filter((id) => id !== big);
+      const alsoText = also.length > 0 ? ` Also not counted, and staying on the plan: ${also.map((id) => `[${id}]`).join(", ")}; don't tell them they know these.` : "";
+      return `Recorded, except [${big}]: a right pick with no reason on an idea this big isn't counted yet. Confirm it before Lati skips everything under it: ask one more measure question on [${big}]${line ? ` ${line.name}` : ""} alone (claimIds: ["${big}"]), in a different situation with no cue from the first.${alsoText}`;
+    }
+    const notCounted =
+      heldBack.length > 0
+        ? ` Not counted: ${heldBack.map((id) => `[${id}]`).join(", ")}, a right pick with no reason on an idea this big and no question left to confirm it; it stays on the plan, so don't tell them they know it.`
+        : "";
     if (toMeasure.length === 0) {
       ctx.measureComplete = true;
-      return "Recorded. Measuring is complete. In two or three sentences, tell the learner what you found. Don't ask another question; Lati shows them the plan next.";
+      return `Recorded.${notCounted} Measuring is complete. In two or three sentences, tell the learner what you found. Don't ask another question; Lati shows them the plan next.`;
     }
-    return `Recorded. Still to measure:\n${formatClaims(toMeasure.map((id) => lines.get(id)!))}\nAsk the next measure question.`;
+    return `Recorded.${notCounted} Still to measure:\n${formatClaims(toMeasure.map((id) => lines.get(id)!))}\nAsk the next measure question.`;
   }
 
   private afterCheckGrade(ctx: JobCtx, card: Card): string {
@@ -1321,7 +1577,18 @@ export class Engine {
   private afterCommit(ctx: JobCtx): void {
     const now = new Date();
     for (const [cardId, update] of ctx.cardUpdates) {
-      this.repo.updateCard(ctx.chat.id, cardId, (c) => ({ ...c, verdict: update.verdict, feedback: update.feedback }));
+      this.repo.updateCard(ctx.chat.id, cardId, (c) => ({ ...c, verdict: update.verdict, feedback: update.feedback, ...(update.unconfirmed ? { unconfirmed: true } : {}) }));
+    }
+    // An idea now recorded right (say, confirmed) is no longer "not counted yet" on the earlier card that held it back.
+    const confirmed = [...ctx.touchedClaims].filter(([, t]) => t.kind === "measure" && t.good).map(([id]) => id);
+    if (confirmed.length > 0) {
+      for (const m of this.repo.messages(ctx.chat.id)) {
+        for (const p of m.parts) {
+          if (p.type === "card" && p.card.unconfirmed && p.card.claimIds.some((id) => confirmed.includes(id))) {
+            this.repo.updateCard(ctx.chat.id, p.card.id, (c) => ({ ...c, unconfirmed: false }));
+          }
+        }
+      }
     }
     if (ctx.kind === "teach" && ctx.goalId) this.repo.updateGoal(ctx.goalId, { currentClaimId: ctx.currentClaimId });
     for (const [claimId, touch] of ctx.touchedClaims) {
@@ -1343,16 +1610,15 @@ export class Engine {
     const goal = this.repo.goal(ctx.goalId)!;
     if (ctx.kind === "draft" && ctx.draftSubmitted) {
       this.repo.updateGoal(goal.id, { stage: "measure" });
-      ctx.continueAfter = true;
+      // The draft usually asks the first question itself; if it didn't, Measure picks up.
+      if (!ctx.askedCard) ctx.continueAfter = true;
       return;
     }
     if (goal.stage === "measure" && (ctx.kind === "measure" || ctx.measureComplete)) {
-      const { states, edges } = this.goalState(goal.id, null);
-      if (claimsToMeasure(states, edges).length === 0) {
-        this.repo.updateGoal(goal.id, { stage: "plan" });
-        this.repo.insertMessage(ctx.chat.id, "system", [
-          { type: "notice", tone: "progress", text: "Measuring is done. Your plan is ready.", action: "show-plan" },
-        ]);
+      // Not while a question is still open (say, a confirmation of a big idea).
+      if (!this.openCard(ctx.chat.id) && this.measureState(goal.id, null).toMeasure.length === 0) {
+        const budgetSpent = this.measureState(goal.id, null).asked >= MAX_MEASURE_QUESTIONS;
+        this.finishMeasuring(goal.id, ctx.chat.id, budgetSpent ? "That's enough questions. Your plan is ready; anything not asked about is on it to learn." : "Measuring is done. Your plan is ready.");
       }
     }
     if (goal.stage === "teach") {

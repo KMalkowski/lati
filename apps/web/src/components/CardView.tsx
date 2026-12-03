@@ -15,9 +15,14 @@ const KIND: Record<Card["kind"], { label: string; icon: typeof Lightbulb; tone: 
 /** A right answer given below CONFIDENT is a guess: it's graded right but doesn't count as known. */
 const isGuess = (a: CardAnswer | null) => !!a && !a.dontKnow && guessed(a.confidence);
 
+/** Unsent answers per card, so switching chats (or a refresh of the list) doesn't lose what was typed or picked. */
+const drafts = new Map<string, { choice: string | null; text: string; confidence: Confidence | null; showWhy: boolean }>();
+
 export function CardView(props: {
   card: Card;
   active: boolean;
+  /** Measure: "Question 2 · at most 3 more", shown in the header of the open question. */
+  progress?: string | null;
   /** The tutor is busy: keep the form and its contents, but hold submission. */
   locked?: boolean;
   onAnswer: (answer: CardAnswer) => Promise<unknown>;
@@ -43,7 +48,8 @@ export function CardView(props: {
       <div className="flex items-center gap-2 border-b border-line/70 px-4 py-2">
         <Icon size={14} className={meta.tone} />
         <span className="text-[12px] font-medium tracking-wide text-ink-2 uppercase">{meta.label}</span>
-        {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && isGuess(card.answer)} />}
+        {open && props.progress && <span className="text-[12px] text-ink-2 tabular-nums">· {props.progress}</span>}
+        {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && isGuess(card.answer)} unconfirmed={card.unconfirmed === true} />}
       </div>
       <div className="px-4 pt-3 pb-4">
         <Markdown text={card.question} />
@@ -52,7 +58,7 @@ export function CardView(props: {
             {isProblem && card.answer && (
               <div className="mt-3 rounded-lg bg-raised px-3 py-2 text-[12.5px] text-ink-2">
                 <span className="text-ink-3">Last attempt: </span>
-                <span className="selectable whitespace-pre-wrap">{card.answer.dontKnow ? "I'm stuck" : card.answer.choice ?? card.answer.text}</span>
+                <span className="selectable whitespace-pre-wrap">{card.answer.reveal ? "Asked for the solution" : card.answer.dontKnow ? "Asked for a hint" : card.answer.choice ?? card.answer.text}</span>
               </div>
             )}
             <AnswerForm card={card} onAnswer={props.onAnswer} locked={props.locked ?? false} scopeRef={scopeRef} />
@@ -74,14 +80,20 @@ export function CardView(props: {
   );
 }
 
-function VerdictBadge({ verdict, guess }: { verdict: NonNullable<Card["verdict"]>; guess: boolean }) {
+function VerdictBadge({ verdict, guess, unconfirmed }: { verdict: NonNullable<Card["verdict"]>; guess: boolean; unconfirmed: boolean }) {
   const map = {
     correct: { label: "Got it", cls: "bg-known-soft text-known", icon: Check },
     partial: { label: "Partly", cls: "bg-parked-soft text-parked", icon: CircleHelp },
     wrong: { label: "Not yet", cls: "bg-sunken text-ink-2", icon: X },
   } as const;
   // Right, but given as a guess: say so, since the idea isn't marked known (Teach checks it again, Practice resets).
-  const v = verdict === "correct" && guess ? { label: "Right, but a guess", cls: "bg-parked-soft text-parked", icon: CircleHelp } : map[verdict];
+  // Right, but held back on a big idea until another question confirms it (or left on the plan).
+  const v =
+    verdict === "correct" && guess
+      ? { label: "Right, but a guess", cls: "bg-parked-soft text-parked", icon: CircleHelp }
+      : verdict === "correct" && unconfirmed
+        ? { label: "Right · not counted yet", cls: "bg-parked-soft text-parked", icon: CircleHelp }
+        : map[verdict];
   return (
     <span className={cx("ml-auto inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium", v.cls)}>
       <v.icon size={11} strokeWidth={2.6} />
@@ -92,12 +104,15 @@ function VerdictBadge({ verdict, guess }: { verdict: NonNullable<Card["verdict"]
 
 function AnsweredView({ card }: { card: Card }) {
   const a = card.answer!;
-  const [showKey, setShowKey] = useState(false);
+  // Asked for the solution: show it, no second click.
+  const [showKey, setShowKey] = useState(Boolean(a.reveal));
   return (
     <div className="mt-3 space-y-2">
       <div className="rounded-lg bg-raised px-3 py-2.5 text-[13.5px]">
-        {a.dontKnow ? (
-          <span className="text-ink-2 italic">I don't know</span>
+        {a.reveal ? (
+          <span className="text-ink-2 italic">Asked for the solution</span>
+        ) : a.dontKnow ? (
+          <span className="text-ink-2 italic">{card.kind === "predict" ? "Skipped: explain it" : card.kind === "problem" ? "Asked for a hint" : "I don't know"}</span>
         ) : (
           <>
             {a.choice && <Markdown text={a.choice} className="!text-[13.5px] font-medium" />}
@@ -130,10 +145,15 @@ function AnsweredView({ card }: { card: Card }) {
 
 function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<unknown>; locked: boolean; scopeRef: RefObject<HTMLDivElement | null> }) {
   const { card, onAnswer, locked, scopeRef } = props;
-  const [choice, setChoice] = useState<string | null>(null);
-  const [text, setText] = useState("");
-  const [confidence, setConfidence] = useState<Confidence | null>(null);
-  const [showWhy, setShowWhy] = useState(false);
+  const saved = drafts.get(card.id);
+  const [choice, setChoice] = useState<string | null>(saved?.choice ?? null);
+  const [text, setText] = useState(saved?.text ?? "");
+  const [confidence, setConfidence] = useState<Confidence | null>(saved?.confidence ?? null);
+  const [showWhy, setShowWhy] = useState(saved?.showWhy ?? false);
+  useEffect(() => {
+    if (choice === null && !text && confidence === null && !showWhy) drafts.delete(card.id);
+    else drafts.set(card.id, { choice, text, confidence, showWhy });
+  }, [card.id, choice, text, confidence, showWhy]);
   const [busy, setBusy] = useState(false);
   // Tried to answer without saying how sure: the label says what's missing.
   const [tried, setTried] = useState(false);
@@ -147,25 +167,36 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
   // Answered but not said how sure: Answer stays clickable, and a click says what's missing.
   const missingConfidence = !busy && !locked && hasAnswer && needsConfidence && confidence === null;
 
-  const submit = async (dontKnow = false) => {
+  /** "answer"; "skip" ("I don't know", or "Just explain it" on a prediction); "hint" and "reveal" on a problem. */
+  const submit = async (how: "answer" | "skip" | "hint" | "reveal" = "answer") => {
+    const dontKnow = how === "skip" || how === "hint";
+    const reveal = how === "reveal";
+    const plain = how === "answer";
     setBusy(true);
     try {
       // One box: with choices it holds an optional reason for the pick; without, the answer and the thinking behind it.
+      // A hint request carries the work so far, so the hint can start where it stalled.
+      const work = plain || how === "hint";
       await onAnswer({
-        text: dontKnow || card.choices ? "" : text.trim(),
-        choice: dontKnow ? null : choice,
-        confidence: dontKnow ? null : confidence,
-        reasoning: dontKnow || !card.choices ? "" : text.trim(),
+        text: card.choices ? "" : work ? text.trim() : "",
+        choice: work ? choice : null,
+        confidence: plain ? confidence : null,
+        reasoning: card.choices && work ? text.trim() : "",
         dontKnow,
+        ...(reveal ? { reveal: true } : {}),
       });
       // A practice problem stays open for another attempt: start it fresh, so an old pick or "how sure" isn't reused.
-      setText("");
-      setChoice(null);
+      // After a hint, the work so far (text, pick, reason) stays to carry on with.
+      if (how !== "hint") {
+        setText("");
+        setChoice(null);
+        setShowWhy(false);
+      }
       setConfidence(null);
-      setShowWhy(false);
       setTried(false);
       // The reason box is gone, and a removed node doesn't always fire blur.
       setTypingHere(false);
+      if (how !== "hint") drafts.delete(card.id);
     } finally {
       setBusy(false);
     }
@@ -197,7 +228,7 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
       const typing = el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable;
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        if (keys.current.canSubmit) void keys.current.submit(false);
+        if (keys.current.canSubmit) void keys.current.submit("answer");
         else if (keys.current.missingConfidence) setTried(true);
         return;
       }
@@ -303,16 +334,25 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         {needsConfidence && <ConfidenceScale value={confidence} onChange={setConfidence} nudge={tried && missingConfidence} />}
         <div className="ml-auto flex items-center gap-2">
-          {!isPredict && (
-            <button type="button" disabled={busy || locked} title={locked ? "Wait for the tutor to finish" : undefined} onClick={() => void submit(true)} className="rounded-lg px-2.5 py-1.5 text-[12.5px] text-ink-2 transition hover:bg-raised hover:text-ink">
-              {isProblem ? "I'm stuck" : "I don't know"}
-            </button>
+          {isProblem ? (
+            <>
+              <QuietButton disabled={busy || locked} locked={locked} onClick={() => void submit("hint")} title="The smallest nudge that gets you moving; your work so far goes with it">
+                Hint
+              </QuietButton>
+              <QuietButton disabled={busy || locked} locked={locked} onClick={() => void submit("reveal")} title="Stop here and see the worked solution (counts as a miss, so it comes back soon)">
+                Show solution
+              </QuietButton>
+            </>
+          ) : (
+            <QuietButton disabled={busy || locked} locked={locked} onClick={() => void submit("skip")} title={isPredict ? "Skip the guess and go straight to the explanation" : undefined}>
+              {isPredict ? "Just explain it" : "I don't know"}
+            </QuietButton>
           )}
           <button
             type="button"
             disabled={!canSubmit && !missingConfidence}
             title={locked ? "Wait for the tutor to finish" : missingConfidence ? "Say how sure you are first" : "⌘↵"}
-            onClick={() => (canSubmit ? void submit(false) : setTried(true))}
+            onClick={() => (canSubmit ? void submit("answer") : setTried(true))}
             className={cx(
               "rounded-lg px-3.5 py-1.5 text-[13px] font-medium transition",
               canSubmit
@@ -412,6 +452,20 @@ function ConfidenceScale({ value, onChange, nudge }: { value: Confidence | null;
         )}
       </span>
     </div>
+  );
+}
+
+function QuietButton(props: { children: React.ReactNode; onClick: () => void; disabled: boolean; locked: boolean; title?: string }) {
+  return (
+    <button
+      type="button"
+      disabled={props.disabled}
+      title={props.locked ? "Wait for the tutor to finish" : props.title}
+      onClick={props.onClick}
+      className="rounded-lg px-2.5 py-1.5 text-[12.5px] whitespace-nowrap text-ink-2 transition hover:bg-raised hover:text-ink disabled:opacity-60"
+    >
+      {props.children}
+    </button>
   );
 }
 

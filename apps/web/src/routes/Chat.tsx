@@ -1,15 +1,16 @@
 import type { Card, CardAnswer, ChatView, Message, MessagePart, ServerEvent } from "@lati/contracts";
 import { useNavigate, useParams } from "@tanstack/react-router";
-import { AlertTriangle, Info, MoreHorizontal, PanelRight, RotateCw, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, Info, MoreHorizontal, PanelRight, Pencil, RotateCw, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CardView } from "../components/CardView.tsx";
 import { Composer } from "../components/Composer.tsx";
 import { burndownStatus } from "../components/Burndown.tsx";
 import { GoalPanel } from "../components/GoalPanel.tsx";
+import { PlanCard } from "../components/PlanCard.tsx";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { shortDay } from "../lib/dates.ts";
-import { rpc, useRpc, useServerEvent } from "../lib/rpc.ts";
+import { rpc, useAction, useRpc, useServerEvent } from "../lib/rpc.ts";
 
 interface Streaming {
   messageId: string;
@@ -59,6 +60,26 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
   const openCardId = view.openCardId;
   const lastCardId = useMemo(() => findLastCard(messages)?.id ?? null, [messages]);
   const [menu, setMenu] = useState(false);
+  // Renamed in place (Electron has no prompt()): Enter or leaving the box saves, Escape cancels.
+  const [renaming, setRenaming] = useState(false);
+  const [title, setTitle] = useState(chat.title);
+  // A ref, not state: Escape (or Enter) then the box's blur must not save twice, or save a cancelled edit.
+  const editing = useRef(false);
+  const startRename = () => {
+    setTitle(chat.title);
+    editing.current = true;
+    setRenaming(true);
+  };
+  const stopRename = () => {
+    editing.current = false;
+    setRenaming(false);
+  };
+  const saveTitle = async () => {
+    if (!editing.current) return;
+    stopRename();
+    const next = title.trim();
+    if (next && next !== chat.title) await rpc("chats.rename", { chatId: chat.id, title: next }).catch(() => {});
+  };
   const narrow = useNarrow(1100);
   const [panelOpen, setPanelOpen] = useState<boolean | null>(null);
   const showPanel = goal !== null && (panelOpen ?? !narrow);
@@ -72,7 +93,9 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
   useEffect(() => {
     if (!openCardId) return;
     const t = setTimeout(() => {
-      document.querySelector(`[data-card-id="${openCardId}"]`)?.scrollIntoView({ block: "end", behavior: "smooth" });
+      // While measuring, the skip / change-scope links under the card come into view with it.
+      const target = document.querySelector("[data-measure-actions]") ?? document.querySelector(`[data-card-id="${openCardId}"]`);
+      target?.scrollIntoView({ block: "end", behavior: "smooth" });
     }, 80);
     return () => clearTimeout(t);
   }, [openCardId]);
@@ -115,7 +138,35 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
     <div className="relative flex h-full min-h-0">
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="drag flex h-[52px] shrink-0 items-center gap-3 border-b border-line/70 px-5">
-          <h1 className="min-w-0 truncate text-[13.5px] font-medium text-ink">{chat.title}</h1>
+          {renaming ? (
+            <form
+              className="no-drag min-w-0 flex-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void saveTitle();
+              }}
+            >
+              <input
+                autoFocus
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                onBlur={() => void saveTitle()}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    stopRename();
+                  }
+                }}
+                maxLength={200}
+                aria-label="Chat name"
+                className="w-full max-w-[420px] rounded-md border border-line-strong bg-surface px-2 py-0.5 text-[13.5px] font-medium text-ink outline-none"
+              />
+            </form>
+          ) : (
+            <h1 className="no-drag min-w-0 truncate text-[13.5px] font-medium text-ink" onDoubleClick={startRename} title="Double-click to rename">
+              {chat.title}
+            </h1>
+          )}
           {chat.kind !== "goal" && <span className="rounded-full bg-raised px-2 py-0.5 text-[11px] text-ink-3 capitalize">{chat.kind === "free" ? "chat" : chat.kind}</span>}
           {/* With the panel hidden (narrow windows), where the goal stands stays in view and opens it. */}
           {goal?.burndown && !showPanel && (
@@ -130,22 +181,11 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
               {goal.goal.endDate && goal.goal.stage !== "done" && !goal.burndown.overdue && goal.burndown.left > 0 && <span className="text-ink-3">· {shortDay(goal.goal.endDate)}</span>}
             </button>
           )}
-          {/* At the plan step the Start box lives in the panel: keep the way to it in view too. */}
-          {goal && goal.goal.stage === "plan" && !showPanel && (
-            <button
-              type="button"
-              onClick={() => setPanelOpen(true)}
-              className="no-drag ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full border border-accent/40 bg-accent-soft px-2.5 py-0.5 text-[11.5px] text-ink transition hover:border-accent/60"
-              title="Show your plan"
-            >
-              Plan ready · set your date and start
-            </button>
-          )}
           {goal && (
             <button
               type="button"
               onClick={() => setPanelOpen(!showPanel)}
-              className={cx("no-drag grid size-7 place-items-center rounded-md transition hover:bg-ink/5", !((goal.burndown || goal.goal.stage === "plan") && !showPanel) && "ml-auto", showPanel ? "text-ink" : "text-ink-3")}
+              className={cx("no-drag grid size-7 place-items-center rounded-md transition hover:bg-ink/5", !(goal.burndown && !showPanel) && "ml-auto", showPanel ? "text-ink" : "text-ink-3")}
               title={showPanel ? "Hide goal progress" : "Show goal progress"}
               aria-pressed={showPanel}
             >
@@ -158,6 +198,16 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
             </button>
             {menu && (
               <div className="absolute top-8 right-0 z-10 w-44 rounded-lg border border-line bg-surface p-1 shadow-lg" onMouseLeave={() => setMenu(false)}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenu(false);
+                    startRename();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px] text-ink-2 hover:bg-raised hover:text-ink"
+                >
+                  <Pencil size={13} /> Rename
+                </button>
                 <button
                   type="button"
                   onClick={async () => {
@@ -188,9 +238,16 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                 running={Boolean(job)}
                 onAnswer={answer}
                 onNextProblem={() => void rpc("chats.nextProblem", { chatId: chat.id })}
-                onShowPlan={() => setPanelOpen(true)}
+                onShowPlan={() => (goal?.goal.stage === "plan" ? document.querySelector("[data-plan-card]")?.scrollIntoView({ block: "center", behavior: "smooth" }) : setPanelOpen(true))}
+                measureProgress={goal?.measure ? measureLabel(goal.measure) : null}
               />
             ))}
+            {goal?.goal.stage === "plan" && (
+              <div data-plan-card>
+                <PlanCard key={goal.goal.id} view={goal} onShowPath={showPanel ? undefined : () => setPanelOpen(true)} scope={<ScopeChange key={goal.goal.id} goalId={goal.goal.id} disabled={Boolean(job)} />} />
+              </div>
+            )}
+            {goal?.goal.stage === "measure" && <MeasureActions key={goal.goal.id} goalId={goal.goal.id} asked={goal.measure?.asked ?? 0} busy={Boolean(job)} />}
             {/* While the tutor works, this line stays: what it's doing and for how long, even as text streams in. */}
             {job && <Activity jobId={job.id} label={streamingVisible ? "Writing" : (job.activity ?? "Thinking")} />}
             {resume && (
@@ -222,6 +279,92 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
       </div>
       {goal && showPanel && <GoalPanel view={goal} overlay={narrow} onClose={narrow ? () => setPanelOpen(false) : undefined} />}
     </div>
+  );
+}
+
+/** "Question 2 · at most 3 more", or "· the last one" when the bound says nothing more can come. */
+function measureLabel(m: { asked: number; more: number }): string | null {
+  if (m.asked === 0) return null;
+  return m.more === 0 ? `Question ${m.asked} · the last one` : `Question ${m.asked} · at most ${m.more} more`;
+}
+
+/**
+ * While measuring: skip the rest ("New to this?") or redraft with a different scope ("Not what you meant?"). Both are
+ * quiet links under the transcript, so answering stays the obvious thing to do.
+ */
+function MeasureActions({ goalId, asked, busy }: { goalId: string; asked: number; busy: boolean }) {
+  const skip = useAction(() => rpc("goals.skipMeasure", { goalId }));
+  return (
+    <div data-measure-actions className="mt-3 mb-2 scroll-mb-4 text-[12.5px] text-ink-3">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+        <span className="mr-4 inline-flex items-center gap-1.5">
+        <span>New to this?</span>
+        <button type="button" disabled={skip.busy} onClick={() => void skip.run()} className={LINK}>
+          {asked > 1 ? "Skip the rest and start from the basics" : "Skip the questions and start from the basics"}
+        </button>
+        </span>
+        <ScopeChange goalId={goalId} disabled={busy} inline />
+      </div>
+      {skip.error && <p className="mt-1.5 text-warn">{skip.error}</p>}
+    </div>
+  );
+}
+
+const LINK = "text-[12.5px] text-ink-2 underline-offset-2 transition hover:text-ink hover:underline disabled:opacity-60";
+
+/**
+ * "Not what you meant? Change the scope": a small panel to say what the goal should cover instead; the goal is
+ * redrafted from it (before teaching). Skipping and redrafting stop the tutor's step in flight, quietly.
+ */
+function ScopeChange({ goalId, disabled = false, inline = false }: { goalId: string; disabled?: boolean; inline?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState("");
+  const rescope = useAction((t: string) => rpc("goals.rescope", { goalId, text: t }));
+  if (!open) {
+    return (
+      <span className={cx("inline-flex items-center gap-1.5 text-[12.5px] text-ink-3", !inline && "mt-3")}>
+        Not what you meant?
+        <button type="button" onClick={() => setOpen(true)} className={LINK} title={disabled ? "Redrafting stops what the tutor is doing now" : undefined}>
+          Change the scope
+        </button>
+      </span>
+    );
+  }
+  return (
+    <form
+      className="mt-2 basis-full rounded-xl border border-line bg-surface p-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (text.trim()) void rescope.run(text.trim());
+      }}
+    >
+      <label className="text-[11px] font-medium tracking-wide text-ink-2 uppercase" htmlFor={`scope-${goalId}`}>
+        New scope
+      </label>
+      <div className="mt-1.5 flex items-center gap-2">
+        <input
+          id={`scope-${goalId}`}
+          autoFocus
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
+          placeholder="What should it cover instead? e.g. just the math, not the history"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none placeholder:text-ink-3 focus:border-line-strong"
+        />
+        <button
+          type="submit"
+          disabled={!text.trim() || rescope.busy}
+          className="rounded-lg border border-line-strong bg-surface px-3 py-1.5 text-[12.5px] font-medium text-ink transition hover:bg-raised disabled:opacity-60"
+        >
+          Redraft
+        </button>
+        <button type="button" onClick={() => setOpen(false)} className={LINK}>
+          Cancel
+        </button>
+      </div>
+      <p className="mt-1.5 text-[11.5px] text-ink-2">The tutor drafts the goal again from this. Ideas you've shown you know stay in your graph.</p>
+      {rescope.error && <p className="mt-1.5 text-[12px] text-warn">{rescope.error}</p>}
+    </form>
   );
 }
 
@@ -278,6 +421,7 @@ function MessageRow(props: {
   onAnswer: (cardId: string) => (a: CardAnswer) => Promise<unknown>;
   onNextProblem: () => void;
   onShowPlan: () => void;
+  measureProgress: string | null;
 }) {
   const { message } = props;
   if (message.role === "user") {
@@ -313,6 +457,7 @@ function TutorPart(props: {
   running: boolean;
   onAnswer: (cardId: string) => (a: CardAnswer) => Promise<unknown>;
   onNextProblem: () => void;
+  measureProgress: string | null;
 }) {
   const { part } = props;
   if (part.type === "text") return <Markdown text={part.text} />;
@@ -324,6 +469,7 @@ function TutorPart(props: {
         active={card.id === props.openCardId || (card.kind === "problem" && card.id === props.lastCardId)}
         // While the tutor works (say, on a side question) the form stays, with what they've typed; only sending waits.
         locked={props.running}
+        progress={card.kind === "measure" ? props.measureProgress : null}
         onAnswer={props.onAnswer(card.id)}
         onNextProblem={props.onNextProblem}
       />

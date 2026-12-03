@@ -1,5 +1,5 @@
 import type { BurndownView, ChatView, ClaimDetail, ClaimStatus, Goal, GoalView, GraphTopicView, GraphView, PlanItem } from "@lati/contracts";
-import { assignTopics, burndown, byCreated, isKnown, isVerdict, neededClaims, premisesFirst, setAsideCount } from "@lati/learning-core";
+import { MAX_MEASURE_QUESTIONS, assignTopics, burndown, byCreated, isKnown, isVerdict, neededClaims, premisesFirst, setAsideCount } from "@lati/learning-core";
 import type { Engine } from "./engine.ts";
 import type { Repo } from "./repo.ts";
 
@@ -52,7 +52,47 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
   }
   // "Still to crack" counts what setting aside took off the pile, the same way the chart's band and the notices do.
   counts.parked = setAsideCount(states, edges);
-  return { goal, plan, counts, burndown: goal.startDate ? goalBurndown(repo, goal) : null };
+  return { goal, plan, counts, burndown: goal.startDate ? goalBurndown(repo, goal) : null, measure: goal.stage === "measure" ? measureProgress(repo, goal, states, edges) : null, practicable: countIn(repo.practicableSet(), ids) };
+}
+
+function countIn(set: Set<string>, ids: string[]): number {
+  let n = 0;
+  for (const id of ids) if (set.has(id)) n++;
+  return n;
+}
+
+/**
+ * "Question 2 · at most 3 more": questions asked so far (the open one included) and an upper bound on how many more.
+ * Every question settles at least one idea, so the bound is the ideas still needed and unmeasured (not just the next
+ * layer: a miss opens up the ideas under it), within the question budget.
+ */
+function measureProgress(repo: Repo, goal: Goal, states: { claimId: string; target: boolean; known: boolean; parked: boolean }[], edges: { premiseId: string; claimId: string }[]): { asked: number; more: number } {
+  const asked = repo.countCards(goal.chatId, "measure", goal.measureFrom);
+  const measured = repo.measuredSet(goal.id);
+  const open = repo.openCard(goal.chatId);
+  const onCard = new Set(open?.kind === "measure" ? open.claimIds : []);
+  const needed = neededClaims(states.map((s) => ({ ...s, measured: false })), edges);
+  const unsettled = states.filter((s) => needed.has(s.claimId) && !s.known && !s.parked && !measured.has(s.claimId));
+  // A big idea (a target, or one with 3+ ideas under it) can take a second, confirming question.
+  const premises = new Map<string, string[]>();
+  for (const e of edges) premises.set(e.claimId, [...(premises.get(e.claimId) ?? []), e.premiseId]);
+  const below = (id: string) => {
+    const seen = new Set<string>();
+    const stack = [...(premises.get(id) ?? [])];
+    while (stack.length > 0) {
+      const p = stack.pop()!;
+      if (seen.has(p)) continue;
+      seen.add(p);
+      stack.push(...(premises.get(p) ?? []));
+    }
+    return seen.size;
+  };
+  let bound = 0;
+  // A confirming question never needs confirming itself: an idea already picked right once adds no second question.
+  const pickedRight = repo.rightMeasureClaims(goal.chatId, goal.measureFrom);
+  const mayConfirm = (id: string, target: boolean) => (target || below(id) >= 3) && !pickedRight.has(id);
+  for (const s of unsettled) bound += (onCard.has(s.claimId) ? 0 : 1) + (mayConfirm(s.claimId, s.target) ? 1 : 0);
+  return { asked, more: Math.max(0, Math.min(bound, MAX_MEASURE_QUESTIONS - asked)) };
 }
 
 /**
@@ -198,6 +238,7 @@ export function graphView(repo: Repo, goalId: string | null, keepId: string | nu
   // Status over the whole graph, so island and header totals stay true past the size cap.
   const status = mapStatus(repo, allIds);
   const due = repo.dueSet(new Date().toISOString());
+  const practicable = repo.practicableSet();
 
   const nodes = repo.claims(ids).map((c) => {
     const s = status.get(c.id) ?? "unknown";
@@ -222,7 +263,7 @@ export function graphView(repo: Repo, goalId: string | null, keepId: string | nu
     let t = topics.get(k);
     if (!t) {
       const def = byKey.get(k);
-      t = { id: k, name: def?.name ?? "Other ideas", kind: def?.kind ?? "other", subtopics: [], claims: 0, known: 0, due: 0, dueKnown: 0, parked: 0 };
+      t = { id: k, name: def?.name ?? "Other ideas", kind: def?.kind ?? "other", subtopics: [], claims: 0, known: 0, due: 0, dueKnown: 0, parked: 0, practicable: 0 };
       topics.set(k, t);
     }
     return t;
@@ -235,6 +276,7 @@ export function graphView(repo: Repo, goalId: string | null, keepId: string | nu
     if (s === "known") t.known++;
     if (due.has(id)) t.due++;
     if (due.has(id) && s === "known") t.dueKnown++;
+    if (practicable.has(id)) t.practicable++;
     if (s === "parked") t.parked++;
   }
   for (const [child, root] of parent) {
@@ -273,6 +315,14 @@ function mapStatus(repo: Repo, ids: string[]): Map<string, ClaimStatus> {
 /** Topic id for claims no goal or session brought in. */
 export const OTHER_TOPIC = "other";
 
+/** Every claim whose island is `topicId`, over the whole graph (the map may draw only some of them). */
+export function topicClaimIds(repo: Repo, topicId: string): string[] {
+  const allIds = (repo.db.prepare("SELECT id FROM claims WHERE job_id IS NULL ORDER BY created_at").all() as { id: string }[]).map((r) => r.id);
+  const { topics: defs, memberships } = repo.topicMemberships();
+  const { home } = assignTopics(defs, memberships, repo.edgesWithPending());
+  return allIds.filter((id) => (home.get(id) ?? OTHER_TOPIC) === topicId);
+}
+
 export function claimDetail(repo: Repo, claimId: string): ClaimDetail {
   const claim = repo.claim(claimId);
   if (!claim) throw new Error("Claim not found.");
@@ -284,5 +334,6 @@ export function claimDetail(repo: Repo, claimId: string): ClaimDetail {
     evidence: repo.evidence(claimId).toReversed(),
     sources: repo.sources(claimId),
     nextReview: repo.schedule(claimId)?.dueAt ?? null,
+    practicable: repo.practicableSet().has(claimId),
   };
 }

@@ -22,14 +22,17 @@ export function HomePage() {
   const claude = data?.providers.find((p) => p.id === "claude");
   const needsSetup = claude && (!claude.installed || claude.authenticated === false);
 
-  // "By when?" is asked up front; the plan's pace and the burndown are measured against it.
+  // "By when?" is asked up front; the plan's pace and the burndown are measured against it. null: suggest one from
+  // the plan's size; "none": no date (the plan won't propose one either); else a day.
   const [by, setBy] = useState<string | null>(null);
+  // An example goes into the box to edit, rather than starting a goal on a click.
+  const [seed, setSeed] = useState<{ text: string; n: number } | undefined>(undefined);
   const [startError, setStartError] = useState<string | null>(null);
   const start = async (text: string) => {
     setStartError(null);
     let chatId: string;
     try {
-      ({ chatId } = await rpc("chats.createGoal", { text, endDate: by }));
+      ({ chatId } = await rpc("chats.createGoal", { text, endDate: by === NO_DATE ? null : by, noDate: by === NO_DATE }));
     } catch (e) {
       setStartError(e instanceof Error ? e.message : String(e));
       throw e; // the composer keeps the text
@@ -65,7 +68,7 @@ export function HomePage() {
           )}
 
           <div className="mt-7">
-            <Composer large autoFocus placeholder="e.g. I want to understand how transformers pay attention" onSend={start} hint="Enter to start · Shift+Enter for a new line" />
+            <Composer large autoFocus seed={seed} placeholder="e.g. I want to understand how transformers pay attention" onSend={start} hint="Enter to start · Shift+Enter for a new line" />
           </div>
           <ByWhen value={by} onChange={setBy} />
           {startError && <p className="mt-2 text-[12.5px] text-warn">{startError}</p>}
@@ -75,7 +78,8 @@ export function HomePage() {
               <button
                 key={e}
                 type="button"
-                onClick={() => void start(e).catch(() => {})}
+                onClick={() => setSeed((s) => ({ text: e, n: (s?.n ?? 0) + 1 }))}
+                title="Put it in the box to edit"
                 className="rounded-full border border-line bg-surface/60 px-3 py-1.5 text-left text-[12.5px] text-ink-2 transition hover:border-line-strong hover:text-ink"
               >
                 {e}
@@ -131,10 +135,15 @@ const PRESETS: { label: string; days: number }[] = [
 ];
 
 const dayAfter = (days: number) => addLocalDays(days);
+/** "No date" on Home: the goal has no date, and the plan doesn't propose one. */
+const NO_DATE = "none";
 
 /** Target date for a new goal: quick picks, any day, or a suggestion from the plan's size (made in Plan, where it can be turned off). */
 function ByWhen({ value, onChange }: { value: string | null; onChange: (v: string | null) => void }) {
   const preset = PRESETS.find((p) => dayAfter(p.days) === value);
+  const none = value === NO_DATE;
+  const picked = value !== null && !preset && !none;
+  const LAST = PRESETS.length + 2; // the "No date" choice
   // Radio-group keys: arrows move the choice (and focus); "Pick a date" is focused, and opens on Enter or Space.
   const onKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const keys: Record<string, number> = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
@@ -143,10 +152,11 @@ function ByWhen({ value, onChange }: { value: string | null; onChange: (v: strin
     e.preventDefault();
     // From the focused option (focus can rest on "Pick a date" without choosing it), else from the choice.
     const focused = Number((document.activeElement as HTMLElement | null)?.dataset.choice ?? NaN);
-    const current = Number.isFinite(focused) ? focused : value === null ? 0 : preset ? PRESETS.indexOf(preset) + 1 : PRESETS.length + 1;
-    const next = (current + step + PRESETS.length + 2) % (PRESETS.length + 2);
+    const current = Number.isFinite(focused) ? focused : value === null ? 0 : preset ? PRESETS.indexOf(preset) + 1 : none ? LAST : PRESETS.length + 1;
+    const next = (current + step + LAST + 1) % (LAST + 1);
     if (next === 0) onChange(null);
     else if (next <= PRESETS.length) onChange(dayAfter(PRESETS[next - 1]!.days));
+    else if (next === LAST) onChange(NO_DATE);
     e.currentTarget.querySelector<HTMLButtonElement>(`[data-choice="${next}"]`)?.focus();
   };
   const picker = useRef<HTMLInputElement>(null);
@@ -167,8 +177,8 @@ function ByWhen({ value, onChange }: { value: string | null; onChange: (v: strin
       ))}
       {/* A real button that opens the calendar; the input it drives sits under it, out of sight. */}
       <span className="relative inline-flex">
-        <button type="button" role="radio" aria-checked={value !== null && !preset} tabIndex={value !== null && !preset ? 0 : -1} data-choice={PRESETS.length + 1} onClick={() => picker.current?.showPicker()} className={chip(value !== null && !preset)}>
-          {value !== null && !preset ? shortDay(value) : "Pick a date"}
+        <button type="button" role="radio" aria-checked={picked} tabIndex={picked ? 0 : -1} data-choice={PRESETS.length + 1} onClick={() => picker.current?.showPicker()} className={chip(picked)}>
+          {picked ? shortDay(value) : "Pick a date"}
         </button>
         <input
           ref={picker}
@@ -177,12 +187,17 @@ function ByWhen({ value, onChange }: { value: string | null; onChange: (v: strin
           aria-hidden
           min={dayAfter(0)}
           max={latestGoalDay()}
-          value={value ?? ""}
+          value={picked ? value : ""}
           onChange={(e) => onChange(e.target.value || null)}
           className="pointer-events-none absolute inset-0 -z-10 opacity-0"
         />
       </span>
-      <p className="basis-full pt-0.5 text-[11.5px] text-ink-3">{value === null ? "Lati suggests a date from your plan's size." : "You can change it later."}</p>
+      <button type="button" role="radio" aria-checked={none} tabIndex={none ? 0 : -1} data-choice={LAST} onClick={() => onChange(NO_DATE)} className={chip(none)}>
+        No date
+      </button>
+      <p className="basis-full pt-0.5 text-[11.5px] text-ink-3">
+        {value === null ? "Lati suggests a date from your plan's size." : none ? "No deadline: Lati tracks what's left, without a pace." : "You can change it later."}
+      </p>
     </div>
   );
 }

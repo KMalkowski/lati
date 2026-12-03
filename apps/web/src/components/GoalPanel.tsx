@@ -1,9 +1,8 @@
 import type { GoalView, PlanItem } from "@lati/contracts";
-import { Link } from "@tanstack/react-router";
-import { CalendarClock, Check, CircleDashed, Network, PauseCircle, Play, RotateCcw, Sparkles, Target, X } from "lucide-react";
-import { useRef, useState } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { CalendarClock, Check, CircleDashed, Dumbbell, Network, PauseCircle, RotateCcw, Sparkles, Target, X } from "lucide-react";
 import { cx, STAGE_HINT, STAGES } from "../lib/format.ts";
-import { daysUntil, latestGoalDay, localDay, longDay, shortDay, suggestedGoalDay } from "../lib/dates.ts";
+import { shortDay } from "../lib/dates.ts";
 import { rpc, useAction } from "../lib/rpc.ts";
 import { BurndownCard } from "./Burndown.tsx";
 
@@ -64,6 +63,8 @@ export function GoalPanel({ view, overlay = false, onClose }: { view: GoalView; 
         )}
 
         {view.burndown && <BurndownCard key={goal.id} goal={goal} burndown={view.burndown} />}
+        {/* A finished goal's ideas can be practiced on their own, not only mixed into the whole graph. */}
+        {finished && view.practicable > 0 && <PracticeGoal goalTitle={goal.title} claimIds={plan.map((p) => p.claim.id)} />}
 
         {/* While teaching, the progress card already says what's left and what's set aside. */}
         {!hidden && plan.length > 0 && !view.burndown && (
@@ -74,7 +75,6 @@ export function GoalPanel({ view, overlay = false, onClose }: { view: GoalView; 
           </div>
         )}
 
-        {goal.stage === "plan" && <StartBox key={goal.id} goalId={goal.id} left={left} endDate={goal.endDate} />}
 
         {!hidden && steps.length > 0 && (
           <section className="mt-6">
@@ -150,6 +150,25 @@ export function GoalPanel({ view, overlay = false, onClose }: { view: GoalView; 
   );
 }
 
+function PracticeGoal({ goalTitle, claimIds }: { goalTitle: string; claimIds: string[] }) {
+  const navigate = useNavigate();
+  const go = useAction(async () => {
+    const { chatId } = await rpc("chats.createPractice", { claimIds, title: goalTitle.length > 60 ? `${goalTitle.slice(0, 57)}…` : goalTitle });
+    void navigate({ to: "/chat/$chatId", params: { chatId } });
+  });
+  return (
+    <button
+      type="button"
+      disabled={go.busy}
+      onClick={() => void go.run()}
+      title={go.error ?? undefined}
+      className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-line bg-surface py-1.5 text-[12.5px] text-ink transition hover:border-line-strong disabled:opacity-60"
+    >
+      <Dumbbell size={13} className="text-accent" /> Practice this goal
+    </button>
+  );
+}
+
 function Stat({ label, value, tone }: { label: string; value: number; tone: string }) {
   return (
     <div className="rounded-lg border border-line bg-surface px-2.5 py-2">
@@ -159,99 +178,6 @@ function Stat({ label, value, tone }: { label: string; value: number; tone: stri
   );
 }
 
-
-/** Plan's date draft per goal, kept while the panel is closed and reopened (narrow windows). */
-const startDrafts = new Map<string, { useDate: boolean; picked: string | null }>();
-
-function StartBox({ goalId, left, endDate }: { goalId: string; left: number; endDate: string | null }) {
-  // The date asked for when the goal was created; if there was none, or it passed while planning, a
-  // suggestion from the plan's size. A date is the default (a goal is what to learn by when), never forced.
-  const passed = endDate !== null && endDate < localDay();
-  const draft = startDrafts.get(goalId);
-  const [useDate, setUseDateState] = useState(draft?.useDate ?? true);
-  const picker = useRef<HTMLInputElement>(null);
-  const suggesting = endDate === null || passed;
-  const [picked, setPickedState] = useState<string | null>(draft ? draft.picked : suggesting ? null : endDate);
-  const setUseDate = (v: boolean) => {
-    setUseDateState(v);
-    startDrafts.set(goalId, { useDate: v, picked });
-  };
-  const setPicked = (v: string | null) => {
-    setPickedState(v);
-    startDrafts.set(goalId, { useDate, picked: v });
-  };
-  // A suggestion follows the plan's size as you mark ideas known or set them aside, until you pick a date.
-  // A picked date that has since passed (the panel stayed open overnight) falls back to a fresh suggestion.
-  const pickedExpired = picked !== null && picked < localDay();
-  const date = picked !== null && !pickedExpired ? picked : suggestedGoalDay(left);
-  const valid = date !== "" && date >= localDay() && date <= latestGoalDay();
-  // Same count as the burndown card: today is a working day, through the end of the end date.
-  const days = Math.max(1, daysUntil(date) + 1);
-  const perDay = Math.round((left / days) * 10) / 10;
-  const start = useAction((chosen: string | null) => rpc("goals.start", { goalId, endDate: chosen }));
-  return (
-    <div className="mt-5 rounded-xl border border-accent/30 bg-accent-soft/60 p-3.5">
-      <p className="text-[13px] text-ink">{left === 0 ? "You already hold everything here." : "Ready when you are."}</p>
-      <p className="mt-1 text-[12px] text-ink-2">Premises come first. Mark what you already know, set aside what you don't need, then start.</p>
-      {((passed && picked === null) || pickedExpired) && useDate && <p className="mt-2 text-[12px] text-ink-2">Your date, {shortDay((pickedExpired ? picked : endDate)!)}, passed while planning. Here's a new one.</p>}
-      {useDate && left > 0 && valid && (
-        <p className="mt-2 text-[12px] text-ink">
-          {perDay < 1 ? (
-            <>
-              {left} {left === 1 ? "idea" : "ideas"} over {days} {days === 1 ? "day" : "days"}, today included.
-            </>
-          ) : (
-            <>
-              About <span className="font-semibold tabular-nums">{perDay}</span> {perDay === 1 ? "idea" : "ideas"} a day to finish by{" "}
-              {shortDay(date)}.
-            </>
-          )}
-        </p>
-      )}
-      <div className="mt-3 flex items-center gap-2 text-[12.5px] text-ink-2">
-        <label className="flex items-center gap-2">
-          <input type="checkbox" checked={useDate} onChange={(e) => setUseDate(e.target.checked)} className="accent-[var(--color-accent)]" />
-          Finish by
-        </label>
-        {useDate && (
-          // The date reads like everywhere else ("Fri, Dec 5"); the button opens the calendar.
-          <span className="relative ml-auto inline-flex">
-            <button
-              type="button"
-              onClick={() => picker.current?.showPicker()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-0.5 text-[12px] text-ink transition hover:border-line-strong"
-              aria-label={`Finish date, ${valid ? longDay(date) : "not set"}. Change`}
-            >
-              <CalendarClock size={12} className="text-ink-3" />
-              {valid ? longDay(date) : "Pick a date"}
-            </button>
-            <input
-              ref={picker}
-              type="date"
-              tabIndex={-1}
-              aria-hidden
-              value={date}
-              min={localDay()}
-              max={latestGoalDay()}
-              onChange={(e) => setPicked(e.target.value || null)}
-              className="pointer-events-none absolute inset-0 -z-10 opacity-0"
-            />
-          </span>
-        )}
-      </div>
-      <button
-        type="button"
-        disabled={start.busy || (useDate && !valid)}
-        onClick={() => void start.run(useDate ? date : null)}
-        className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent py-2 text-[13px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60"
-      >
-        <Play size={13} fill="currentColor" /> Start learning
-      </button>
-      {useDate && !valid && <p className="mt-2 text-[12px] text-warn">Pick a date from today to three years out, or untick "Finish by".</p>}
-      {start.error && <p className="mt-2 text-[12px] text-warn">{start.error}</p>}
-    </div>
-  );
-}
 
 function PlanRow(props: { item: PlanItem; index?: number; goalId: string; current: boolean; editable: boolean; pinned: boolean }) {
   const { item, index, goalId, current, editable, pinned } = props;

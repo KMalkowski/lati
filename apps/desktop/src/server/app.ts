@@ -17,7 +17,7 @@ import { Engine } from "./engine.ts";
 import { importLearnHarness } from "./import-learnharness.ts";
 import { Prompts } from "./prompts.ts";
 import { Repo } from "./repo.ts";
-import { chatView, claimDetail, goalView, graphView } from "./views.ts";
+import { chatView, claimDetail, goalView, graphView, topicClaimIds } from "./views.ts";
 
 export const DEFAULT_SETTINGS: Settings = { tutorModel: "claude-sonnet-5-5", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false };
 
@@ -145,11 +145,20 @@ export class LatiApp {
       }
       case "chats.createGoal":
         checkEndDate((input as RpcInput<"chats.createGoal">).endDate ?? null);
-        return { chatId: engine.createGoal((input as RpcInput<"chats.createGoal">).text, (input as RpcInput<"chats.createGoal">).endDate ?? null) };
+        return {
+          chatId: engine.createGoal(
+            (input as RpcInput<"chats.createGoal">).text,
+            (input as RpcInput<"chats.createGoal">).endDate ?? null,
+            (input as RpcInput<"chats.createGoal">).noDate ?? false,
+          ),
+        };
       case "chats.createFree":
         return { chatId: engine.createFree() };
       case "chats.createPractice":
-        return { chatId: engine.createPractice() };
+      {
+        const { claimIds, topicId, title } = input as RpcInput<"chats.createPractice">;
+        return { chatId: engine.createPractice({ claimIds: topicId ? topicClaimIds(repo, topicId) : claimIds, title }) };
+      }
       case "chats.send": {
         const { chatId, text } = input as RpcInput<"chats.send">;
         engine.send(chatId, text);
@@ -238,6 +247,14 @@ export class LatiApp {
         this.emit({ type: "chat.changed", chatId: goal.chatId });
         return { ok: true };
       }
+      case "goals.skipMeasure":
+        engine.skipMeasure((input as RpcInput<"goals.skipMeasure">).goalId);
+        return { ok: true };
+      case "goals.rescope": {
+        const { goalId, text } = input as RpcInput<"goals.rescope">;
+        engine.rescope(goalId, text);
+        return { ok: true };
+      }
       case "goals.start": {
         const { goalId, endDate } = input as RpcInput<"goals.start">;
         checkEndDate(endDate);
@@ -249,7 +266,14 @@ export class LatiApp {
       case "graph.claim":
         return claimDetail(repo, (input as RpcInput<"graph.claim">).claimId);
       case "graph.search":
-        return repo.searchClaims((input as RpcInput<"graph.search">).query, 20);
+      {
+        const { query, limit = 20, exclude = [] } = input as RpcInput<"graph.search">;
+        const skip = new Set(exclude);
+        return repo
+          .searchClaims(query, limit + skip.size)
+          .filter((c) => !skip.has(c.id))
+          .slice(0, limit);
+      }
       case "import.learnHarness": {
         let dir = (input as RpcInput<"import.learnHarness">).path;
         if (!dir) {

@@ -260,6 +260,14 @@ const MIGRATIONS: Migration[] = [
       update.run(JSON.stringify(parts), row.id);
     }
   },
+  // 10: a practice session can be limited to some ideas (a topic, an idea, a goal); a goal can be set up with no date.
+  (db) => {
+    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
+    if (!has("chats", "focus")) db.exec("ALTER TABLE chats ADD COLUMN focus TEXT");
+    if (!has("goals", "no_date")) db.exec("ALTER TABLE goals ADD COLUMN no_date INTEGER NOT NULL DEFAULT 0");
+    // Where the question budget starts counting: reset when the scope changes.
+    if (!has("goals", "measure_from")) db.exec("ALTER TABLE goals ADD COLUMN measure_from TEXT");
+  },
 ];
 
 function changeLogTriggers(table: string): string {

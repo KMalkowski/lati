@@ -1,7 +1,7 @@
 import type { ChatSummary, ServerEvent } from "@lati/contracts";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { Dumbbell, LoaderCircle, MessageSquare, Network, Plus, Settings, Target } from "lucide-react";
-import type { ReactNode } from "react";
+import { ChevronRight, Dumbbell, LoaderCircle, MessageSquare, Network, Plus, Settings, Target } from "lucide-react";
+import { useState, type ReactNode } from "react";
 import { cx, relativeTime, STAGES } from "../lib/format.ts";
 import { rpc, useRpc } from "../lib/rpc.ts";
 
@@ -12,7 +12,14 @@ export function Sidebar() {
   const navigate = useNavigate();
   const path = useRouterState({ select: (s) => s.location.pathname });
   const chats = data?.chats ?? [];
-  const goals = chats.filter((c) => c.kind === "goal");
+  const goals = chats.filter((c) => c.kind === "goal" && c.stage !== "done");
+  // Finished goals fold away, so the goals still in progress stay at hand as the list grows.
+  const finished = chats.filter((c) => c.kind === "goal" && c.stage === "done");
+  const [showFinished, setShowFinished] = useState(() => localStorage.getItem("lati.sidebar.finished") === "open");
+  const toggleFinished = () => {
+    localStorage.setItem("lati.sidebar.finished", showFinished ? "closed" : "open");
+    setShowFinished(!showFinished);
+  };
   const others = chats.filter((c) => c.kind !== "goal");
   const claude = data?.providers.find((p) => p.id === "claude");
   const claudeOk = claude?.installed && claude.authenticated !== false;
@@ -58,8 +65,34 @@ export function Sidebar() {
 
       <div className="mt-5 min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         <Section title="Goals">
-          {goals.length === 0 ? <p className="px-2.5 py-1 text-[12.5px] text-ink-3">No goals yet.</p> : goals.map((c) => <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} />)}
+          {goals.length === 0 ? (
+            <p className="px-2.5 py-1 text-[12.5px] text-ink-3">{finished.length > 0 ? "None in progress." : "No goals yet."}</p>
+          ) : (
+            goals.map((c) => <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} />)
+          )}
         </Section>
+        {finished.length > 0 && (
+          <div className="mb-4">
+            <button
+              type="button"
+              onClick={toggleFinished}
+              aria-expanded={showFinished}
+              className="flex w-full items-center gap-1 px-2.5 pb-1 text-[11px] font-medium tracking-wide text-ink-3 uppercase transition hover:text-ink-2"
+            >
+              <ChevronRight size={12} className={cx("transition", showFinished && "rotate-90")} />
+              Finished
+              <span className="ml-auto font-normal tabular-nums">{finished.length}</span>
+            </button>
+            {/* The open chat stays listed even while the section is folded. */}
+            <div className="space-y-px">
+              {finished
+                .filter((c) => showFinished || path === `/chat/${c.id}`)
+                .map((c) => (
+                  <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} />
+                ))}
+            </div>
+          </div>
+        )}
         {others.length > 0 && (
           <Section title="Sessions">
             {others.map((c) => (

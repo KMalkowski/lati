@@ -1049,6 +1049,383 @@ describe("engine: the learning loop", () => {
     expect(app.repo.missedInChat(chatId)).toEqual([a.id]);
   });
 
+  // ─── Quicker goal setup ────────────────────────────────────────────────
+
+  /** A goal in Measure over a chain t <- a <- b (and c under b): t is the target, nothing measured yet. */
+  function measuringGoal(app: LatiApp, chain = ["T", "A", "B", "C"]) {
+    const claims = chain.map((name) => app.repo.insertClaim({ name, statement: `${name} holds here.`, jobId: null }));
+    for (let i = 1; i < claims.length; i++) app.repo.insertEdge(claims[i]!.id, claims[i - 1]!.id, null);
+    const chat = app.repo.insertChat("goal", "Learn T");
+    const goal = app.repo.insertGoal(chat.id, "Learn T");
+    app.repo.setChatGoal(chat.id, goal.id);
+    claims.forEach((c, i) => app.repo.addGoalClaim(goal.id, c.id, i === 0 ? "target" : "draft", i, null));
+    app.repo.updateGoal(goal.id, { stage: "measure" });
+    return { chat, goal, claims };
+  }
+  const measureCard = (claimId: string) => ({ kind: "measure", question: "Which holds?", choices: ["This", "That", "Neither"], claimIds: [claimId], modelSolution: "This" });
+
+  it("asks the first measure question in the drafting turn, without a second job", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(async ({ call }) => {
+      await expect(call("ask", measureCard("x"))).rejects.toThrow(/Submit the draft tree first/);
+      const res = await call("add_draft_tree", {
+        targets: ["t"],
+        claims: [
+          { key: "t", name: "Routing", statement: "Routers forward packets hop by hop toward their destination." },
+          { key: "a", name: "Packets", statement: "All internet data travels in packets." },
+        ],
+        edges: [{ premise: "a", claim: "t" }],
+      });
+      expect(res).toContain("ask the first measure question");
+      await call("ask", measureCard(res.match(/\[([0-9A-Z]{26})\] Routing/)![1]!));
+      return "";
+    });
+    const chatId = app.engine.createGoal("Understand routing");
+    await idle(app, chatId);
+    expect(provider.prompts.length).toBe(1);
+    const goal = app.repo.goal(app.repo.chat(chatId)!.goalId!)!;
+    expect(goal.stage).toBe("measure");
+    expect(app.engine.openCardId(chatId)).toBe(lastCard(app, chatId).id);
+  });
+
+  it("records \"I don't know\" while measuring at once, and asks the next question", async () => {
+    const { app, provider } = setup();
+    const { chat, goal, claims } = measuringGoal(app);
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", measureCard(claims[0]!.id));
+      return "";
+    });
+    app.engine["enqueue"](chat.id, { type: "continue" });
+    await idle(app, chat.id);
+    provider.scripts.push(async ({ input, call }) => {
+      expect(input.prompt).toContain("I don't know");
+      expect(input.prompt).not.toContain("Grade it first");
+      await call("ask", measureCard(claims[1]!.id));
+      return "";
+    });
+    app.engine.answerCard(chat.id, lastCard(app, chat.id).id, { text: "", choice: null, confidence: null, reasoning: "", dontKnow: true });
+    // Graded by code, before any tutor turn.
+    expect(app.repo.findCard(chat.id, lastCard(app, chat.id).id)!.card.verdict).toBe("wrong");
+    expect(app.repo.measuredSet(goal.id).has(claims[0]!.id)).toBe(true);
+    await idle(app, chat.id);
+    expect(lastCard(app, chat.id).claimIds).toEqual([claims[1]!.id]);
+  });
+
+  it("stops measuring after the question budget, and plans with the rest to learn", async () => {
+    const { app } = setup();
+    const chain = Array.from({ length: 9 }, (_, i) => `N${i}`);
+    const { chat, goal, claims } = measuringGoal(app, chain);
+    // Six questions asked and missed, top-down.
+    for (let i = 0; i < 6; i++) {
+      app.repo.insertMessage(chat.id, "tutor", [{ type: "card", card: { id: `card${i}`.padEnd(26, "0").toUpperCase().replace(/[ILOU]/g, "0"), kind: "measure", claimIds: [claims[i]!.id], question: "Q?", choices: ["a", "b", "c"], answer: null, verdict: "wrong", feedback: null, modelSolution: "a" } }]);
+      app.repo.insertEvidence({ claimId: claims[i]!.id, type: "checked_wrong", confidence: 4, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    }
+    app.engine["enqueue"](chat.id, { type: "continue" });
+    await idle(app, chat.id);
+    expect(app.repo.goal(goal.id)!.stage).toBe("plan");
+  });
+
+  it("skips the rest of measuring on request, closing the open question", async () => {
+    const { app, provider } = setup();
+    const { chat, goal, claims } = measuringGoal(app);
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", measureCard(claims[0]!.id));
+      return "";
+    });
+    app.engine["enqueue"](chat.id, { type: "continue" });
+    await idle(app, chat.id);
+    await app.handle("goals.skipMeasure", { goalId: goal.id });
+    expect(app.repo.goal(goal.id)!.stage).toBe("plan");
+    expect(app.engine.openCardId(chat.id)).toBeNull();
+    await expect(app.handle("goals.skipMeasure", { goalId: goal.id })).rejects.toThrow(/isn't asking/);
+  });
+
+  it("redrafts with a change of scope, dropping the old draft's own claims but not reused ones", async () => {
+    const { app, provider } = setup();
+    const reused = app.repo.insertClaim({ name: "Bits", statement: "Digital data is a sequence of bits.", jobId: null });
+    app.repo.insertEvidence({ claimId: reused.id, type: "taught", confidence: null, chatId: null, goalId: null, note: "Imported", jobId: null });
+    provider.scripts.push(async ({ call }) => {
+      await call("add_draft_tree", {
+        targets: ["t"],
+        claims: [{ key: "t", name: "History", statement: "ARPANET first linked four sites in 1969." }, { key: "b", existingId: reused.id }],
+        edges: [{ premise: "b", claim: "t" }],
+      });
+      return "Your goal rests on the history of the network.";
+    });
+    provider.scripts.push(async () => "");
+    const chatId = app.engine.createGoal("The internet");
+    await idle(app, chatId);
+    const goalId = app.repo.chat(chatId)!.goalId!;
+    const history = app.repo.goalClaims(goalId).map((r) => r.claimId).find((id) => id !== reused.id)!;
+    provider.scripts.length = 0;
+    provider.scripts.push(async ({ input, call }) => {
+      expect(input.prompt).toContain("Change of scope: just how packets move");
+      await call("add_draft_tree", { targets: ["t"], claims: [{ key: "t", name: "Packets", statement: "All internet data travels in packets." }], edges: [] });
+      return "Your goal rests on packets.";
+    });
+    provider.scripts.push(async () => "");
+    await app.handle("goals.rescope", { goalId, text: "just how packets move" });
+    await idle(app, chatId);
+    expect(app.repo.claim(history)).toBeNull();
+    expect(app.repo.claim(reused.id)).not.toBeNull();
+    expect(app.repo.claims(app.repo.goalClaims(goalId).map((r) => r.claimId)).map((c) => c.name)).toEqual(["Packets"]);
+    // The question budget starts over for the new scope.
+    expect(app.repo.goal(goalId)!.measureFrom).not.toBeNull();
+  });
+
+  it("confirms a big idea picked right with no reason before skipping everything under it", async () => {
+    const { app, provider } = setup();
+    const { chat, goal, claims } = measuringGoal(app);
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", measureCard(claims[0]!.id));
+      return "";
+    });
+    app.engine["enqueue"](chat.id, { type: "continue" });
+    await idle(app, chat.id);
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chat.id).id, verdict: "correct" });
+      expect(res).toMatch(/confirm it/i);
+      await expect(call("ask", measureCard(claims[1]!.id))).rejects.toThrow(/Confirm only/);
+      await call("ask", measureCard(claims[0]!.id));
+      return "";
+    });
+    app.engine.answerCard(chat.id, lastCard(app, chat.id).id, { text: "", choice: "This", confidence: 4, reasoning: "", dontKnow: false });
+    await idle(app, chat.id);
+    // Not recorded until confirmed (skipping now would leave its branch on the plan), and measuring isn't over.
+    expect(app.repo.measuredSet(goal.id).has(claims[0]!.id)).toBe(false);
+    expect(app.repo.goal(goal.id)!.stage).toBe("measure");
+    const firstPick = app.repo.messages(chat.id).flatMap((m) => m.parts).find((p) => p.type === "card" && p.card.verdict === "correct");
+    expect(firstPick?.type === "card" && firstPick.card.unconfirmed).toBe(true);
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chat.id).id, verdict: "correct" });
+      expect(res).toContain("Measuring is complete");
+      return "You hold the main idea.";
+    });
+    app.engine.answerCard(chat.id, lastCard(app, chat.id).id, { text: "", choice: "This", confidence: 4, reasoning: "", dontKnow: false });
+    await idle(app, chat.id);
+    expect(app.repo.goal(goal.id)!.stage).toBe("plan");
+    // Confirmed: the earlier card no longer says "not counted yet".
+    const cards = app.repo.messages(chat.id).flatMap((m) => m.parts).flatMap((p) => (p.type === "card" ? [p.card] : []));
+    expect(cards.some((c) => c.unconfirmed)).toBe(false);
+  });
+
+  it("doesn't spend a question confirming a guess", async () => {
+    const { app, provider } = setup();
+    const { chat, claims } = measuringGoal(app);
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", measureCard(claims[0]!.id));
+      return "";
+    });
+    app.engine["enqueue"](chat.id, { type: "continue" });
+    await idle(app, chat.id);
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chat.id).id, verdict: "correct" });
+      expect(res).not.toMatch(/confirm/i);
+      await call("ask", measureCard(claims[1]!.id));
+      return "";
+    });
+    app.engine.answerCard(chat.id, lastCard(app, chat.id).id, { text: "", choice: "This", confidence: 2, reasoning: "", dontKnow: false });
+    await idle(app, chat.id);
+    expect(lastCard(app, chat.id).claimIds).toEqual([claims[1]!.id]);
+  });
+
+  it("skips silently while the tutor is mid-turn: no Stopped notice, no Retry", async () => {
+    const { app, provider } = setup();
+    const { chat, goal, claims } = measuringGoal(app);
+    let release: () => void = () => {};
+    provider.scripts.push(async ({ call }) => {
+      await new Promise<void>((r) => (release = r));
+      await call("ask", measureCard(claims[0]!.id)).catch(() => {});
+      return "";
+    });
+    app.engine["enqueue"](chat.id, { type: "continue" });
+    await new Promise((r) => setTimeout(r, 20));
+    await app.handle("goals.skipMeasure", { goalId: goal.id });
+    release();
+    await idle(app, chat.id);
+    expect(app.repo.goal(goal.id)!.stage).toBe("plan");
+    const texts = app.repo.messages(chat.id).flatMap((m) => m.parts.map((p) => (p.type === "notice" ? p.text : "")));
+    expect(texts.some((t) => t.startsWith("Stopped"))).toBe(false);
+    expect(app.engine.resumable(chat.id)).toBeNull();
+    expect(app.engine.openCardId(chat.id)).toBeNull();
+  });
+
+  it("holds back a lucky pick on the last question too, leaving its branch on the plan", async () => {
+    const { app, provider } = setup();
+    const { chat, goal, claims } = measuringGoal(app);
+    // Five questions already asked (and missed) on other ideas; the sixth is about the target.
+    for (let i = 0; i < 5; i++) {
+      app.repo.insertMessage(chat.id, "tutor", [{ type: "card", card: { id: `Q${i}`.padEnd(26, "0"), kind: "measure", claimIds: [claims[3]!.id], question: "Q?", choices: ["a", "b", "c"], answer: null, verdict: "wrong", feedback: null, modelSolution: "a" } }]);
+    }
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", measureCard(claims[0]!.id));
+      return "";
+    });
+    app.engine["enqueue"](chat.id, { type: "continue" });
+    await idle(app, chat.id);
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chat.id).id, verdict: "correct" });
+      // No question left to confirm it: the tutor is told it isn't counted, and isn't asked for another question.
+      expect(res).toMatch(/Not counted/);
+      expect(res).not.toMatch(/ask one more/i);
+      return "";
+    });
+    app.engine.answerCard(chat.id, lastCard(app, chat.id).id, { text: "", choice: "This", confidence: 5, reasoning: "", dontKnow: false });
+    await idle(app, chat.id);
+    expect(app.repo.measuredSet(goal.id).has(claims[0]!.id)).toBe(false);
+    expect(app.repo.goal(goal.id)!.stage).toBe("plan");
+    expect(lastCard(app, chat.id).unconfirmed).toBe(true);
+  });
+
+  it("doesn't let the tutor grade a hint request as the end of a problem", async () => {
+    const { app, provider } = setup();
+    const a = app.repo.insertClaim({ name: "Packets", statement: "All internet data travels in packets.", jobId: null });
+    app.repo.setSchedule(a.id, 2, new Date(Date.now() - 1000).toISOString());
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "problem", question: "A file crosses the internet. How?", claimIds: [a.id], modelSolution: "In packets." });
+      return "";
+    });
+    const chatId = app.engine.createPractice();
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call, say }) => {
+      await expect(call("grade", { cardId: lastCard(app, chatId).id, results: [{ claimId: a.id, verdict: "wrong" }] })).rejects.toThrow(/asked for a hint/);
+      await say("Where does a file go before it leaves your machine?");
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "it goes over wires", choice: null, confidence: null, reasoning: "", dontKnow: true });
+    await idle(app, chatId);
+    expect(lastCard(app, chatId).verdict).toBeNull();
+    expect(app.repo.schedule(a.id)!.step).toBe(2);
+  });
+
+  it("keeps a failed side question's Retry when the learner skips measuring", async () => {
+    const { app, provider } = setup();
+    const { chat, goal } = measuringGoal(app);
+    provider.scripts.push(async () => {
+      throw new Error("network blip");
+    });
+    app.engine.send(chat.id, "What's a half-life?");
+    await idle(app, chat.id);
+    expect(app.engine.resumable(chat.id)?.kind).toBe("retry");
+    await app.handle("goals.skipMeasure", { goalId: goal.id });
+    expect(app.engine.resumable(chat.id)).toMatchObject({ kind: "retry", input: { type: "message" } });
+  });
+
+  it("lets a side question being answered finish when the learner skips measuring", async () => {
+    const { app, provider } = setup();
+    const { chat, goal } = measuringGoal(app);
+    let release: () => void = () => {};
+    provider.scripts.push(async ({ say }) => {
+      await new Promise<void>((r) => (release = r));
+      await say("A half-life is the time for half of it to clear.");
+      return "";
+    });
+    app.engine.send(chat.id, "What's a half-life?");
+    await new Promise((r) => setTimeout(r, 20));
+    await app.handle("goals.skipMeasure", { goalId: goal.id });
+    release();
+    await idle(app, chat.id);
+    const last = app.repo.messages(chat.id).at(-1)!;
+    expect(last.role).toBe("tutor");
+    expect(JSON.stringify(last.parts)).toContain("half-life");
+  });
+
+  it("keeps the premises of ideas a redraft keeps, and ignores undone taps", async () => {
+    const { app } = setup();
+    const { chat, goal, claims } = measuringGoal(app, ["T", "A", "B"]);
+    for (const c of claims) app.repo.addSource(c.id, "chat", chat.id, "Learn T", null);
+    // T was shown known; A and B are only its premises. An undone "I know this" on B doesn't count.
+    app.repo.insertEvidence({ claimId: claims[0]!.id, type: "checked_correct", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    app.repo.insertEvidence({ claimId: claims[2]!.id, type: "self_reported", confidence: null, chatId: chat.id, goalId: goal.id, note: "I know this", jobId: null });
+    app.repo.revokeSelfReports(claims[2]!.id);
+    app.repo.clearGoalDraft(goal.id, chat.id);
+    expect(claims.map((c) => app.repo.claim(c.id) !== null)).toEqual([true, true, true]);
+    // Without anything known, all three go.
+    const other = measuringGoal(app, ["X", "Y"]);
+    for (const c of other.claims) app.repo.addSource(c.id, "chat", other.chat.id, "Learn X", null);
+    app.repo.clearGoalDraft(other.goal.id, other.chat.id);
+    expect(other.claims.map((c) => app.repo.claim(c.id))).toEqual([null, null]);
+  });
+
+  it("lets a learner skip a prediction, and asks the tutor to explain directly", async () => {
+    const { app, provider } = setup();
+    const t = app.repo.insertClaim({ name: "T", statement: "T holds here.", jobId: null });
+    const chat = app.repo.insertChat("goal", "Learn T");
+    const goal = app.repo.insertGoal(chat.id, "Learn T");
+    app.repo.setChatGoal(chat.id, goal.id);
+    app.repo.addGoalClaim(goal.id, t.id, "target", 0, null);
+    app.repo.insertEvidence({ claimId: t.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    app.repo.updateGoal(goal.id, { stage: "plan" });
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "predict", question: "What would happen?", claimIds: [t.id] });
+      return "";
+    });
+    app.engine.startTeaching(goal.id, null);
+    await idle(app, chat.id);
+    provider.scripts.push(async ({ input, say, call }) => {
+      expect(input.prompt).toContain("skipped the prediction");
+      expect(input.prompt).toContain("Explain it directly");
+      await say("Here is T, explained from what you already hold, step by step.");
+      await call("ask", { kind: "check", question: "Check T", claimIds: [t.id] });
+      return "";
+    });
+    app.engine.answerCard(chat.id, lastCard(app, chat.id).id, { text: "", choice: null, confidence: null, reasoning: "", dontKnow: true });
+    await idle(app, chat.id);
+    expect(lastCard(app, chat.id).kind).toBe("check");
+  });
+
+  it("grades \"Show solution\" on a practice problem as a miss", async () => {
+    const { app, provider } = setup();
+    const a = app.repo.insertClaim({ name: "Packets", statement: "All internet data travels in packets.", jobId: null });
+    app.repo.setSchedule(a.id, 3, new Date(Date.now() - 1000).toISOString());
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "problem", question: "A file crosses the internet. How?", claimIds: [a.id], modelSolution: "In packets." });
+      return "";
+    });
+    const chatId = app.engine.createPractice();
+    await idle(app, chatId);
+    // Settled by code at once: no tutor turn, a miss, and the idea back in a day.
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { text: "", choice: null, confidence: null, reasoning: "", dontKnow: false, reveal: true });
+    expect(lastCard(app, chatId).verdict).toBe("wrong");
+    expect(app.engine.jobState(chatId)).toBeNull();
+    expect(app.repo.schedule(a.id)!.step).toBe(0);
+    expect(app.repo.evidence(a.id).at(-1)!.type).toBe("missed");
+  });
+
+  it("limits a practice session to the ideas asked for, and carries on today's whole-graph session", async () => {
+    const { app, provider } = setup();
+    const a = app.repo.insertClaim({ name: "Packets", statement: "All internet data travels in packets.", jobId: null });
+    const b = app.repo.insertClaim({ name: "DNS", statement: "DNS maps names to addresses.", jobId: null });
+    for (const c of [a, b]) app.repo.insertEvidence({ claimId: c.id, type: "taught", confidence: null, chatId: null, goalId: null, note: "Imported", jobId: null });
+    provider.scripts.push(async ({ input, call }) => {
+      expect(input.prompt).toContain("DNS");
+      expect(input.prompt).not.toContain("Packets");
+      await expect(call("ask", { kind: "problem", question: "How does data move?", claimIds: [a.id], modelSolution: "Packets." })).rejects.toThrow(/aren't in this practice session/);
+      await call("ask", { kind: "problem", question: "How does a name become an address?", claimIds: [b.id], modelSolution: "DNS." });
+      return "";
+    });
+    const focused = app.engine.createPractice({ claimIds: [b.id], title: "DNS" });
+    await idle(app, focused);
+    expect(app.repo.chat(focused)!.title).toBe("Practice · DNS");
+
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "problem", question: "How does data move?", claimIds: [a.id], modelSolution: "Packets." });
+      return "";
+    });
+    const whole = app.engine.createPractice();
+    await idle(app, whole);
+    expect(whole).not.toBe(focused);
+    // Practice again today: the same session, its open problem still waiting (no new job).
+    expect(app.engine.createPractice()).toBe(whole);
+    expect(provider.scripts.length).toBe(0);
+    // The same ideas again today: the same session.
+    expect(app.engine.createPractice({ claimIds: [b.id], title: "DNS" })).toBe(focused);
+    // Nothing practicable (an empty island, an idea never learned): refused, no empty session.
+    const unlearned = app.repo.insertClaim({ name: "BGP", statement: "BGP routes between networks.", jobId: null });
+    expect(() => app.engine.createPractice({ claimIds: [] })).toThrow(/Nothing here to practice/);
+    expect(() => app.engine.createPractice({ claimIds: [unlearned.id] })).toThrow(/Nothing to practice here/);
+  });
+
   it("rejects links that would create a loop", async () => {
     const { app } = setup();
     const a = app.repo.insertClaim({ name: "A", statement: "A holds.", jobId: null });

@@ -10,9 +10,20 @@ export function Composer(props: {
   autoFocus?: boolean;
   large?: boolean;
   hint?: string;
+  /** Puts text in the box to edit before sending (say, an example); a new `n` puts it in again. */
+  seed?: { text: string; n: number };
 }) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!props.seed) return;
+    setText(props.seed.text);
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    requestAnimationFrame(() => el.setSelectionRange(el.value.length, el.value.length));
+  }, [props.seed?.n]);
 
   useEffect(() => {
     const el = ref.current;

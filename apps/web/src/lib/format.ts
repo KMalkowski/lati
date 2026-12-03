@@ -11,7 +11,7 @@ export const STAGES: { id: Stage; label: string }[] = [
 export const STAGE_HINT: Record<Stage, string> = {
   draft: "Sizing your goal: breaking it into the ideas it rests on.",
   measure: "Sizing your goal: finding what you already know, so only what's left counts.",
-  plan: "Your path and pace. Adjust it, set your date, then start.",
+  plan: "Your path. Mark what you already know, set aside what you don't need, then start from the plan in the chat.",
   teach: "Each idea you really understand pushes your line down.",
   done: "Goal reached. What you learned now feeds Practice.",
 };

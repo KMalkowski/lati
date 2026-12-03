@@ -89,14 +89,14 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   get_claim: "Read one claim with its premises, dependents and evidence.",
   add_draft_tree:
     "Submit the whole draft tree in one call: target claims, the claims they rest on, and premise → claim edges. Reuse existing claims with existingId.",
-  ask: "Show the learner a question card. They answer in the card with their confidence and reasoning. End your turn after calling it.",
+  ask: "Show the learner a question card. They answer in the card with their confidence (and, on choice cards, an optional reason). End your turn after calling it.",
   grade: "Grade the learner's answer on a card. Lati records the evidence and replies with what to do next.",
   propose_premise:
     "Propose a missing premise under a claim the learner is still stuck on after repairs. Lati teaches it next, then returns to the claim.",
 };
 
 export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
-  draft: ["search_claims", "get_claim", "add_draft_tree"],
+  draft: ["search_claims", "get_claim", "add_draft_tree", "ask"],
   measure: ["search_claims", "get_claim", "ask", "grade"],
   teach: ["get_claim", "ask", "grade", "propose_premise"],
   practice: ["get_claim", "ask", "grade"],
@@ -105,7 +105,7 @@ export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
 
 /** Which card kinds a job may create. */
 export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {
-  draft: [],
+  draft: ["measure"],
   measure: ["measure"],
   teach: ["predict", "check"],
   practice: ["problem"],

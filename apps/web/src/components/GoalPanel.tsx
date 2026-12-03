@@ -21,8 +21,13 @@ export function GoalPanel({ view, overlay = false, onClose }: { view: GoalView; 
   const crack = plan.filter((p) => p.setAside && !reviewIds.has(p.claim.id));
   const hiddenBehindParked = crack.filter((p) => p.status !== "parked" && !p.needed);
   const crackRows = finished ? crack : crack.filter((p) => p.status === "parked" && !p.needed && !hidden);
-  // Skipped means genuinely not needed: under something you know, not under something set aside.
-  const skipped = plan.filter((p) => !p.needed && p.status !== "known" && !p.setAside && !reviewIds.has(p.claim.id));
+  // Placed by "Where you are": teaching starts above them. What's only under them isn't asked or taught either.
+  const placedItems = [
+    ...plan.filter((p) => p.placed && p.status !== "known"),
+    ...plan.filter((p) => p.covered && p.status !== "known" && !p.placed && !p.setAside),
+  ];
+  // Skipped means genuinely not needed: under something you know, not under something set aside or placed.
+  const skipped = plan.filter((p) => !p.needed && p.status !== "known" && !p.setAside && !p.placed && !p.covered && !reviewIds.has(p.claim.id));
   const editable = goal.stage === "plan" || goal.stage === "teach";
   const left = steps.filter((p) => p.status === "unknown" || p.status === "pending").length;
 
@@ -117,6 +122,22 @@ export function GoalPanel({ view, overlay = false, onClose }: { view: GoalView; 
           <p className="mt-4 text-[12px] leading-relaxed text-ink-3">
             {hiddenBehindParked.length} deeper {hiddenBehindParked.length === 1 ? "idea is" : "ideas are"} set aside along with what you set aside.
           </p>
+        )}
+
+        {!hidden && placedItems.length > 0 && (
+          <section className="mt-6">
+            <h4
+              className="mb-2 text-[11px] font-medium tracking-wide text-ink-3 uppercase"
+              title="Your quick answers put your starting point here: teaching builds on these and what sits under them. They aren't marked known; if one turns out shaky, Lati asks about it in writing."
+            >
+              Placed by your answers
+            </h4>
+            <ul className="space-y-1">
+              {placedItems.map((item) => (
+                <PlanRow key={item.claim.id} item={item} goalId={goal.id} current={goal.stage === "teach" && item.claim.id === goal.currentClaimId} editable={editable} pinned={goal.stage === "plan"} />
+              ))}
+            </ul>
+          </section>
         )}
 
         {!hidden && knownItems.length > 0 && (
@@ -227,7 +248,7 @@ function PlanRow(props: { item: PlanItem; index?: number; goalId: string; curren
               <RotateCcw size={10} /> Undo
             </RowButton>
           )}
-          {status === "unknown" && item.role !== "target" && <RowButton onClick={() => void act.run("park")} title="Moves it to “still to crack”, for another go later">Set aside</RowButton>}
+          {status === "unknown" && item.role !== "target" && !item.placed && !item.covered && <RowButton onClick={() => void act.run("park")} title="Moves it to “still to crack”, for another go later">Set aside</RowButton>}
           {status === "parked" && <RowButton onClick={() => void act.run("unpark")}>Bring back</RowButton>}
         </div>
       )}

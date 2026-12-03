@@ -24,6 +24,18 @@ const base = (over: Partial<BurndownInput> = {}): BurndownInput => ({
 const row = (b: ReturnType<typeof burndown>, day: string) => b.days.find((d) => d.day === day)!;
 
 describe("burndown", () => {
+  it("reads a finished goal's target as reached in writing until it closed, and plainly known after", () => {
+    const claims = [{ id: "t", addedAt: at("2026-11-30"), target: true, found: false }];
+    const picked = (when: string) => ({ ...known("t", when), written: false });
+    // Picked right in Practice before teaching, then reached in writing: the learning still counts once it closes.
+    const b = burndown(base({ claims, evidence: [picked(at("2026-11-30", 15)), known("t", at("2026-12-03"))], reachedAt: at("2026-12-03", 12, 1) }));
+    expect([b.startCount, b.learnedTotal, b.left]).toEqual([1, 1, 0]);
+    // Closed (under the old rules) by a choice check: reached from the moment it closed.
+    const old = burndown(base({ claims, evidence: [picked(at("2026-12-03"))], reachedAt: at("2026-12-03", 12, 1) }));
+    expect([old.startCount, old.left, old.learnedTotal]).toEqual([1, 0, 1]);
+    expect(old.leftLine.find((p) => p.at === at("2026-12-03", 12, 1))?.value).toBe(0);
+  });
+
   it("starts exactly on the line and reaches zero at the end of the end date", () => {
     const fresh = burndown(base({ now: at("2026-12-01", 9, 1) }));
     expect(fresh.startCount).toBe(10);
@@ -616,5 +628,34 @@ describe("burndown", () => {
     const two = burndown(base({ end: "2029-11-30", now: at("2027-06-01", 12), evidence: [known("c0", at("2027-05-31", 9)), known("c1", at("2027-06-01", 9))] }));
     expect(two.today).toBe(1);
     expect(two.learnedTotal).toBe(2); // the pace uses all learning, not just plotted rows
+  });
+
+  it("stops at what a click placed, and treats a ladder miss under it as a found gap, never as falling behind", () => {
+    // T rests on P (placed by a click before the start), P on Q.
+    const claims = ["T", "P", "Q"].map((id) => ({ id, addedAt: at("2026-11-30"), target: id === "T", found: false }));
+    const edges = [edge("P", "T"), edge("Q", "P")];
+    const click = { claimId: "P", type: "checked_correct" as const, confidence: 4 as const, createdAt: at("2026-11-30", 13), cardKind: "measure", written: false, goalId: "g" };
+    const input = (evidence: BurndownInput["evidence"], now: string) => base({ claims, edges, evidence: [click, ...evidence], now, goalId: "g", measureFrom: null });
+    const start = burndown(input([], at("2026-12-01", 10)));
+    // Only T is left: P is placed (not taught), Q is under it.
+    expect(start.startCount).toBe(1);
+    // The target's probe missed earlier (before the start): no change. Then the ladder probes P and it misses.
+    const probeMiss = { claimId: "P", type: "checked_wrong" as const, confidence: 4 as const, createdAt: at("2026-12-03", 10), cardKind: "probe", written: true, goalId: "g" };
+    const after = burndown(input([probeMiss], at("2026-12-03", 11)));
+    expect(after.left).toBe(3);
+    // P and Q come back as found work: the target line steps up with them, so you're not behind.
+    expect(after.ahead!).toBeGreaterThan(-0.5);
+    // A pass on P instead makes it known: it was never on the pile, so no "ahead" credit either.
+    const probePass = { ...probeMiss, type: "checked_correct" as const };
+    const passed = burndown(input([probePass], at("2026-12-03", 11)));
+    expect(passed.left).toBe(1);
+    expect(passed.ahead!).toBeLessThan(0.5);
+  });
+
+  it("reaches a goal's target only through a written answer", () => {
+    const claims = [{ id: "T", addedAt: at("2026-11-30"), target: true, found: false }];
+    const picked = { claimId: "T", type: "checked_correct" as const, confidence: 5 as const, createdAt: at("2026-12-02"), cardKind: "check", written: false };
+    expect(burndown(base({ claims, evidence: [picked] })).left).toBe(1);
+    expect(burndown(base({ claims, evidence: [{ ...picked, written: true }] })).left).toBe(0);
   });
 });

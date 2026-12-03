@@ -54,6 +54,8 @@ function toEvidence(r: Row): Evidence {
     confidence: r.confidence == null ? null : (Number(r.confidence) as Confidence),
     chatId: strOrNull(r.chat_id),
     goalId: strOrNull(r.goal_id),
+    cardKind: strOrNull(r.card_kind),
+    written: r.written == null ? null : Number(r.written) === 1,
     note: strOrNull(r.note),
     createdAt: str(r.created_at),
   };
@@ -125,6 +127,7 @@ export interface GoalClaimRow {
   proposedFor: string | null;
   depth: number;
   pending: boolean;
+  createdAt: string;
 }
 
 export class Repo {
@@ -321,16 +324,19 @@ export class Repo {
     chatId: string | null;
     goalId: string | null;
     cardKind?: string | null;
+    /** Answered in their own words (true) or picked from choices (false); null when there was no answer to read. */
+    written?: boolean | null;
     note: string | null;
     jobId: string | null;
   }): void {
     const now = nowIso();
+    const written = input.written == null ? null : input.written ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO evidence (id, claim_id, type, confidence, chat_id, goal_id, card_kind, note, job_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO evidence (id, claim_id, type, confidence, chat_id, goal_id, card_kind, written, note, job_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(newId(), input.claimId, input.type, input.confidence, input.chatId, input.goalId, input.cardKind ?? null, input.note, input.jobId, now, now);
+      .run(newId(), input.claimId, input.type, input.confidence, input.chatId, input.goalId, input.cardKind ?? null, written, input.note, input.jobId, now, now);
   }
 
   /**
@@ -399,14 +405,6 @@ export class Repo {
         )
         .get(goalId, claimId) as { n: number }
     ).n;
-  }
-
-  /** Claims with measure evidence in this goal. */
-  measuredSet(goalId: string): Set<string> {
-    const rows = this.db
-      .prepare("SELECT DISTINCT claim_id FROM evidence WHERE goal_id = ? AND type <> 'taught' AND revoked_at IS NULL")
-      .all(goalId) as Row[];
-    return new Set(rows.map((r) => str(r.claim_id)));
   }
 
   /** For the UI pass no jobId (pending rows show as "pending"); jobs pass their own id. */
@@ -527,11 +525,13 @@ export class Repo {
       const rows = this.db
         .prepare(
           `SELECT c.id,
-                  EXISTS (SELECT 1 FROM evidence v WHERE v.claim_id = c.id AND v.job_id IS NULL AND v.revoked_at IS NULL AND v.type <> 'taught') AS graded
+                  EXISTS (SELECT 1 FROM evidence v WHERE v.claim_id = c.id AND v.job_id IS NULL AND v.revoked_at IS NULL AND v.type <> 'taught'
+                          AND (v.card_kind IS NULL OR v.card_kind <> 'measure')) AS graded
            FROM claims c
            WHERE c.job_id IS NULL
              AND NOT EXISTS (SELECT 1 FROM schedule s WHERE s.claim_id = c.id)
              AND EXISTS (SELECT 1 FROM evidence e WHERE e.claim_id = c.id AND e.job_id IS NULL AND e.revoked_at IS NULL
+                         AND (e.card_kind IS NULL OR e.card_kind <> 'measure')
                          AND e.type IN ('taught', 'explained_back', 'checked_correct', 'recalled', 'self_reported'))
            ORDER BY c.created_at, c.id`,
         )
@@ -592,7 +592,7 @@ export class Repo {
       this.db.prepare("DELETE FROM goal_claims WHERE goal_id = ?").run(goalId);
       this.db.prepare("DELETE FROM goal_log WHERE goal_id = ?").run(goalId);
       // Only claims with nothing else riding on them: drafted by this chat alone, in no other goal, never imported,
-      // not scheduled, not linked to anything outside this draft, and with no evidence but misses measured here.
+      // not scheduled, not linked to anything outside this draft, and with no evidence but clicks and misses here.
       // Anything the learner showed they know (a right answer, "I know this") stays in their graph.
       const draft = new Set(ids);
       const own = this.db.prepare(
@@ -602,7 +602,7 @@ export class Repo {
            AND NOT EXISTS (SELECT 1 FROM goal_claims g WHERE g.claim_id = c.id)
            AND NOT EXISTS (SELECT 1 FROM schedule s WHERE s.claim_id = c.id)
            AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.claim_id = c.id AND e.job_id IS NULL AND e.revoked_at IS NULL
-                           AND NOT (e.goal_id = ? AND e.type = 'checked_wrong'))`,
+                           AND NOT (e.goal_id = ? AND (e.type = 'checked_wrong' OR e.card_kind = 'measure')))`,
       );
       const links = this.db.prepare("SELECT premise_id AS p, claim_id AS c FROM edges WHERE premise_id = ? OR claim_id = ?");
       const edgesOf = (id: string) => links.all(id, id) as { p: string; c: string }[];
@@ -649,6 +649,7 @@ export class Repo {
       proposedFor: strOrNull(r.proposed_for),
       depth: Number(r.depth),
       pending: r.job_id !== null,
+      createdAt: str(r.created_at),
     }));
   }
 
@@ -676,12 +677,13 @@ export class Repo {
       .run(newId(), goalId, claimId, change, jobId, now, now);
   }
 
-  /** `jobId`: undefined = all rows; null = committed only; string = committed plus that job's. */
-  parkedSet(goalId: string, jobId?: string | null): Set<string> {
+  /** `jobId`: undefined = all rows; null = committed only; string = committed plus that job's. `asOf`: as it stood then. */
+  parkedSet(goalId: string, jobId?: string | null, asOf?: string): Set<string> {
     const [scope, args] = scopeSql("job_id", jobId);
+    const when = asOf ? " AND created_at <= ?" : "";
     const rows = this.db
-      .prepare(`SELECT claim_id, change FROM goal_log WHERE goal_id = ? AND change IN ('parked','unparked')${scope} ORDER BY created_at, id`)
-      .all(goalId, ...args) as Row[];
+      .prepare(`SELECT claim_id, change FROM goal_log WHERE goal_id = ? AND change IN ('parked','unparked')${scope}${when} ORDER BY created_at, id`)
+      .all(goalId, ...args, ...(asOf ? [asOf] : [])) as Row[];
     const parked = new Set<string>();
     for (const r of rows) {
       if (r.change === "parked") parked.add(str(r.claim_id));
@@ -787,16 +789,6 @@ export class Repo {
       .run(...(kind ? [chatId, kind] : [chatId]));
   }
 
-  /** Claims on measure cards graded right since `since`, in one pass (the progress label asks about several). */
-  rightMeasureClaims(chatId: string, since: string | null): Set<string> {
-    const out = new Set<string>();
-    for (const m of this.messages(chatId)) {
-      if (since && m.createdAt < since) continue;
-      for (const p of m.parts) if (p.type === "card" && p.card.kind === "measure" && p.card.verdict === "correct") for (const id of p.card.claimIds) out.add(id);
-    }
-    return out;
-  }
-
   /**
    * The input to retry, if any. A learning step (non-chat job) counts when its
    * latest run failed or was stopped. Otherwise, the newest failed side question
@@ -878,24 +870,27 @@ export class Repo {
     return r ? toChat(r) : null;
   }
 
-  /** Cards of one kind in a chat (since `since`, an ISO time, if given), including a job's pending ones. */
+  /** Cards of one kind in a chat (after `since`, an ISO time, if given), including a job's pending ones. */
   countCards(chatId: string, kind: Card["kind"], since: string | null = null): number {
-    let n = 0;
-    for (const m of this.messages(chatId)) {
-      if (since && m.createdAt < since) continue;
-      for (const p of m.parts) if (p.type === "card" && p.card.kind === kind) n++;
-    }
-    return n;
+    return this.cards(chatId, kind, since).length;
   }
 
-  /** Measure cards graded right that covered this claim, since `since` (a confirmation is the second). */
-  rightMeasureCards(chatId: string, claimId: string, since: string | null = null): number {
-    let n = 0;
+  /** Cards of one kind in a chat, oldest first (after `since`, if given), including a job's pending ones. */
+  cards(chatId: string, kind: Card["kind"], since: string | null = null): Card[] {
+    const out: Card[] = [];
     for (const m of this.messages(chatId)) {
-      if (since && m.createdAt < since) continue;
-      for (const p of m.parts) if (p.type === "card" && p.card.kind === "measure" && p.card.verdict === "correct" && p.card.claimIds.includes(claimId)) n++;
+      if (since && m.createdAt <= since) continue;
+      for (const p of m.parts) if (p.type === "card" && p.card.kind === kind) out.push(p.card);
     }
-    return n;
+    return out;
+  }
+
+  /** When a finished goal was reached: its latest "Goal reached" notice. */
+  goalReachedAt(chatId: string): string | null {
+    const row = this.db
+      .prepare("SELECT created_at FROM messages WHERE chat_id = ? AND role = 'system' AND parts LIKE '%Goal reached%' ORDER BY created_at DESC LIMIT 1")
+      .get(chatId) as { created_at: string } | undefined;
+    return row?.created_at ?? null;
   }
 
 

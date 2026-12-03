@@ -47,14 +47,14 @@ export const ToolInputs = {
       .max(120),
   },
   ask: {
-    kind: CardKind.describe("measure: Measure question. predict / check: Teach cycle. problem: Practice."),
+    kind: CardKind.describe("measure: a \"Where you are\" click. probe: a written question to settle what they hold, asked when Lati says so. predict / check: Teach cycle. problem: Practice."),
     question: z.string().trim().min(3).max(8_000).describe("Markdown; LaTeX for math."),
     choices: z
       .array(z.string().trim().min(1).max(500))
       .min(2)
       .max(6)
       .optional()
-      .describe("Multiple-choice options. Measure: required, three or four. Elsewhere: omit for a free answer."),
+      .describe("Multiple-choice options. Measure: required, three or four. Probe, and any check on a goal's target: not allowed. Elsewhere: omit for a free answer."),
     claimIds: z.array(z.string().min(1)).min(1).max(8).describe("Every claim this question is about."),
     modelSolution: z
       .string()
@@ -62,11 +62,11 @@ export const ToolInputs = {
       .min(1)
       .max(8_000)
       .optional()
-      .describe("The answer you'd accept and why (problem: your worked solution). Required for measure and problem cards. Hidden until graded."),
+      .describe("The answer you'd accept and why (problem: your worked solution). Required for measure, probe and problem cards. Hidden until graded."),
   },
   grade: {
     cardId: z.string().min(1),
-    verdict: Verdict.optional().describe("measure / check: the verdict on the answer."),
+    verdict: Verdict.optional().describe("measure / probe / check: the verdict on the answer."),
     results: z
       .array(z.object({ claimId: z.string().min(1), verdict: Verdict }))
       .min(1)
@@ -105,9 +105,9 @@ export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
 
 /** Which card kinds a job may create. */
 export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {
-  draft: ["measure"],
-  measure: ["measure"],
-  teach: ["predict", "check"],
+  draft: ["measure", "probe"],
+  measure: ["measure", "probe"],
+  teach: ["predict", "check", "probe"],
   practice: ["problem"],
   chat: [],
 };

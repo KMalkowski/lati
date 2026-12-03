@@ -27,7 +27,7 @@ import {
   ToolInputs,
   chatJob,
   choiceKey,
-  claimsToMeasure,
+  bracket,
   decideAfterCheck,
   depthsFromTargets,
   draftJob,
@@ -54,6 +54,7 @@ import {
 } from "@lati/learning-core";
 import type { ProviderAdapter, ProviderEvent, ToolResult, TurnTool } from "@lati/providers";
 import { newId, nowIso, transaction } from "./db.ts";
+import { deriveGoal, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
 import type { Prompts } from "./prompts.ts";
 import { LoopError, type Repo } from "./repo.ts";
 
@@ -97,12 +98,12 @@ interface JobCtx {
   goalReached: boolean;
   requirePropose: boolean;
   draftSubmitted: boolean;
-  /** Measure: a big idea picked right with no reason, to confirm with one more question before skipping under it. */
-  confirmClaim: string | null;
   /** Teach: the claim being taught. Written to the goal only when the job commits. */
   currentClaimId: string | null;
+  /** Teach: what this step is: a written probe (no teaching first) or the predict → explain → check cycle. */
+  stepKind: "probe" | "teach";
   /** Card verdicts, applied when the job commits so a failed job leaves cards ungraded. */
-  cardUpdates: Map<string, { verdict: Card["verdict"]; feedback: string | null; unconfirmed?: boolean }>;
+  cardUpdates: Map<string, { verdict: Card["verdict"]; feedback: string | null }>;
   /** Characters of tutor text since the last grade: a check needs teaching (or repair) above it. */
   textSinceGrade: number;
   lastDeltaAt: number;
@@ -272,17 +273,23 @@ export class Engine {
       throw new Error("Pick how sure you are.");
     }
     const goalId = this.repo.chat(chatId)?.goalId ?? null;
-    // "I don't know" while measuring is graded by code at once: nothing to read, so no tutor turn just to grade it.
-    if (card.kind === "measure" && answer.dontKnow && goalId) {
+    // A written answer is required on a goal's target: a pick alone can't settle it (cards from before this rule).
+    if ((card.kind === "check" || card.kind === "probe") && goalId && !answer.dontKnow && !answer.text.trim() && this.isTarget(goalId, card.claimIds[0]!)) {
+      throw new Error("Answer this one in your own words.");
+    }
+    // "I don't know" on a click or a written probe is settled by code at once: nothing to read, so no tutor turn just
+    // to grade it.
+    if ((card.kind === "measure" || card.kind === "probe") && answer.dontKnow && goalId) {
+      const stage = this.repo.goal(goalId)?.stage;
       transaction(this.repo.db, () => {
         this.repo.updateCard(chatId, cardId, (c) => ({ ...c, answer, verdict: "wrong", feedback: null }));
         for (const claimId of card.claimIds) {
-          this.repo.insertEvidence({ claimId, type: "checked_wrong", confidence: null, chatId, goalId, cardKind: "measure", note: "I don't know", jobId: null });
+          this.repo.insertEvidence({ claimId, type: "checked_wrong", confidence: null, chatId, goalId, cardKind: card.kind, written: null, note: "I don't know", jobId: null });
         }
-        const after = this.measureState(goalId, null);
-        if (after.toMeasure.length === 0) {
-          this.finishMeasuring(goalId, chatId, after.asked >= MAX_MEASURE_QUESTIONS ? "That's enough questions. Your plan is ready; anything not asked about is on it to learn." : "Measuring is done. Your plan is ready.");
-        } else this.enqueue(chatId, { type: "next" });
+        if (stage === "measure") {
+          if (this.plan(goalId, null).done) this.finishMeasuring(goalId, chatId);
+          else this.enqueue(chatId, { type: "next" });
+        } else this.enqueue(chatId, { type: "continue" });
       });
       this.deps.emit({ type: "graph.changed" });
       this.deps.emit({ type: "chats.changed" });
@@ -322,21 +329,50 @@ export class Engine {
     this.deps.emit({ type: "chat.changed", chatId });
   }
 
-  /** Measuring ends (all measured, the question budget spent, or skipped): the plan is next. */
-  private finishMeasuring(goalId: string, chatId: string, text: string): void {
+  /**
+   * Measuring ends (nothing left open, the question budget spent, or skipped): the plan is next. If every target was
+   * settled in writing along the way, the goal is reached right here.
+   */
+  private finishMeasuring(goalId: string, chatId: string, text?: string): void {
+    const d = deriveGoal(this.repo, goalId, null)!;
+    if (goalDone(d.states)) {
+      this.repo.updateGoal(goalId, { stage: "done", currentClaimId: null });
+      this.repo.insertMessage(chatId, "system", [{ type: "notice", tone: "progress", text: "Goal reached." }]);
+      return;
+    }
+    // Out of questions with ideas still unasked (not merely done on the last click).
+    const spent = measurePlan(this.repo, d).asked >= MAX_MEASURE_QUESTIONS && bracket(d.states, d.edges).unresolved.size > 0;
     this.repo.updateGoal(goalId, { stage: "plan" });
-    this.repo.insertMessage(chatId, "system", [{ type: "notice", tone: "progress", text, action: "show-plan" }]);
+    this.repo.insertMessage(chatId, "system", [
+      {
+        type: "notice",
+        tone: "progress",
+        text: text ?? (spent ? "That's enough questions. Your plan is ready; anything not asked about is on it to learn." : "Measuring is done. Your plan is ready."),
+        action: "show-plan",
+      },
+    ]);
   }
 
-  /**
-   * What's left to measure within the question budget: claimsToMeasure until MAX_MEASURE_QUESTIONS have been asked,
-   * then nothing (what's unmeasured counts as to learn; Teach checks it anyway).
-   */
-  private measureState(goalId: string, jobId: string | null): { asked: number; toMeasure: string[] } {
-    const goal = this.repo.goal(goalId);
-    const asked = goal ? this.repo.countCards(goal.chatId, "measure", goal.measureFrom) : 0;
-    const { states, edges } = this.goalState(goalId, jobId);
-    return { asked, toMeasure: asked >= MAX_MEASURE_QUESTIONS ? [] : claimsToMeasure(states, edges) };
+  /** What "Where you are" asks next (`jobId`: see goalState). */
+  private plan(goalId: string, jobId: string | null): MeasurePlan {
+    return measurePlan(this.repo, deriveGoal(this.repo, goalId, jobId)!);
+  }
+
+  /** The measuring instruction: the one card Lati wants next, or that measuring is complete. */
+  private measureNext(goalId: string, jobId: string | null, lines: Map<string, ClaimLine>): string {
+    const plan = this.plan(goalId, jobId);
+    if (plan.probe) {
+      const line = lines.get(plan.probe)!;
+      return `Their answers so far show they can likely reach this goal target. Ask its written probe now: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", claimIds ["${plan.probe}"], no choices, with a modelSolution). Don't name the idea or hint at it.\n${formatClaims([line])}`;
+    }
+    if (plan.next) {
+      return `Ask the next "Where you are" question about this claim alone (ask, kind "measure", claimIds ["${plan.next.claimId}"]):\n${formatClaims([lines.get(plan.next.claimId)!])}`;
+    }
+    return "Measuring is complete. Don't ask anything, and don't describe what comes next: Lati takes it from here.";
+  }
+
+  private isTarget(goalId: string, claimId: string): boolean {
+    return this.repo.goalClaims(goalId).some((r) => r.claimId === claimId && r.role === "target");
   }
 
   /** "New to this": skip the remaining questions; what's unmeasured counts as to learn. */
@@ -347,7 +383,9 @@ export class Engine {
     this.supersede(goal.chatId);
     transaction(this.repo.db, () => {
       const open = this.repo.openCard(goal.chatId);
-      if (open?.kind === "measure") this.repo.removeCard(goal.chatId, open.id);
+      if (open?.kind === "measure" || open?.kind === "probe") this.repo.removeCard(goal.chatId, open.id);
+      // From the basics: what this measuring placed stops counting, so teaching starts at the bottom.
+      this.repo.setGoalMeasureFrom(goal.id, nowIso());
       this.finishMeasuring(goal.id, goal.chatId, "Skipped the questions: your plan starts from the basics. Mark anything you already know.");
     });
     this.deps.emit({ type: "chats.changed" });
@@ -362,7 +400,7 @@ export class Engine {
     this.supersede(goal.chatId);
     transaction(this.repo.db, () => {
       const open = this.repo.openCard(goal.chatId);
-      if (open?.kind === "measure") this.repo.removeCard(goal.chatId, open.id);
+      if (open?.kind === "measure" || open?.kind === "probe") this.repo.removeCard(goal.chatId, open.id);
       this.repo.clearGoalDraft(goal.id, goal.chatId);
       this.repo.updateGoal(goal.id, { stage: "draft", currentClaimId: null });
       // The question budget starts over for the new scope.
@@ -406,35 +444,55 @@ export class Engine {
       return new Set(planOrder(states, edges));
     })() : null;
     const offPath = (ids: readonly string[]) => order !== null && !ids.some((id) => order.has(id));
+    // A ladder probe's claim is placed, so it's never on the plan: it stays while it's still the step.
+    const retainedLadder = !!goalId && !!current && this.isProbeStep(goalId, current, null);
     let retired = false;
-    if (open && (open.kind === "check" || open.kind === "predict") && (open.claimIds.includes(claimId) || offPath(open.claimIds))) {
+    if (open && (open.kind === "check" || open.kind === "predict" || open.kind === "probe") && (open.claimIds.includes(claimId) || this.isStaleCard(chatId, open))) {
       this.repo.removeCard(chatId, open.id);
       retired = true;
     }
-    const currentGone = current !== null && current !== undefined && (current === claimId || offPath([current]));
+    const currentGone = current !== null && current !== undefined && (current === claimId || (offPath([current]) && !retainedLadder));
     if ((retired || currentGone) && !this.rt(chatId).running) this.enqueue(chatId, { type: "continue" });
   }
 
-  /** A Teach card whose claim was set aside or marked known after it was asked. */
+  /**
+   * A card that can't be answered usefully any more: a Teach card whose claim was set aside or marked known (or left
+   * the path), a measuring card after measuring ended, or a card from before clicks only placed ideas (a click on a
+   * target or on several claims at once, a choice check on a target).
+   */
   private isStaleCard(chatId: string, card: Card): boolean {
-    // A measure question left open after measuring ended (skipped, or the scope changed) can't be answered usefully.
-    if (card.kind === "measure") {
-      const goalId = this.repo.chat(chatId)?.goalId;
-      return card.answer === null && !!goalId && this.repo.goal(goalId)?.stage !== "measure";
-    }
-    if (card.kind !== "check" && card.kind !== "predict") return false;
     const goalId = this.repo.chat(chatId)?.goalId;
-    if (!goalId) return false;
+    if (!goalId || card.kind === "problem") return false;
     const goal = this.repo.goal(goalId);
+    if (card.answer === null && this.isLegacyCard(goalId, card)) return true;
+    if (card.kind === "measure") {
+      if (card.answer !== null || card.verdict !== null) return false;
+      if (goal?.stage !== "measure") return true;
+      // Still the search's question: its claim still open, and no target probe due before it.
+      const d = deriveGoal(this.repo, goalId, null)!;
+      return measurePlan(this.repo, d).probe !== null || !bracket(d.states, d.edges).unresolved.has(card.claimIds[0]!);
+    }
+    if (card.kind === "probe" && goal?.stage === "measure") {
+      return card.answer === null && this.plan(goalId, null).probe !== card.claimIds[0];
+    }
     if (goal && goal.stage !== "teach") return true;
     const parked = this.repo.parkedSet(goalId, null);
-    const known = card.answer === null ? this.repo.knownSet(card.claimIds, null) : new Set<string>();
+    const d = deriveGoal(this.repo, goalId, null)!;
+    const known = new Set(card.answer === null ? d.states.filter((s) => s.known).map((s) => s.claimId) : []);
     if (card.claimIds.some((id) => parked.has(id) || known.has(id))) return true;
-    // An unanswered card about an idea that has left the path (its dependent known or set aside) is stale too.
+    // An unanswered card about an idea that has left the path (its dependent known or set aside) is stale too. A
+    // probe is valid only while it's the step now (a ladder probe's placed claim isn't on the plan at all).
     if (card.answer !== null) return false;
-    const { states, edges } = this.goalState(goalId, null);
-    const onPath = new Set(planOrder(states, edges));
+    if (card.kind === "probe") return !this.isProbeStep(goalId, card.claimIds[0]!, null);
+    const onPath = new Set(planOrder(d.states, d.edges));
     return !card.claimIds.some((id) => onPath.has(id));
+  }
+
+  /** Cards from before the rules changed that the new rules can't grade: answered by Continue, not by a grade. */
+  private isLegacyCard(goalId: string, card: Card): boolean {
+    if (card.kind === "measure") return card.claimIds.length !== 1 || card.claimIds.some((id) => this.isTarget(goalId, id));
+    if (card.kind === "check") return !!card.choices && card.claimIds.some((id) => this.isTarget(goalId, id));
+    return false;
   }
 
   /** For the renderer: the one card the learner may answer now (server-side rules). */
@@ -547,6 +605,7 @@ export class Engine {
    * with one click); inputs that were still waiting in a queue run in order.
    */
   recover(): void {
+    this.reopenClickClosedGoals();
     for (const { jobId, chatId, retired } of this.repo.discardInterruptedJobs()) {
       if (!this.repo.chat(chatId)) continue;
       this.stripJobCards(chatId, jobId);
@@ -562,6 +621,37 @@ export class Engine {
       this.rt(chatId).queue.push({ input: input as JobInput, jobId });
     }
     for (const [chatId, rt] of this.runtimes) if (!rt.running && rt.queue.length > 0) void this.drain(chatId);
+  }
+
+  /**
+   * Goals finished before clicks stopped counting as known, whose targets were never reached in writing (or by "I know
+   * this") at the time: they go back to "Where you are", from scratch. Goals finished properly stay done, even if
+   * Practice later shows something slipping. Idempotent: a reopened goal isn't done.
+   */
+  private reopenClickClosedGoals(): void {
+    for (const goalId of this.repo.goalIds()) {
+      const goal = this.repo.goal(goalId);
+      if (!goal || goal.stage !== "done" || !this.repo.chat(goal.chatId)) continue;
+      const at = this.repo.goalReachedAt(goal.chatId) ?? goal.updatedAt;
+      const targets = this.repo.goalClaims(goalId).filter((r) => r.role === "target").map((r) => r.claimId);
+      if (targets.length === 0) continue;
+      const parked = this.repo.parkedSet(goalId, null, at);
+      // As things stood when it was reached (an "I know this" undone later still counted then).
+      const history = this.repo.evidenceHistory(targets).filter((e) => e.createdAt <= at && !(e.revokedAt && e.revokedAt <= at));
+      // Closed on clicks alone: a target not known once clicks are ignored. A goal closed by a choice check after
+      // teaching (the normal loop then) stays done.
+      const reached = (id: string) => parked.has(id) || isKnown(history.filter((e) => e.claimId === id));
+      if (targets.every(reached)) continue;
+      // Reopened quietly: the learner picks it up (Continue) when they come back to it, not every reopened goal at once.
+      transaction(this.repo.db, () => {
+        this.repo.updateGoal(goalId, { stage: "measure", startDate: null, currentClaimId: null });
+        this.repo.setGoalMeasureFrom(goalId, nowIso());
+        this.repo.setProviderSession(goal.chatId, null);
+        this.repo.insertMessage(goal.chatId, "system", [
+          { type: "notice", tone: "info", text: "This goal was closed on quick answers alone, so it's open again. Continue to find where you are." },
+        ]);
+      });
+    }
   }
 
   // ─── Queue ─────────────────────────────────────────────────────────────
@@ -638,6 +728,14 @@ export class Engine {
     if (input.type === "answer") {
       answered = this.repo.findCard(chatId, input.cardId)?.card ?? null;
       if (!answered?.answer) return skip();
+      // An answer to a card from before the rules changed (say, a click on a target) can't be graded now: it's set
+      // aside and the step carries on under the new rules.
+      if (chat.goalId && answered.verdict === null && this.isLegacyCard(chat.goalId, answered)) {
+        this.repo.removeCard(chatId, answered.id);
+        skip();
+        this.enqueue(chatId, { type: "continue" });
+        return;
+      }
     }
     // A stale Teach card left open (its claim was set aside or marked known) is retired.
     const stale = this.repo.openCard(chatId);
@@ -669,8 +767,8 @@ export class Engine {
       goalReached: false,
       requirePropose: false,
       draftSubmitted: false,
-      confirmClaim: null,
-      currentClaimId: kind === "teach" && chat.goalId ? this.currentTeachClaim(chat.goalId) : null,
+      currentClaimId: null,
+      stepKind: "teach",
       cardUpdates: new Map(),
       textSinceGrade: 0,
       lastDeltaAt: 0,
@@ -679,6 +777,12 @@ export class Engine {
       messageId: null,
       parts: [],
     };
+
+    if (kind === "teach" && chat.goalId) {
+      const step = this.currentTeachStep(chat.goalId, answered);
+      ctx.currentClaimId = step?.claimId ?? null;
+      ctx.stepKind = step?.kind ?? "teach";
+    }
 
     let failure: { class: FailureClass; message: string } | null = null;
     try {
@@ -762,8 +866,8 @@ export class Engine {
   private finishIfNoWork(chat: Chat, kind: JobKind): boolean {
     if (!chat.goalId || (kind !== "measure" && kind !== "teach")) return false;
     const { states, edges } = this.goalState(chat.goalId, null);
-    if (kind === "measure" && this.measureState(chat.goalId, null).toMeasure.length === 0) {
-      this.finishMeasuring(chat.goalId, chat.id, "Measuring is done. Your plan is ready.");
+    if (kind === "measure" && this.plan(chat.goalId, null).done) {
+      this.finishMeasuring(chat.goalId, chat.id);
       this.deps.emit({ type: "chats.changed" });
       this.deps.emit({ type: "chat.changed", chatId: chat.id });
       return true;
@@ -825,7 +929,10 @@ export class Engine {
         break;
       case "teach":
         if (ctx.requirePropose && !ctx.called.has("propose_premise")) missing.push("propose_premise");
-        if (ctx.answered?.kind === "predict" && ctx.askedCard && ctx.askedKind !== "check" && !ctx.goalReached) missing.push("ask (a check)");
+        // After a prediction the turn ends on a check, unless the step moved on (its claim was retired meanwhile).
+        if (ctx.answered?.kind === "predict" && ctx.askedCard && ctx.askedKind !== "check" && !ctx.goalReached && ctx.currentClaimId === ctx.answered.claimIds[0]) {
+          missing.push("ask (a check)");
+        }
         if (!ctx.goalReached && !ctx.askedCard) missing.push("ask");
         break;
       case "practice":
@@ -1014,60 +1121,143 @@ export class Engine {
   // ─── Job text ──────────────────────────────────────────────────────────
 
   /** `jobId`: undefined = everything; null = committed only; string = committed plus that job's writes. */
-  private goalState(goalId: string, jobId?: string | null): { states: GoalClaimState[]; lines: Map<string, ClaimLine>; edges: { premiseId: string; claimId: string }[] } {
-    const rows = this.repo.goalClaims(goalId);
-    const ids = rows.map((r) => r.claimId);
-    const claims = this.repo.claims(ids);
-    const known = this.repo.knownSet(ids, jobId);
-    const parked = this.repo.parkedSet(goalId, jobId);
-    const measured = this.repo.measuredSet(goalId);
-    const idSet = new Set(ids);
-    const edges = this.repo.allEdges(jobId).filter((e) => idSet.has(e.premiseId) && idSet.has(e.claimId));
-    const roles = new Map(rows.map((r) => [r.claimId, r.role]));
-    const states: GoalClaimState[] = ids.map((id) => ({
-      claimId: id,
-      target: roles.get(id) === "target",
-      parked: parked.has(id),
-      known: known.has(id),
-      measured: measured.has(id) || known.has(id),
-    }));
+  private goalState(goalId: string, jobId?: string | null): { states: GoalClaimState[]; lines: Map<string, ClaimLine>; edges: { premiseId: string; claimId: string }[]; d: DerivedGoal } {
+    const d = deriveGoal(this.repo, goalId, jobId)!;
+    const claims = this.repo.claims(d.ids);
+    const byId = new Map(d.states.map((s) => [s.claimId, s]));
+    const b = bracket(d.states, d.edges);
+    const tag = (id: string): string | undefined => {
+      const s = byId.get(id)!;
+      if (s.known || s.parked) return undefined;
+      if (s.placed) return "placed: rely on it, don't teach it";
+      if (b.covered.has(id)) return "under a placed idea";
+      if (s.missed) return "missed";
+      if (b.above.has(id)) return "past their edge";
+      if (s.target) return undefined;
+      return d.goal.stage === "measure" ? undefined : "not asked";
+    };
     const lines = new Map<string, ClaimLine>(
-      claims.map((c) => [
-        c.id,
-        {
-          id: c.id,
-          name: c.name,
-          statement: c.statement,
-          status: known.has(c.id) ? "known" : parked.has(c.id) ? "parked" : "unknown",
-          target: roles.get(c.id) === "target",
-          premiseIds: edges.filter((e) => e.claimId === c.id).map((e) => e.premiseId),
-        },
-      ]),
+      claims.map((c) => {
+        const s = byId.get(c.id)!;
+        return [
+          c.id,
+          {
+            id: c.id,
+            name: c.name,
+            statement: c.statement,
+            status: s.known ? "known" : s.parked ? "parked" : "unknown",
+            target: s.target,
+            tag: tag(c.id),
+            premiseIds: d.edges.filter((e) => e.claimId === c.id).map((e) => e.premiseId),
+          },
+        ];
+      }),
     );
-    return { states, lines, edges };
+    return { states: d.states, lines, edges: d.edges, d };
   }
 
   /**
-   * The claim to teach next after `after`: a proposed premise hands back to the
-   * claim it was proposed for (the spec's "then check the original claim
-   * again"); otherwise the first claim in plan order.
+   * The next Teach step, worked out from evidence alone (so a retry or a restart lands on the same one). Within the
+   * first unsettled target's branch:
+   * 1. a proposed premise hands back to the claim it was proposed for;
+   * 2. a claim whose rechecks are used up first gets its placed direct parts probed in writing (the learner only
+   *    clicked through them), before a new premise is proposed;
+   * 3. otherwise the first claim in plan order (premises first): probed in writing if it was never asked about and
+   *    its target's written probe in Measure showed competence, else taught.
    */
-  private nextTeachClaim(goalId: string, jobId: string | null, after: string | null): string | null {
-    const { states, edges } = this.goalState(goalId, jobId);
+  private nextTeachStep(goalId: string, jobId: string | null, after: string | null): { kind: "probe" | "teach"; claimId: string } | null {
+    const { states, edges, d } = this.goalState(goalId, jobId);
     const order = planOrder(states, edges);
+    const byId = new Map(states.map((s) => [s.claimId, s]));
+    const active = d.targets.find((t) => !byId.get(t)!.known && !byId.get(t)!.parked);
+    const branch = active ? this.branch(d, active) : new Set<string>();
+    const inBranch = order.filter((id) => branch.has(id));
+    const branchOrder = inBranch.length > 0 ? inBranch : order;
     if (after) {
       const proposedFor = this.repo.goalClaims(goalId).find((r) => r.claimId === after)?.proposedFor;
-      if (proposedFor && order.includes(proposedFor)) return proposedFor;
+      if (proposedFor && order.includes(proposedFor)) return { kind: "teach", claimId: proposedFor };
     }
-    return order[0] ?? null;
+    const first = branchOrder[0];
+    if (!first) return null;
+    const ladder = this.ladderProbes(goalId, first, d);
+    if (ladder.length > 0) return { kind: "probe", claimId: ladder[0]! };
+    return { kind: this.probesFirst(first, active ?? null, d) ? "probe" : "teach", claimId: first };
   }
 
-  /** At the start of a Teach job: keep the committed current claim while it still needs teaching. */
-  private currentTeachClaim(goalId: string): string | null {
-    const current = this.repo.goal(goalId)?.currentClaimId ?? null;
-    const { states, edges } = this.goalState(goalId, null);
-    if (current && planOrder(states, edges).includes(current)) return current;
-    return this.nextTeachClaim(goalId, null, current);
+  /**
+   * The ladder: `claimId` has used up its rechecks, so the parts directly under it that the learner only clicked
+   * through (still placed) get a written probe, before any missing premise is proposed. Highest first (nearest the
+   * target), then in draft order.
+   */
+  private ladderProbes(goalId: string, claimId: string, d: DerivedGoal): string[] {
+    if (!this.rechecksUsed(goalId, claimId, d)) return [];
+    const placed = new Set(d.states.filter((s) => s.placed).map((s) => s.claimId));
+    const rows = this.repo.goalClaims(goalId);
+    const rank = new Map(rows.map((r, i) => [r.claimId, r.depth * rows.length + i]));
+    return d.edges
+      .filter((e) => e.claimId === claimId && placed.has(e.premiseId))
+      .map((e) => e.premiseId)
+      .toSorted((a, b) => rank.get(a)! - rank.get(b)!);
+  }
+
+  /** A Teach probe is valid only while it's the step right now (worked out afresh, as for a new job). */
+  private isProbeStep(goalId: string, claimId: string, jobId: string | null): boolean {
+    const step = this.nextTeachStep(goalId, jobId, null);
+    return step?.kind === "probe" && step.claimId === claimId;
+  }
+
+  /** The claim's rechecks are used up: Lati would ask for a missing premise next. */
+  private rechecksUsed(goalId: string, claimId: string, d: DerivedGoal): boolean {
+    const latest = d.evidence.get(claimId)?.at(-1);
+    return this.repo.checkAttempts(goalId, claimId) > MAX_RECHECKS && !!latest && latest.cardKind === "check" && !isKnown([latest]);
+  }
+
+  /**
+   * An idea Measure never reached opens with a written probe, but only for a learner who showed competence: its
+   * target's written probe was asked in Measure, and it was already untested when teaching started (an idea that only
+   * came into reach as teaching went on is taught). Beginners and anyone who skipped never get a cold question.
+   */
+  private probesFirst(claimId: string, active: string | null, d: DerivedGoal): boolean {
+    const s = d.states.find((x) => x.claimId === claimId);
+    if (!s || s.target || s.known || (d.evidence.get(claimId)?.length ?? 0) > 0 || !d.goal.startDate) return false;
+    // The branch being worked on must be the one whose probe showed competence.
+    if (!active || !this.branch(d, active).has(claimId)) return false;
+    // Both as things stood when teaching started: a target checked in Teach since shows nothing, and an idea added
+    // since (a proposed premise) wasn't untested then.
+    const atStart = deriveGoal(this.repo, d.goal.id, null, teachingStart(this.repo, d.goal));
+    // Untested then within this branch too: an idea that was only another target's question isn't vouched for.
+    return !!atStart && atStart.probed.has(active) && this.branch(atStart, active).has(claimId) && bracket(atStart.states, atStart.edges).unresolved.has(claimId);
+  }
+
+  /**
+   * What `targetId` still needs: the claims under it, stopping at known, set-aside and placed ones (what's under a
+   * placed claim belongs to another target's branch, if any).
+   */
+  private branch(d: DerivedGoal, targetId: string): Set<string> {
+    const byId = new Map(d.states.map((s) => [s.claimId, s]));
+    const out = new Set<string>();
+    const stack = [targetId];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (out.has(id)) continue;
+      out.add(id);
+      const s = byId.get(id);
+      if (id !== targetId && (!s || s.known || s.parked || s.placed)) continue;
+      for (const e of d.edges) if (e.claimId === id) stack.push(e.premiseId);
+    }
+    return out;
+  }
+
+  /**
+   * At the start of a Teach job: an answer being handled, or an open card, keeps its claim and kind; otherwise the
+   * next step is worked out afresh.
+   */
+  private currentTeachStep(goalId: string, answered: Card | null): { kind: "probe" | "teach"; claimId: string } | null {
+    const pinned = answered ?? this.openCard(this.repo.goal(goalId)!.chatId);
+    if (pinned && (pinned.kind === "probe" || pinned.kind === "check" || pinned.kind === "predict")) {
+      return { kind: pinned.kind === "probe" ? "probe" : "teach", claimId: pinned.claimIds[0]! };
+    }
+    return this.nextTeachStep(goalId, null, this.repo.goal(goalId)?.currentClaimId ?? null);
   }
 
   /**
@@ -1111,9 +1301,8 @@ export class Engine {
         return draftJob({ goal: goal!.title, learnerMessage: input.type === "message" ? input.text : null });
       case "measure": {
         const { lines } = this.goalState(goal!.id, null);
-        const toMeasure = this.measureState(goal!.id, null).toMeasure.map((id) => lines.get(id)!);
         const skippedLast = input.type === "next";
-        return measureJob({ goal: goal!.title, claims: [...lines.values()], toMeasure, answered, skippedLast });
+        return measureJob({ goal: goal!.title, claims: [...lines.values()], answered, skippedLast, next: answered ? "" : this.measureNext(goal!.id, null, lines) });
       }
       case "teach": {
         const { lines } = this.goalState(goal!.id, null);
@@ -1122,7 +1311,7 @@ export class Engine {
         const current = lines.get(currentId)!;
         const premises = (current.premiseIds ?? []).map((id) => lines.get(id)!).filter(Boolean);
         const attempt = this.repo.checkAttempts(goal!.id, currentId) + 1;
-        return teachJob({ goal: goal!.title, current, premises, attempt, answered, note: null });
+        return teachJob({ goal: goal!.title, current, premises, attempt, answered, note: null, mode: ctx.stepKind });
       }
       case "practice": {
         const pools = this.practicePools(chat.id);
@@ -1211,7 +1400,7 @@ export class Engine {
     if (!ctx.goalId) return;
     const parked = this.repo.parkedSet(ctx.goalId, null);
     for (const [claimId, touch] of ctx.touchedClaims) {
-      if (touch.kind !== "check" && touch.kind !== "measure") continue;
+      if (touch.kind !== "check" && touch.kind !== "measure" && touch.kind !== "probe") continue;
       if (!parked.has(claimId) && !this.repo.selfReportedSet([claimId], null).has(claimId)) continue;
       this.repo.deleteJobEvidence(ctx.jobId, claimId);
       const undone = this.repo.undoJobDecisions(ctx.jobId, claimId);
@@ -1290,10 +1479,11 @@ export class Engine {
     }
     ctx.draftSubmitted = true;
     const { lines } = this.goalState(goalId, ctx.jobId);
-    const toMeasure = this.measureState(goalId, ctx.jobId).toMeasure.map((id) => lines.get(id)).filter((l) => l !== undefined);
     const saved = `Draft saved: ${ids.length} claims (${reused} reused), ${linked} links.`;
-    if (toMeasure.length === 0) return `${saved} Tell the learner what their goal rests on, in two or three sentences; they already hold what it needs.`;
-    return `${saved} Tell the learner what their goal rests on, in two or three sentences, then ask the first measure question (ask, kind "measure", following Measure's rules) about the highest of these they can plausibly reason about:\n${formatClaims(toMeasure)}`;
+    if (this.plan(goalId, ctx.jobId).done) {
+      return `${saved} In a sentence or two, say what the goal is about, without listing the ideas it rests on. Nothing needs asking first; Lati takes it from here.`;
+    }
+    return `${saved} In a sentence or two, say what the goal is about and that a few quick questions come first, without listing the ideas it rests on. Then: ${this.measureNext(goalId, ctx.jobId, lines)}`;
   }
 
   private toolAsk(ctx: JobCtx, input: ToolInput<"ask">): string {
@@ -1301,9 +1491,9 @@ export class Engine {
       throw new ToolError(`A "${input.kind}" card isn't allowed right now. Allowed: ${CARD_KINDS_BY_JOB[ctx.kind].join(", ") || "none"}.`);
     }
     if (ctx.askedCard) throw new ToolError("You already showed a card this turn. End your turn and wait for the answer.");
-    if (ctx.measureComplete) throw new ToolError("Measuring is complete. Don't ask another question; tell the learner briefly what you found.");
+    if (ctx.measureComplete) throw new ToolError("Measuring is complete. Don't ask another question.");
     if (ctx.goalReached) throw new ToolError("The goal is reached. Don't ask anything; wrap up.");
-    if (ctx.kind === "draft" && !ctx.draftSubmitted) throw new ToolError("Submit the draft tree first, then ask the first measure question.");
+    if (ctx.kind === "draft" && !ctx.draftSubmitted) throw new ToolError("Submit the draft tree first, then ask the first question.");
     if (ctx.answered && ctx.answered.kind !== "predict" && ctx.kind !== "practice" && !ctx.called.has("grade")) {
       throw new ToolError(`Grade card ${ctx.answered.id} first.`);
     }
@@ -1312,29 +1502,50 @@ export class Engine {
     if (input.kind === "predict" && ctx.answered?.kind === "predict") {
       throw new ToolError("They've just made a prediction. Resolve it and explain, then ask a check.");
     }
-    if ((input.kind === "predict" || input.kind === "check") && ctx.goalId && ctx.currentClaimId) {
+    const measuring = ctx.kind === "draft" || ctx.kind === "measure";
+    // Teach: the step decides the kind of card. A probe asks before any teaching; the cycle never skips to a probe.
+    if (ctx.kind === "teach") {
+      if (input.kind === "probe" && ctx.stepKind !== "probe") throw new ToolError("This claim is being taught: ask a predict or check card, not a probe.");
+      if (input.kind !== "probe" && ctx.stepKind === "probe") {
+        throw new ToolError(`This step is a written probe: ask kind "probe" on [${ctx.currentClaimId}], with no teaching first.`);
+      }
+    }
+    if ((input.kind === "predict" || input.kind === "check" || input.kind === "probe") && ctx.kind === "teach" && ctx.goalId && ctx.currentClaimId) {
       // Retired: set aside, known, or off the path (say the learner marked what it supports known).
       const { states, edges } = this.goalState(ctx.goalId, ctx.jobId);
+      const s = states.find((x) => x.claimId === ctx.currentClaimId);
       const retired =
-        this.repo.parkedSet(ctx.goalId, ctx.jobId).has(ctx.currentClaimId) ||
-        this.repo.knownSet([ctx.currentClaimId], ctx.jobId).has(ctx.currentClaimId) ||
-        !planOrder(states, edges).includes(ctx.currentClaimId);
+        !s ||
+        s.parked ||
+        s.known ||
+        (ctx.stepKind === "probe" ? !this.isProbeStep(ctx.goalId, ctx.currentClaimId, ctx.jobId) : !planOrder(states, edges).includes(ctx.currentClaimId));
       if (retired) {
-        const next = this.nextTeachClaim(ctx.goalId, ctx.jobId, ctx.currentClaimId);
+        const next = this.nextTeachStep(ctx.goalId, ctx.jobId, ctx.currentClaimId);
         if (!next) {
           ctx.goalReached = true;
           throw new ToolError("The learner just set this claim aside or marked it known, and nothing else is left. Wrap up briefly; don't ask anything.");
         }
-        ctx.currentClaimId = next;
+        ctx.currentClaimId = next.claimId;
+        ctx.stepKind = next.kind;
         ctx.textSinceGrade = 0; // the next claim needs its own explanation before a check
-        const line = this.repo.claim(next)!;
-        throw new ToolError(`The learner just set this claim aside or marked it known. Move on to [${next}] ${line.name}: ${line.statement}`);
+        const line = this.repo.claim(next.claimId)!;
+        throw new ToolError(
+          `The learner just set this claim aside or marked it known. Move on to [${next.claimId}] ${line.name}: ${line.statement}${next.kind === "probe" ? ' (a written probe: ask kind "probe", no teaching first)' : ""}`,
+        );
       }
     }
     if (input.kind === "check" && ctx.textSinceGrade < 40) {
       throw new ToolError("Teach before you check: write the explanation (or the repair) for the learner first, then ask the check.");
     }
     if (input.kind === "problem" && this.openCard(ctx.chat.id)) throw new ToolError("A problem is still open. Grade it before posing another.");
+    // A goal's target is settled only in the learner's own words.
+    if ((input.kind === "check" || input.kind === "probe") && input.choices && ctx.goalId && input.claimIds.some((id) => this.isTarget(ctx.goalId!, id))) {
+      throw new ToolError("A question on the goal's target is answered in their own words: drop the choices.");
+    }
+    if (input.kind === "probe") {
+      if (input.choices) throw new ToolError("A probe is answered in their own words: drop the choices.");
+      if (!input.modelSolution?.trim()) throw new ToolError("Give a probe a modelSolution: the answer you'd accept, and why.");
+    }
     // Measuring has to be quick: the learner answers with a click, not an essay.
     if (input.kind === "measure") {
       const distinct = new Set((input.choices ?? []).map(choiceKey)).size;
@@ -1344,30 +1555,32 @@ export class Engine {
       if (!input.modelSolution?.trim()) throw new ToolError("Give a measure question a modelSolution: which choice is right, and why.");
     }
     // The rules decide which claims a card may speak for.
-    if (input.kind === "predict" || input.kind === "check") {
+    let targetId: string | undefined;
+    if (input.kind === "predict" || input.kind === "check" || (input.kind === "probe" && ctx.kind === "teach")) {
       if (input.claimIds.length !== 1 || input.claimIds[0] !== ctx.currentClaimId) {
-        throw new ToolError(`A ${input.kind} card is about the claim being taught: claimIds must be ["${ctx.currentClaimId}"].`);
+        throw new ToolError(`A ${input.kind} card is about the claim ${input.kind === "probe" ? "being probed" : "being taught"}: claimIds must be ["${ctx.currentClaimId}"].`);
       }
-    } else {
-      const pools = input.kind === "measure" ? null : this.practicePools(ctx.chat.id);
-      const allowed = pools
-        ? new Set([...pools.review, ...pools.retest, ...pools.fresh])
-        : ctx.confirmClaim
-          ? new Set([ctx.confirmClaim])
-          : new Set(this.claimsStillToMeasure(ctx.goalId!, ctx.jobId));
-      const outside = input.claimIds.filter((id) => !allowed.has(id));
-      if (outside.length > 0) {
+    } else if (measuring) {
+      // Lati picks every "Where you are" card: a due target probe first, then the one click the search wants next.
+      const plan = this.plan(ctx.goalId!, ctx.jobId);
+      const want = plan.probe ? { kind: "probe" as const, claimId: plan.probe } : plan.next ? { kind: "measure" as const, claimId: plan.next.claimId } : null;
+      if (!want) throw new ToolError("Measuring is complete. Don't ask another question.");
+      if (input.kind !== want.kind || input.claimIds.length !== 1 || input.claimIds[0] !== want.claimId) {
         throw new ToolError(
-          input.kind === "measure"
-            ? ctx.confirmClaim
-              ? `Confirm only [${ctx.confirmClaim}] with this question.`
-              : `Measure only claims on Lati's current list; these aren't on it: ${outside.join(", ")}.`
-            : `These claims aren't in this practice session: ${outside.join(", ")}.`,
+          want.kind === "probe"
+            ? `Ask the written probe on the goal's target now: kind "probe", claimIds ["${want.claimId}"], no choices.`
+            : `Ask about this claim alone: kind "measure", claimIds ["${want.claimId}"].`,
         );
       }
+      if (want.kind === "measure") targetId = plan.next!.targetId;
+    } else {
+      const pools = this.practicePools(ctx.chat.id);
+      const allowed = new Set([...pools.review, ...pools.retest, ...pools.fresh]);
+      const outside = input.claimIds.filter((id) => !allowed.has(id));
+      if (outside.length > 0) throw new ToolError(`These claims aren't in this practice session: ${outside.join(", ")}.`);
       // Reviews come first: while any idea is due, each problem covers at least one review or retest.
-      const reviews = pools ? [...pools.review, ...pools.retest] : [];
-      if (pools?.due && !input.claimIds.some((id) => reviews.includes(id))) {
+      const reviews = [...pools.review, ...pools.retest];
+      if (pools.due && !input.claimIds.some((id) => reviews.includes(id))) {
         throw new ToolError(`Ideas are due for review, so this problem must cover at least one of them: ${reviews.join(", ")}.`);
       }
     }
@@ -1381,6 +1594,7 @@ export class Engine {
       verdict: null,
       feedback: null,
       modelSolution: input.modelSolution ?? null,
+      ...(targetId ? { targetId } : {}),
     };
     this.appendPart(ctx, { type: "card", card });
     ctx.askedCard = true;
@@ -1402,13 +1616,13 @@ export class Engine {
     const confidence = answer.dontKnow ? null : answer.confidence;
 
     // The learner may have set the claim aside or marked it known while this answer was being graded: that wins.
-    if ((card.kind === "check" || card.kind === "measure") && ctx.goalId) {
+    if ((card.kind === "check" || card.kind === "measure" || card.kind === "probe") && ctx.goalId) {
       const parked = this.repo.parkedSet(ctx.goalId, null);
       const selfReported = this.repo.selfReportedSet(card.claimIds, null);
       if (card.claimIds.every((id) => parked.has(id) || selfReported.has(id))) {
         ctx.cardUpdates.set(card.id, { verdict: null, feedback: null });
         ctx.textSinceGrade = 0;
-        if (card.kind === "measure") return this.afterMeasureGrade(ctx);
+        if (card.kind === "measure" || (card.kind === "probe" && ctx.kind !== "teach")) return this.afterMeasureGrade(ctx);
         ctx.currentClaimId = card.claimIds[0]!;
         return this.nextClaimInstruction(ctx, "The learner has just set this claim aside or marked it known, so this answer isn't graded.");
       }
@@ -1432,19 +1646,8 @@ export class Engine {
       results = card.claimIds.map((claimId) => ({ claimId, verdict: answer.dontKnow ? "wrong" : input.verdict! }));
     }
 
-    // A right pick with no reason on a big idea (a target, or one with 3+ ideas under it) would skip its whole branch:
-    // it isn't recorded until one more question confirms it. Not for a guess (that doesn't count anyway), and only
-    // while the question budget allows; unconfirmed, the branch stays on the plan.
-    let heldBack: string[] = [];
-    if (card.kind === "measure" && ctx.goalId && !ctx.confirmClaim && card.choices && !answer.reasoning.trim() && !isGuess(confidence) && results.every((r) => r.verdict === "correct")) {
-      const since = this.repo.goal(ctx.goalId)?.measureFrom ?? null;
-      heldBack = card.claimIds.filter((id) => this.isBigClaim(ctx.goalId!, id, ctx.jobId) && this.repo.rightMeasureCards(ctx.chat.id, id, since) === 0);
-      if (heldBack.length > 0) {
-        results = results.filter((r) => !heldBack.includes(r.claimId));
-        // Confirm one now if the budget allows; otherwise (or for the rest) they stay on the plan, unmeasured.
-        if (this.measureState(ctx.goalId, ctx.jobId).asked < MAX_MEASURE_QUESTIONS) ctx.confirmClaim = heldBack[0]!;
-      }
-    }
+    // A pick from choices is recorded as one: it never reaches a goal's target, and a click only places an idea.
+    const written = !card.choices && !answer.dontKnow;
     for (const r of results) {
       const type = evidenceForVerdict(card.kind, r.verdict);
       this.repo.insertEvidence({
@@ -1454,69 +1657,39 @@ export class Engine {
         chatId: ctx.chat.id,
         goalId: ctx.goalId,
         cardKind: card.kind,
+        written: answer.dontKnow ? null : written,
         note: input.feedback ?? null,
         jobId: ctx.jobId,
       });
       ctx.touchedClaims.set(r.claimId, { kind: card.kind, good: r.verdict === "correct" && !isGuess(confidence) });
     }
-    const overall =
-      heldBack.length > 0
-        ? "correct"
-        : results.every((r) => r.verdict === "correct")
-          ? "correct"
-          : results.some((r) => r.verdict !== "wrong")
-            ? "partial"
-            : "wrong";
-    ctx.cardUpdates.set(card.id, { verdict: overall, feedback: input.feedback ?? null, ...(heldBack.length > 0 ? { unconfirmed: true } : {}) });
+    const overall = results.every((r) => r.verdict === "correct") ? "correct" : results.some((r) => r.verdict !== "wrong") ? "partial" : "wrong";
+    ctx.cardUpdates.set(card.id, { verdict: overall, feedback: input.feedback ?? null });
     ctx.textSinceGrade = 0;
 
     if (card.kind === "problem") return "Graded; the learner now sees your model solution. In one line, credit a move they made or name where they got stuck, then end your turn.";
-    if (card.kind === "measure") return this.afterMeasureGrade(ctx, heldBack);
+    if (card.kind === "measure" || (card.kind === "probe" && ctx.kind !== "teach")) return this.afterMeasureGrade(ctx);
+    if (card.kind === "probe") return this.afterProbeGrade(ctx, card);
     return this.afterCheckGrade(ctx, card);
   }
 
-  private claimsStillToMeasure(goalId: string, jobId: string | null): string[] {
-    return this.measureState(goalId, jobId).toMeasure;
-  }
-
-  /** A target, or an idea with at least three ideas under it in this goal: skipping it skips a lot. */
-  private isBigClaim(goalId: string, claimId: string, jobId: string | null): boolean {
-    const { states, edges } = this.goalState(goalId, jobId);
-    if (states.find((s) => s.claimId === claimId)?.target) return true;
-    const inGoal = new Set(states.map((s) => s.claimId));
-    const below = new Set<string>();
-    const stack = [claimId];
-    while (stack.length > 0) {
-      const id = stack.pop()!;
-      for (const e of edges) {
-        if (e.claimId !== id || !inGoal.has(e.premiseId) || below.has(e.premiseId)) continue;
-        below.add(e.premiseId);
-        stack.push(e.premiseId);
-      }
-    }
-    return below.size >= 3;
-  }
-
-  private afterMeasureGrade(ctx: JobCtx, heldBack: string[] = []): string {
+  private afterMeasureGrade(ctx: JobCtx): string {
     const goalId = ctx.goalId!;
     const { lines } = this.goalState(goalId, ctx.jobId);
-    const { toMeasure } = this.measureState(goalId, ctx.jobId);
-    if (ctx.confirmClaim) {
-      const big = ctx.confirmClaim;
-      const line = lines.get(big);
-      const also = heldBack.filter((id) => id !== big);
-      const alsoText = also.length > 0 ? ` Also not counted, and staying on the plan: ${also.map((id) => `[${id}]`).join(", ")}; don't tell them they know these.` : "";
-      return `Recorded, except [${big}]: a right pick with no reason on an idea this big isn't counted yet. Confirm it before Lati skips everything under it: ask one more measure question on [${big}]${line ? ` ${line.name}` : ""} alone (claimIds: ["${big}"]), in a different situation with no cue from the first.${alsoText}`;
-    }
-    const notCounted =
-      heldBack.length > 0
-        ? ` Not counted: ${heldBack.map((id) => `[${id}]`).join(", ")}, a right pick with no reason on an idea this big and no question left to confirm it; it stays on the plan, so don't tell them they know it.`
-        : "";
-    if (toMeasure.length === 0) {
+    if (this.plan(goalId, ctx.jobId).done) {
       ctx.measureComplete = true;
-      return `Recorded.${notCounted} Measuring is complete. In two or three sentences, tell the learner what you found. Don't ask another question; Lati shows them the plan next.`;
+      return "Recorded. Measuring is complete. Say in one sentence that the questions are done; don't describe what comes next (Lati takes it from here) and don't ask anything.";
     }
-    return `Recorded.${notCounted} Still to measure:\n${formatClaims(toMeasure.map((id) => lines.get(id)!))}\nAsk the next measure question.`;
+    return `Recorded. ${this.measureNext(goalId, ctx.jobId, lines)}`;
+  }
+
+  /** A written probe in Teach: a pass settles the idea; a miss teaches it (or, under a placed part, opens what's below). */
+  private afterProbeGrade(ctx: JobCtx, card: Card): string {
+    const goalId = ctx.goalId!;
+    const id = card.claimIds[0]!;
+    ctx.currentClaimId = id;
+    const held = this.goalState(goalId, ctx.jobId).states.find((s) => s.claimId === id)?.known ?? false;
+    return this.nextClaimInstruction(ctx, held ? "Held." : "Not held: their answer shows the gap.");
   }
 
   private afterCheckGrade(ctx: JobCtx, card: Card): string {
@@ -1533,6 +1706,17 @@ export class Engine {
       depth: row?.depth ?? 0,
       isProposedPremise: row?.proposedFor != null,
     });
+    // Before asking for a missing premise (or parking), the parts directly under it that the learner only clicked
+    // through get a written probe: the gap may be there.
+    if (decision.type === "propose_premise" || decision.type === "park") {
+      const { d, lines } = this.goalState(goalId, ctx.jobId);
+      const ladder = this.ladderProbes(goalId, currentId, d);
+      if (ladder.length > 0) {
+        ctx.currentClaimId = ladder[0]!;
+        ctx.stepKind = "probe";
+        return `Still not held. Before a missing premise, Lati checks an idea it rests on that the learner only clicked through. Probe it in writing: one fresh case that needs it (ask, kind "probe", claimIds ["${ladder[0]}"], no choices, with a modelSolution). Don't teach it first.\n${formatClaims([lines.get(ladder[0]!)!])}`;
+      }
+    }
     switch (decision.type) {
       case "advance":
         return this.nextClaimInstruction(ctx, "Held.");
@@ -1554,13 +1738,17 @@ export class Engine {
       ctx.goalReached = true;
       return `${lead} The goal is reached. Wrap up in two or three sentences: what they now hold and how it fits together. Don't ask anything.`;
     }
-    const nextId = this.nextTeachClaim(goalId, ctx.jobId, ctx.currentClaimId);
-    if (!nextId) {
+    const next = this.nextTeachStep(goalId, ctx.jobId, ctx.currentClaimId);
+    if (!next) {
       ctx.goalReached = true;
       return `${lead} Nothing is left to teach. Wrap up briefly.`;
     }
-    ctx.currentClaimId = nextId;
-    return `${lead} Next claim:\n${formatClaims([lines.get(nextId)!])}\nStart teaching it.`;
+    ctx.currentClaimId = next.claimId;
+    ctx.stepKind = next.kind;
+    ctx.textSinceGrade = 0;
+    return next.kind === "probe"
+      ? `${lead} Next, probe this claim in writing before any teaching: one fresh case that needs it (ask, kind "probe", no choices, with a modelSolution).\n${formatClaims([lines.get(next.claimId)!])}`
+      : `${lead} Next claim:\n${formatClaims([lines.get(next.claimId)!])}\nStart teaching it.`;
   }
 
   private toolPropose(ctx: JobCtx, input: ToolInput<"propose_premise">): string {
@@ -1596,18 +1784,7 @@ export class Engine {
   private afterCommit(ctx: JobCtx): void {
     const now = new Date();
     for (const [cardId, update] of ctx.cardUpdates) {
-      this.repo.updateCard(ctx.chat.id, cardId, (c) => ({ ...c, verdict: update.verdict, feedback: update.feedback, ...(update.unconfirmed ? { unconfirmed: true } : {}) }));
-    }
-    // An idea now recorded right (say, confirmed) is no longer "not counted yet" on the earlier card that held it back.
-    const confirmed = [...ctx.touchedClaims].filter(([, t]) => t.kind === "measure" && t.good).map(([id]) => id);
-    if (confirmed.length > 0) {
-      for (const m of this.repo.messages(ctx.chat.id)) {
-        for (const p of m.parts) {
-          if (p.type === "card" && p.card.unconfirmed && p.card.claimIds.some((id) => confirmed.includes(id))) {
-            this.repo.updateCard(ctx.chat.id, p.card.id, (c) => ({ ...c, unconfirmed: false }));
-          }
-        }
-      }
+      this.repo.updateCard(ctx.chat.id, cardId, (c) => ({ ...c, verdict: update.verdict, feedback: update.feedback }));
     }
     if (ctx.kind === "teach" && ctx.goalId) this.repo.updateGoal(ctx.goalId, { currentClaimId: ctx.currentClaimId });
     for (const [claimId, touch] of ctx.touchedClaims) {
@@ -1629,16 +1806,15 @@ export class Engine {
     const goal = this.repo.goal(ctx.goalId)!;
     if (ctx.kind === "draft" && ctx.draftSubmitted) {
       this.repo.updateGoal(goal.id, { stage: "measure" });
+      // Nothing to ask (say every part is known already, and no target probe is due): straight to the plan.
+      if (!ctx.askedCard && this.plan(goal.id, null).done) this.finishMeasuring(goal.id, ctx.chat.id);
       // The draft usually asks the first question itself; if it didn't, Measure picks up.
-      if (!ctx.askedCard) ctx.continueAfter = true;
+      else if (!ctx.askedCard) ctx.continueAfter = true;
       return;
     }
     if (goal.stage === "measure" && (ctx.kind === "measure" || ctx.measureComplete)) {
-      // Not while a question is still open (say, a confirmation of a big idea).
-      if (!this.openCard(ctx.chat.id) && this.measureState(goal.id, null).toMeasure.length === 0) {
-        const budgetSpent = this.measureState(goal.id, null).asked >= MAX_MEASURE_QUESTIONS;
-        this.finishMeasuring(goal.id, ctx.chat.id, budgetSpent ? "That's enough questions. Your plan is ready; anything not asked about is on it to learn." : "Measuring is done. Your plan is ready.");
-      }
+      // Not while a question is still open.
+      if (!this.openCard(ctx.chat.id) && this.plan(goal.id, null).done) this.finishMeasuring(goal.id, ctx.chat.id);
     }
     if (goal.stage === "teach") {
       const { states, edges } = this.goalState(goal.id, null);

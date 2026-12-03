@@ -17,7 +17,7 @@
 
 A learning app that takes the learning loop of [LearnHarness](https://github.com/amosblomqvist/learnharness) and rebuilds it with the engineering style of [T3 Code](https://github.com/pingdotgg/t3code).
 
-- **LearnHarness is AGPL.** We take ideas only and copy no code or prompts. Don't point AI coding tools at its source.
+- **LearnHarness is AGPL.** We take ideas only and copy no code or prompts. Agents may read its source to see how it implements something, then write our own version.
 - **T3 Code is MIT.** Its code can be reused with the notice kept, but none of its branding. Its provider adapters are the main thing to learn from.
 
 **MVP:** a macOS desktop app (Electron) that uses the AI subscriptions people already pay for. There are no API keys and no billing on our side.
@@ -79,10 +79,12 @@ These are coding agents with file and shell access, so each one is boxed in:
 - **Goal:** what the user wants to understand, in their own words. It points at one or more **target claims**.
 - **Claim:** one node in the graph, a single idea in plain words.
 - **Known:** a claim's latest evidence is `checked_correct`, `explained_back` or `recalled` with confidence of at least 3 on the 1–5 scale (1 unsure … 5 sure; 1 and 2 are guesses), or it is `self_reported` (the user tapped "I know this"). Every other claim is **unknown**.
+  - A Measure click never counts: it only **places** the claim in its goal (see Measure).
+  - A goal's **target** counts as known (the goal **reached**) only through a written answer or "I know this", never a pick from choices.
 - **Parked:** set **per goal**. It covers a claim the user is still stuck on after remediation, or chose to skip for this goal.
   - It doesn't block the goal, stays visible, and can be retried.
   - In another goal, the same claim starts out as plain unknown.
-- **Frontier:** unknown, unparked claims whose premises are all known or parked for this goal. Only premises inside this goal's draft and plan count. That's where teaching starts.
+- **Placed:** a Measure click got it right (not a guess) in this goal: the learner's floor sits here. The plan stops below it as it does at a known claim, but it isn't known anywhere, isn't taught, and isn't practiced.
 - **Plan:** the unknown claims needed for a goal, in an order that teaches premises first.
 - **Step:** one learning unit the user works through (a Measure question, a Teach item, a Practice problem).
 - **Job:** one agent task inside a step, such as "write the check question" or "grade this answer". One job is one agent turn, plus follow-up turns if needed.
@@ -94,20 +96,22 @@ These are coding agents with file and shell access, so each one is boxed in:
 1. **Draft:** the Tutor turns the goal into target claims plus a tree of the claims they rest on, at most 4 levels deep. It reuses existing claims where it can.
    - The whole tree goes in **one** batched tool call (`add_draft_tree`).
    - Duplicate candidates are decided in **one** batch.
-2. **Measure:** walk the draft from the top down.
-   - Ask about a claim. If the user shows they know it, mark it known and don't test below it.
-   - If they don't, go down to its premises.
-   - An unknown claim with no premises in the draft is a **leaf**. Measure stops there, and the leaf joins the frontier.
-   - Measure ends when every branch ends in a known claim, an unknown leaf, or the depth limit.
+2. **Measure ("Where you are"):** a binary search for the learner's edge (the floor they reason from, the ceiling where their reasoning runs out). Code picks every question; the Tutor writes it.
+   - A target is never asked by click. Each click is about one claim: the one whose worse outcome settles the most open claims (exact bisection on a chain), taking turns between targets, with a wide target opening on its strongest direct part.
+   - A right click **places** the claim: what's under it is covered (not asked, not taught). A miss (or a guess) marks what rests on it as past the edge, and the search narrows below it.
+   - As soon as a target has a direct part placed (and none missed), it gets one **written probe**: a fresh case answered in the learner's own words. A pass reaches the target and settles its branch; a miss lets the search carry on. Probes don't count towards the question budget.
+   - Measure ends when nothing is open and no probe is due, or after six clicks (what's still open is **untested**, and is taught). If every target was reached in writing, the goal is done right there.
+   - Skip ("New to this") and a change of scope start the measuring over: earlier clicks stop counting.
 3. **Plan:** code sorts the unknown claims so premises come first and shows the path.
    - **Reorder:** only claims that don't depend on each other can swap places.
    - **"I know this":** records `self_reported` evidence. The claim still enters Practice, which tests it later.
    - **Remove:** parks the claim for this goal.
    - Plan ends when the user clicks Start.
-4. **Teach:** one Teach item per claim, in plan order: predict → explanation → check. The Check card asks for confidence.
+4. **Teach:** one Teach item per claim, in plan order, one target's branch at a time, from just above the floor: predict → explanation → check. The Check card asks for confidence. Any check on a target is answered in writing.
+   - An untested claim opens with a written probe instead (a pass makes it known), but only when its target's probe in Measure showed competence: beginners and anyone who skipped are always taught.
    - **Right, and not a guess (confidence 3+):** the claim becomes known.
    - **Wrong, or right but a guess (confidence 1–2):** the Tutor addresses the misconception and asks a new check. This happens at most twice.
-   - **Still not right:** the Tutor proposes a missing premise. Code adds it, measures it, teaches it if it's unknown, then checks the original claim again.
+   - **Still not right:** first, placed claims directly under it get a written probe (the learner only clicked through them); a miss opens what's under that one. Then the Tutor proposes a missing premise. Code adds it, measures it, teaches it if it's unknown, then checks the original claim again.
      - At most 2 proposals per claim. A proposal that turns out to be already known still counts.
      - Proposed premises can't propose their own, and they stay within the depth limit.
      - If the claim is already at the depth limit, or the cap is reached, it is parked.
@@ -263,7 +267,9 @@ Like T3 Code, the agents do their own retries for network and rate-limit errors.
 
 A chat in which some tutor messages become interactive cards:
 
-- **Measure question:** multiple choice with three or four options, so it's answered with a click; confidence on a five-step scale from unsure to sure; an optional reason. A right pick counts unless the reason shows luck. Other cards take one answer box that holds the answer and the thinking behind it.
+- **Measure question:** multiple choice with three or four options, so it's answered with a click; confidence on a five-step scale from unsure to sure; an optional reason. A right pick places the claim (unless the reason shows luck); it never makes it known.
+- **Probe ("In your own words"):** one written answer, no choices, nothing taught first. It settles a target in Measure, and an untested or placed claim in Teach.
+- Other cards take one answer box that holds the answer and the thinking behind it.
 - **Predict.**
 - **Check.**
 - **Inline visual.**

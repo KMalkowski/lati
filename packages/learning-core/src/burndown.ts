@@ -18,7 +18,7 @@
  * - Learned: needed ideas that checked evidence turned known during the day (self-reports don't count).
  */
 import type { EdgeLike } from "./graph.ts";
-import { isKnown, isVerdict, type EvidenceLike } from "./learning.ts";
+import { isKnown, isMeasureClick, isReached, isVerdict, type EvidenceLike } from "./learning.ts";
 
 export interface BurndownClaim {
   id: string;
@@ -40,8 +40,13 @@ export interface BurndownInput {
   /** Committed links among the goal's claims, with when each was made. */
   edges: readonly (EdgeLike & { createdAt: string })[];
   /** Committed evidence, including revoked "I know this" taps with when they were revoked. */
-  evidence: readonly (EvidenceLike & { claimId: string; revokedAt?: string | null })[];
+  evidence: readonly (EvidenceLike & { claimId: string; revokedAt?: string | null; goalId?: string | null })[];
   parkLog: readonly { claimId: string; change: "parked" | "unparked"; at: string }[];
+  /** This goal: its "Where you are" clicks place ideas (counted after `measureFrom`), which the plan stops at. */
+  goalId?: string;
+  measureFrom?: string | null;
+  /** When a finished goal closed: from then its targets read as plainly known (reaching it was settled then). */
+  reachedAt?: string | null;
 }
 
 export interface BurndownDay {
@@ -129,7 +134,7 @@ export function burndown(input: BurndownInput): Burndown {
   const now = new Date(input.now);
   const today = dayKey(now);
 
-  type Ev = EvidenceLike & { claimId: string; revokedAt?: string | null };
+  type Ev = EvidenceLike & { claimId: string; revokedAt?: string | null; goalId?: string | null };
   const evidenceBy = new Map<string, Ev[]>();
   for (const e of input.evidence) (evidenceBy.get(e.claimId) ?? evidenceBy.set(e.claimId, []).get(e.claimId)!).push(e);
   for (const list of evidenceBy.values()) list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -164,17 +169,40 @@ export function burndown(input: BurndownInput): Burndown {
   // Each idea's known state, and its known-by-checking state (an "I know this" tap is never learning).
   const knownLine = new Map<string, Line>();
   const verifiedLine = new Map<string, Line>();
+  // A goal's target is known only once reached in writing (or by "I know this").
+  const targets = new Set(input.claims.filter((c) => c.target).map((c) => c.id));
+  // Placed: this goal's latest verdict on it is a click that passed (not a target, not known).
+  const placedLine = new Map<string, Line>();
+  const measuredFrom = input.measureFrom ?? null;
+  const reachedAt = input.reachedAt ?? null;
   for (const [id, list] of evidenceBy) {
-    const times = instants(list);
-    knownLine.set(id, times.map((t) => ({ at: t, value: isKnown(list.filter((e) => inForce(e, t))) })));
+    const target = targets.has(id);
+    const times = target && reachedAt ? [...new Set([...instants(list), reachedAt])].toSorted() : instants(list);
+    // A target: reached in writing until the goal closed; plainly known from then on.
+    const known = (ev: Ev[], t: string) => (target ? isReached(ev) || (reachedAt !== null && t >= reachedAt && isKnown(ev)) : isKnown(ev));
+    knownLine.set(id, times.map((t) => ({ at: t, value: known(list.filter((e) => inForce(e, t)), t) })));
     verifiedLine.set(
       id,
-      times.map((t) => ({ at: t, value: isKnown(list.filter((e) => inForce(e, t) && e.type !== "self_reported")) })),
+      times.map((t) => ({ at: t, value: known(list.filter((e) => inForce(e, t) && e.type !== "self_reported"), t) })),
     );
+    if (input.goalId && !targets.has(id)) {
+      placedLine.set(
+        id,
+        times.map((t) => {
+          // This goal's clicks (in the current measuring) and verdicts from anywhere else that aren't clicks.
+          const here = list.filter(
+            (e) => inForce(e, t) && isVerdict(e.type) && (isMeasureClick(e) ? e.goalId === input.goalId && !(measuredFrom !== null && e.createdAt <= measuredFrom) : true),
+          );
+          const latest = here.at(-1);
+          return { at: t, value: !!latest && isMeasureClick(latest) && isKnown([{ ...latest, cardKind: null }]) && !isKnown(list.filter((e) => inForce(e, t))) };
+        }),
+      );
+    }
   }
   const knownAt = (id: string, iso: string) => lookup(knownLine.get(id), iso);
   const verifiedAt = (id: string, iso: string) => lookup(verifiedLine.get(id), iso);
   const parkedAt = (id: string, iso: string) => (parkBy.get(id) ?? []).filter((p) => p.at <= iso).at(-1)?.change === "parked";
+  const placedAt = (id: string, iso: string) => lookup(placedLine.get(id), iso) && !parkedAt(id, iso);
 
   // The plan only changes at these instants, so the state at any moment is the state at the last one before it.
   // That makes "just before a moment" the same as that moment with all its changes undone.
@@ -184,6 +212,7 @@ export function burndown(input: BurndownInput): Burndown {
       ...input.edges.map((e) => e.createdAt),
       ...input.parkLog.map((p) => p.at),
       ...input.evidence.flatMap((e) => (e.revokedAt ? [e.createdAt, e.revokedAt] : [e.createdAt])),
+      ...(reachedAt ? [reachedAt] : []),
     ]),
   ].toSorted();
   const memo = new Map<number, ReturnType<typeof compute>>();
@@ -208,7 +237,9 @@ export function burndown(input: BurndownInput): Burndown {
   const premisesOf = new Map<string, { id: string; at: string }[]>();
   for (const e of input.edges) (premisesOf.get(e.claimId) ?? premisesOf.set(e.claimId, []).get(e.claimId)!).push({ id: e.premiseId, at: e.createdAt });
   function compute(iso: string) {
-    const present = new Map(input.claims.filter((c) => c.addedAt <= iso).map((c) => [c.id, { target: c.target, known: knownAt(c.id, iso), parked: parkedAt(c.id, iso) }]));
+    const present = new Map(
+      input.claims.filter((c) => c.addedAt <= iso).map((c) => [c.id, { target: c.target, known: knownAt(c.id, iso), parked: parkedAt(c.id, iso), placed: placedAt(c.id, iso) }]),
+    );
     // Needed: reachable from a target through claims neither known nor parked, over the links that existed then.
     const walk = (stopAtParked: boolean) => {
       const needed = new Set<string>();
@@ -218,7 +249,7 @@ export function burndown(input: BurndownInput): Burndown {
         if (needed.has(id)) continue;
         needed.add(id);
         const c = present.get(id)!;
-        if (c.known || (stopAtParked && c.parked)) continue;
+        if (c.known || c.placed || (stopAtParked && c.parked)) continue;
         for (const p of premisesOf.get(id) ?? []) if (p.at <= iso && present.has(p.id)) stack.push(p.id);
       }
       return needed;
@@ -232,8 +263,8 @@ export function burndown(input: BurndownInput): Burndown {
     let parked = 0;
     for (const [id, c] of present) {
       if (c.known) known.add(id);
-      if (needed.has(id) && !c.known && !c.parked) left.add(id);
-      else if (!c.known && (c.parked || (unparked.has(id) && !needed.has(id)))) parked++;
+      if (needed.has(id) && !c.known && !c.parked && !c.placed) left.add(id);
+      else if (!c.known && !c.placed && (c.parked || (unparked.has(id) && !needed.has(id)))) parked++;
     }
     return { left, parked, known, needed };
   }
@@ -269,6 +300,14 @@ export function burndown(input: BurndownInput): Burndown {
     // Undoing an "I know this" tap is scope too: the idea comes back without anyone forgetting it.
     if (ev.revokedAt && inWindow(ev.revokedAt)) {
       moment(ev.revokedAt).evidence.add(ev.claimId);
+    }
+  }
+  // Closing the goal settles its targets: one closed on a choice check (the old rules) is known from then on.
+  if (reachedAt && inWindow(reachedAt)) {
+    for (const id of targets) {
+      if (!evidenceBy.has(id)) continue;
+      moment(reachedAt).evidence.add(id);
+      moment(reachedAt).verdicts.add(id);
     }
   }
 
@@ -309,7 +348,11 @@ export function burndown(input: BurndownInput): Burndown {
     const beforeIso = justBefore.toISOString();
     // Most moments are evidence that changes no one's known state (a Practice recall on a known idea): nothing to size.
     // (A check that confirms an idea known only by a tap isn't quiet: its checked state changes.)
-    if (!m.structural && [...m.evidence].every((id) => knownAt(id, iso) === knownAt(id, beforeIso) && verifiedAt(id, iso) === verifiedAt(id, beforeIso))) continue;
+    if (
+      !m.structural &&
+      [...m.evidence].every((id) => knownAt(id, iso) === knownAt(id, beforeIso) && verifiedAt(id, iso) === verifiedAt(id, beforeIso) && placedAt(id, iso) === placedAt(id, beforeIso))
+    )
+      continue;
     const after = at(t);
     const before = at(justBefore);
     // A check's own idea moving is progress or forgetting, not scope. A slipped "I know this" (known only by a
@@ -391,18 +434,20 @@ export function burndown(input: BurndownInput): Burndown {
   const flips = new Map<string, string[]>();
   for (const [id, list] of evidenceBy) {
     const kept: string[] = [];
-    for (const e of list) {
-      if (e.type === "self_reported" || !inWindow(e.createdAt) || !isVerdict(e.type)) continue;
-      const t = Date.parse(e.createdAt);
-      const before = new Date(t - 1);
+    // Each checked verdict, and for a target the goal's closing (which settles one closed on a choice check).
+    const when = list.filter((e) => e.type !== "self_reported" && isVerdict(e.type)).map((e) => e.createdAt);
+    if (reachedAt && targets.has(id)) when.push(reachedAt);
+    for (const settledAt of [...new Set(when)].toSorted()) {
+      if (!inWindow(settledAt)) continue;
+      const before = new Date(Date.parse(settledAt) - 1);
       const beforeIso = before.toISOString();
-      if (kept.at(-1) === e.createdAt || !verifiedAt(id, e.createdAt) || verifiedAt(id, beforeIso)) continue;
+      if (!verifiedAt(id, settledAt) || verifiedAt(id, beforeIso)) continue;
       // On the pile just before, or needed and known only by an "I know this" tap (the check confirms it: that's
       // when it's learned).
       const plan = at(before);
       // On the pile just before; or a tap confirmed here that gave back the line it took on this goal (a tap made
       // before the start, on a parked idea, or off this goal's pile took nothing, so confirming it is upkeep).
-      if (plan.left.has(id) || confirmed.has(`${id}@${e.createdAt}`)) kept.push(e.createdAt);
+      if (plan.left.has(id) || confirmed.has(`${id}@${settledAt}`)) kept.push(settledAt);
     }
     if (kept.length > 0) flips.set(id, kept);
   }

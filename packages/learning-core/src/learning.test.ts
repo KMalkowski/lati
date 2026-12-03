@@ -2,12 +2,11 @@ import { describe, expect, it } from "vitest";
 import { depthsFromTargets, normalizeStatement, premisesFirst, wouldCreateCycle } from "./graph.ts";
 import { choiceKey } from "./tools.ts";
 import {
-  claimsToMeasure,
   decideAfterCheck,
   firstSchedule,
-  frontier,
   goalDone,
   isKnown,
+  isReached,
   nextSchedule,
   planOrder,
   type GoalClaimState,
@@ -66,6 +65,36 @@ describe("known rule", () => {
     expect(isKnown([{ type: "self_reported", confidence: null, createdAt: t(1) }])).toBe(true);
   });
 
+  it("never counts a 'Where you are' click, and reaches a target only in writing", () => {
+    expect(isKnown([{ type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "measure" }])).toBe(false);
+    // A later click doesn't undo what a check showed either.
+    expect(
+      isKnown([
+        { type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "check" },
+        { type: "checked_wrong", confidence: 5, createdAt: t(2), cardKind: "measure" },
+      ]),
+    ).toBe(true);
+    expect(isReached([{ type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "check", written: false }])).toBe(false);
+    expect(isReached([{ type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "probe", written: true }])).toBe(true);
+    expect(isReached([{ type: "self_reported", confidence: null, createdAt: t(1), written: false }])).toBe(true);
+    // A pick can't reach it, but a picked miss still undoes a written pass.
+    expect(
+      isReached([
+        { type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "probe", written: true },
+        { type: "missed", confidence: 4, createdAt: t(2), cardKind: "problem", written: false },
+      ]),
+    ).toBe(false);
+    // A right guess picked from choices still undoes it (it isn't known), like a miss.
+    expect(
+      isReached([
+        { type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "probe", written: true },
+        { type: "recalled", confidence: 1, createdAt: t(2), cardKind: "problem", written: false },
+      ]),
+    ).toBe(false);
+    // An old answer no card could vouch for as written doesn't reach it.
+    expect(isReached([{ type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "check", written: null }])).toBe(false);
+  });
+
   it("uses the latest verdict and ignores later 'taught' entries", () => {
     expect(
       isKnown([
@@ -94,28 +123,15 @@ describe("goal flow", () => {
   // target T rests on A and B; A rests on L.
   const edges = [e("A", "T"), e("B", "T"), e("L", "A")];
 
-  it("measures top-down and skips below known claims", () => {
-    expect(claimsToMeasure([s("T", { target: true }), s("A"), s("B"), s("L")], edges)).toEqual(["T"]);
-    expect(
-      claimsToMeasure([s("T", { target: true, measured: true }), s("A", { known: true, measured: true }), s("B"), s("L")], edges),
-    ).toEqual(["B"]);
-    expect(
-      claimsToMeasure(
-        [
-          s("T", { target: true, measured: true }),
-          s("A", { known: true, measured: true }),
-          s("B", { measured: true }),
-          s("L"),
-        ],
-        edges,
-      ),
-    ).toEqual([]);
-  });
-
-  it("plans unknown claims premises first and finds the frontier", () => {
+  it("plans unknown claims premises first", () => {
     const claims = [s("T", { target: true }), s("A"), s("B", { known: true }), s("L", { parked: true })];
     expect(planOrder(claims, edges)).toEqual(["A", "T"]);
-    expect(frontier(claims, edges)).toEqual(["A"]);
+  });
+
+  it("stops at a placed claim like a known one, and doesn't plan or count it", () => {
+    const claims = [s("T", { target: true }), s("A", { placed: true }), s("B"), s("L")];
+    expect(planOrder(claims, edges)).toEqual(["B", "T"]);
+    expect(setAsideCount(claims, edges)).toBe(0);
   });
 
   it("doesn't plan premises of known claims", () => {

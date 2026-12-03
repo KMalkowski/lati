@@ -1,49 +1,51 @@
 import type { BurndownView, ChatView, ClaimDetail, ClaimStatus, Goal, GoalView, GraphTopicView, GraphView, PlanItem } from "@lati/contracts";
-import { MAX_MEASURE_QUESTIONS, assignTopics, burndown, byCreated, isKnown, isVerdict, neededClaims, premisesFirst, setAsideCount } from "@lati/learning-core";
+import { MAX_MEASURE_QUESTIONS, assignTopics, bracket, burndown, byCreated, isKnown, isMeasureClick, isVerdict, neededClaims, premisesFirst, setAsideCount } from "@lati/learning-core";
+import { nowIso } from "./db.ts";
 import type { Engine } from "./engine.ts";
+import { deriveGoal, teachingStart, type DerivedGoal } from "./goal-state.ts";
 import type { Repo } from "./repo.ts";
 
 /** Most nodes the graph view draws at once; beyond this it shows the most connected. */
 export const GRAPH_NODE_LIMIT = 600;
 
 export function goalView(repo: Repo, goalId: string): GoalView | null {
-  const goal = repo.goal(goalId);
-  if (!goal) return null;
+  // Committed rows only: a running step's writes show once it commits (a failed one leaves nothing).
+  const d = deriveGoal(repo, goalId, null);
+  if (!d) return null;
+  const { goal, ids, edges, states } = d;
   const rows = repo.goalClaims(goalId);
-  const ids = rows.map((r) => r.claimId);
-  const idSet = new Set(ids);
-  const edges = repo.allEdges().filter((e) => idSet.has(e.premiseId) && idSet.has(e.claimId));
-  const status = repo.status(ids, goalId);
-  const selfReported = repo.selfReportedSet(ids);
+  const pending = repo.pendingClaimIds();
+  const selfReported = repo.selfReportedSet(ids, null);
   const claims = new Map(repo.claims(ids).map((c) => [c.id, c]));
   const roles = new Map(rows.map((r) => [r.claimId, r.role]));
-  // Known and parked separately, as the engine and the burndown see them: an idea parked here but known
-  // (say, checked in another goal) counts as known, not as still to crack.
-  const knownNow = repo.knownSet(ids, null);
-  const parkedHere = repo.parkedSet(goalId, null);
-  const states = ids.map((id) => ({
-    claimId: id,
-    target: roles.get(id) === "target",
-    known: knownNow.has(id),
-    parked: parkedHere.has(id),
-    measured: false,
-  }));
+  const byId = new Map(states.map((s) => [s.claimId, s]));
+  // Known and parked as the engine and the burndown see them: an idea parked here but known (say, checked in another
+  // goal) counts as known, not as still to crack; a goal's target is known only once reached in writing.
+  const status = (id: string): ClaimStatus => (pending.has(id) ? "pending" : byId.get(id)!.known ? "known" : byId.get(id)!.parked ? "parked" : "unknown");
   const needed = neededClaims(states, edges);
   const neededIfUnparked = neededClaims(
     states.map((s) => ({ ...s, parked: false })),
     edges,
   );
+  const { covered } = bracket(states, edges);
   const plan: PlanItem[] = premisesFirst(ids, edges)
     .filter((id) => claims.has(id))
-    .map((id) => ({
-      claim: claims.get(id)!,
-      status: status.get(id) ?? "unknown",
-      role: roles.get(id) ?? "draft",
-      selfReported: selfReported.has(id),
-      needed: needed.has(id),
-      setAside: !knownNow.has(id) && (parkedHere.has(id) || (neededIfUnparked.has(id) && !needed.has(id))),
-      premiseIds: edges.filter((e) => e.claimId === id).map((e) => e.premiseId),
-    }));
+    .map((id) => {
+      const s = byId.get(id)!;
+      return {
+        claim: claims.get(id)!,
+        status: status(id),
+        role: roles.get(id) ?? "draft",
+        selfReported: selfReported.has(id),
+        // A placed idea stops the plan's descent but isn't taught: not "needed" on the path.
+        needed: needed.has(id) && !s.placed,
+        setAside: !s.known && !s.placed && (s.parked || (neededIfUnparked.has(id) && !needed.has(id))),
+        // Placed on a branch still being worked on (one whose target is settled no longer needs it).
+        placed: s.placed === true && needed.has(id),
+        covered: covered.has(id),
+        premiseIds: edges.filter((e) => e.claimId === id).map((e) => e.premiseId),
+      };
+    });
   const counts = { known: 0, unknown: 0, parked: 0, total: plan.length };
   for (const p of plan) {
     if (p.status === "known") counts.known++;
@@ -52,7 +54,7 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
   }
   // "Still to crack" counts what setting aside took off the pile, the same way the chart's band and the notices do.
   counts.parked = setAsideCount(states, edges);
-  return { goal, plan, counts, burndown: goal.startDate ? goalBurndown(repo, goal) : null, measure: goal.stage === "measure" ? measureProgress(repo, goal, states, edges) : null, practicable: countIn(repo.practicableSet(), ids) };
+  return { goal, plan, counts, burndown: goal.startDate ? goalBurndown(repo, goal) : null, measure: goal.stage === "measure" ? measureProgress(repo, d) : null, practicable: countIn(repo.practicableSet(), ids) };
 }
 
 function countIn(set: Set<string>, ids: string[]): number {
@@ -62,37 +64,15 @@ function countIn(set: Set<string>, ids: string[]): number {
 }
 
 /**
- * "Question 2 · at most 3 more": questions asked so far (the open one included) and an upper bound on how many more.
- * Every question settles at least one idea, so the bound is the ideas still needed and unmeasured (not just the next
- * layer: a miss opens up the ideas under it), within the question budget.
+ * "Question 2 · at most 3 more": clicks asked so far (the open one included) and an upper bound on how many more.
+ * Every click settles at least one open idea, so the bound is the open ideas, within the question budget.
  */
-function measureProgress(repo: Repo, goal: Goal, states: { claimId: string; target: boolean; known: boolean; parked: boolean }[], edges: { premiseId: string; claimId: string }[]): { asked: number; more: number } {
-  const asked = repo.countCards(goal.chatId, "measure", goal.measureFrom);
-  const measured = repo.measuredSet(goal.id);
-  const open = repo.openCard(goal.chatId);
-  const onCard = new Set(open?.kind === "measure" ? open.claimIds : []);
-  const needed = neededClaims(states.map((s) => ({ ...s, measured: false })), edges);
-  const unsettled = states.filter((s) => needed.has(s.claimId) && !s.known && !s.parked && !measured.has(s.claimId));
-  // A big idea (a target, or one with 3+ ideas under it) can take a second, confirming question.
-  const premises = new Map<string, string[]>();
-  for (const e of edges) premises.set(e.claimId, [...(premises.get(e.claimId) ?? []), e.premiseId]);
-  const below = (id: string) => {
-    const seen = new Set<string>();
-    const stack = [...(premises.get(id) ?? [])];
-    while (stack.length > 0) {
-      const p = stack.pop()!;
-      if (seen.has(p)) continue;
-      seen.add(p);
-      stack.push(...(premises.get(p) ?? []));
-    }
-    return seen.size;
-  };
-  let bound = 0;
-  // A confirming question never needs confirming itself: an idea already picked right once adds no second question.
-  const pickedRight = repo.rightMeasureClaims(goal.chatId, goal.measureFrom);
-  const mayConfirm = (id: string, target: boolean) => (target || below(id) >= 3) && !pickedRight.has(id);
-  for (const s of unsettled) bound += (onCard.has(s.claimId) ? 0 : 1) + (mayConfirm(s.claimId, s.target) ? 1 : 0);
-  return { asked, more: Math.max(0, Math.min(bound, MAX_MEASURE_QUESTIONS - asked)) };
+function measureProgress(repo: Repo, d: DerivedGoal): { asked: number; more: number } {
+  const asked = repo.countCards(d.goal.chatId, "measure", d.goal.measureFrom);
+  const open = repo.openCard(d.goal.chatId);
+  const unresolved = bracket(d.states, d.edges).unresolved;
+  const onCard = open?.kind === "measure" && open.answer === null ? open.claimIds.filter((id) => unresolved.has(id)).length : 0;
+  return { asked, more: Math.max(0, Math.min(unresolved.size - onCard, MAX_MEASURE_QUESTIONS - asked)) };
 }
 
 /**
@@ -110,7 +90,7 @@ function goalBurndown(repo: Repo, goal: Goal): BurndownView {
               (SELECT coalesce(max(CASE WHEN job_id IS NULL THEN updated_at END), '') || ':' || coalesce(sum(job_id IS NULL), 0) FROM edges) AS v`,
     )
     .get(goal.id) as { v: string | null };
-  const key = [goal.stage, goal.startDate, goal.endDate, version.v, Math.floor(Date.now() / 60_000), new Date().getTimezoneOffset()].join("|");
+  const key = [goal.stage, goal.startDate, goal.endDate, goal.measureFrom, version.v, Math.floor(Date.now() / 60_000), new Date().getTimezoneOffset()].join("|");
   const hit = burndownCache.get(goal.id);
   if (hit && hit.key === key) return hit.view;
   const view = computeBurndown(repo, goal);
@@ -129,7 +109,9 @@ function computeBurndown(repo: Repo, goal: Goal): BurndownView {
   const ids = new Set(claims.map((c) => c.id));
   // With their dates, so a link made later never changes an earlier day.
   const edges = repo.allEdges(null).filter((e) => ids.has(e.premiseId) && ids.has(e.claimId));
-  const evidence = repo.evidenceHistory([...ids]).map((e) => ({ claimId: e.claimId, type: e.type, confidence: e.confidence, createdAt: e.createdAt, revokedAt: e.revokedAt }));
+  const evidence = repo
+    .evidenceHistory([...ids])
+    .map((e) => ({ claimId: e.claimId, type: e.type, confidence: e.confidence, createdAt: e.createdAt, revokedAt: e.revokedAt, cardKind: e.cardKind ?? null, written: e.written ?? null, goalId: e.goalId }));
   const parkLog = (
     repo.db.prepare("SELECT claim_id, change, created_at FROM goal_log WHERE goal_id = ? AND job_id IS NULL AND change IN ('parked', 'unparked') ORDER BY created_at, id").all(goal.id) as {
       claim_id: string;
@@ -140,45 +122,27 @@ function computeBurndown(repo: Repo, goal: Goal): BurndownView {
   // A finished goal keeps its line honest: a miss on an idea the goal still needs raises it until relearned (per
   // the spec). Misses on ideas it no longer needs (premises of a known target) are listed to refresh instead.
   // "Reached" marks when it was completed, and the card stays "Goal reached".
-  const reached = goal.stage === "done" ? reachedAt(repo, goal) : null;
-  const now = new Date().toISOString();
+  const reached = goal.stage === "done" ? (repo.goalReachedAt(goal.chatId) ?? goal.updatedAt) : null;
+  // Lati's clock never goes back, so rows stamped a moment ago aren't "in the future" for this view.
+  const now = nowIso();
   // Review: ideas known when the goal was reached that Practice has since shown are slipping.
   const reviewIds: string[] = [];
   if (reached) {
-    const nowIso = new Date().toISOString();
     const inForce = (e: (typeof evidence)[number], iso: string) => e.createdAt <= iso && !(e.revokedAt && e.revokedAt <= iso);
     for (const id of ids) {
       const ev = evidence.filter((e) => e.claimId === id);
       // Slipped through a real miss since (not an undone "I know this", which Practice doesn't bring round).
       // Any graded result since that leaves it unknown: a miss, a wrong check, or a right answer given as a guess.
-      const missedSince = ev.some((e) => e.createdAt > reached && e.type !== "self_reported" && isVerdict(e.type) && !isKnown([e]));
-      if (missedSince && isKnown(ev.filter((e) => inForce(e, reached))) && !isKnown(ev.filter((e) => inForce(e, nowIso)))) reviewIds.push(id);
+      const missedSince = ev.some((e) => e.createdAt > reached && e.type !== "self_reported" && !isMeasureClick(e) && isVerdict(e.type) && !isKnown([e]));
+      if (missedSince && isKnown(ev.filter((e) => inForce(e, reached))) && !isKnown(ev.filter((e) => inForce(e, now)))) reviewIds.push(id);
     }
   }
-  return { ...burndown({ start: teachingStart(repo, goal), end: goal.endDate, now, claims, edges, evidence, parkLog }), review: reviewIds.length, reviewIds, reachedAt: reached };
-}
-
-/** When a finished goal was reached: its "Goal reached" notice in the chat. */
-function reachedAt(repo: Repo, goal: Goal): string | null {
-  const row = repo.db
-    .prepare("SELECT created_at FROM messages WHERE chat_id = ? AND role = 'system' AND parts LIKE '%Goal reached%' ORDER BY created_at DESC LIMIT 1")
-    .get(goal.chatId) as { created_at: string } | undefined;
-  return row?.created_at ?? null;
-}
-
-/**
- * When teaching started. Goals started before the exact time was stored have only a day; for those, use the
- * "Plan confirmed" notice in the chat, or the end of that day, so the starting count includes the whole plan.
- */
-function teachingStart(repo: Repo, goal: Goal): string {
-  const start = goal.startDate!;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return start;
-  const notice = repo.db
-    .prepare("SELECT created_at FROM messages WHERE chat_id = ? AND role = 'system' AND parts LIKE '%Plan confirmed%' ORDER BY created_at LIMIT 1")
-    .get(goal.chatId) as { created_at: string } | undefined;
-  if (notice) return notice.created_at;
-  // Stored as the UTC day; its last moment.
-  return new Date(`${start}T23:59:59.999Z`).toISOString();
+  return {
+    ...burndown({ start: teachingStart(repo, goal), end: goal.endDate, now, claims, edges, evidence, parkLog, goalId: goal.id, measureFrom: goal.measureFrom, reachedAt: reached }),
+    review: reviewIds.length,
+    reviewIds,
+    reachedAt: reached,
+  };
 }
 
 export function chatView(repo: Repo, engine: Engine, chatId: string): ChatView {

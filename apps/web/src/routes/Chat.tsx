@@ -237,10 +237,10 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
   );
 }
 
-/** "Question 2 · at most 3 more", or "· the last one" when the bound says nothing more can come. */
+/** "Question 2 · at most 3 more" (quick questions; a written one can still follow on the goal itself). */
 function measureLabel(m: { asked: number; more: number }): string | null {
   if (m.asked === 0) return null;
-  return m.more === 0 ? `Question ${m.asked} · the last one` : `Question ${m.asked} · at most ${m.more} more`;
+  return m.more === 0 ? `Question ${m.asked}` : `Question ${m.asked} · at most ${m.more} more`;
 }
 
 /**

@@ -1,12 +1,13 @@
 import type { Card, CardAnswer, Confidence } from "@lati/contracts";
 import { CONFIDENCE_LEVELS, CONFIDENT, confidenceLabel, isGuess as guessed } from "@lati/contracts/confidence";
-import { Check, ChevronRight, CircleHelp, Eye, Lightbulb, Plus, Puzzle, X } from "lucide-react";
+import { Check, ChevronRight, CircleHelp, Eye, Lightbulb, PenLine, Plus, Puzzle, X } from "lucide-react";
 import { type RefObject, useEffect, useId, useRef, useState } from "react";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
 
 const KIND: Record<Card["kind"], { label: string; icon: typeof Lightbulb; tone: string }> = {
   measure: { label: "Where you are", icon: CircleHelp, tone: "text-accent" },
+  probe: { label: "In your own words", icon: PenLine, tone: "text-accent" },
   predict: { label: "Predict", icon: Lightbulb, tone: "text-parked" },
   check: { label: "Check", icon: Check, tone: "text-accent" },
   problem: { label: "Problem", icon: Puzzle, tone: "text-accent" },
@@ -87,7 +88,7 @@ function VerdictBadge({ verdict, guess, unconfirmed }: { verdict: NonNullable<Ca
     wrong: { label: "Not yet", cls: "bg-sunken text-ink-2", icon: X },
   } as const;
   // Right, but given as a guess: say so, since the idea isn't marked known (Teach checks it again, Practice resets).
-  // Right, but held back on a big idea until another question confirms it (or left on the plan).
+  // Right, but held back on a big idea (cards from before clicks only placed ideas).
   const v =
     verdict === "correct" && guess
       ? { label: "Right, but a guess", cls: "bg-parked-soft text-parked", icon: CircleHelp }

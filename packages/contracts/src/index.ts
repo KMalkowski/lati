@@ -51,6 +51,10 @@ export interface Evidence {
   confidence: Confidence | null;
   chatId: string | null;
   goalId: string | null;
+  /** The card that produced it: "measure" clicks place an idea in its goal and never make it known. */
+  cardKind?: string | null;
+  /** Answered in the learner's own words (false: picked from choices; null: recorded before this was kept). */
+  written?: boolean | null;
   note: string | null;
   createdAt: string;
 }
@@ -98,7 +102,7 @@ export interface Chat {
 
 // ─── Cards: tutor messages the learner answers in place ───────────────────
 
-export const CardKind = z.enum(["measure", "predict", "check", "problem"]);
+export const CardKind = z.enum(["measure", "probe", "predict", "check", "problem"]);
 export type CardKind = z.infer<typeof CardKind>;
 
 export const CardAnswer = z.object({
@@ -127,7 +131,9 @@ export interface Card {
   feedback: string | null;
   /** Practice only: the tutor's committed solution, revealed after grading. */
   modelSolution: string | null;
-  /** Measure: picked right with no reason on a big idea; not counted until confirmed. */
+  /** Measure: the goal's target whose turn it was (the card counts towards it). */
+  targetId?: string;
+  /** Measure, from before clicks only placed ideas: picked right with no reason on a big idea. Shown, no longer set. */
   unconfirmed?: boolean;
 }
 
@@ -185,6 +191,10 @@ export interface PlanItem {
   needed: boolean;
   /** Still to crack: unknown and set aside, or needed only through something set aside. */
   setAside: boolean;
+  /** Placed by a "Where you are" answer: teaching starts above it (not known, not taught). */
+  placed?: boolean;
+  /** Under a placed idea only: not on the plan. */
+  covered?: boolean;
   /** Ids of plan items this one rests on. */
   premiseIds: string[];
 }

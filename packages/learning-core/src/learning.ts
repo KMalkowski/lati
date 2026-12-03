@@ -16,7 +16,14 @@ export interface EvidenceLike {
   type: EvidenceType;
   confidence: Confidence | null;
   createdAt: string;
+  /** The card that produced it, if any ("measure" clicks place an idea in its goal; they never make it known). */
+  cardKind?: string | null;
+  /** Answered in the learner's own words (false: a pick from choices; null: recorded before this was kept). */
+  written?: boolean | null;
 }
+
+/** A "Where you are" click: it places an idea in its goal and never counts towards known. */
+export const isMeasureClick = (e: { cardKind?: string | null }) => e.cardKind === "measure";
 
 const VERDICT_TYPES = new Set<EvidenceType>([
   "explained_back",
@@ -39,7 +46,7 @@ export const isVerdict = (type: EvidenceType) => VERDICT_TYPES.has(type);
 export function isKnown(evidence: readonly EvidenceLike[]): boolean {
   let latest: EvidenceLike | null = null;
   for (const e of evidence) {
-    if (!VERDICT_TYPES.has(e.type)) continue;
+    if (!VERDICT_TYPES.has(e.type) || isMeasureClick(e)) continue;
     if (latest === null || e.createdAt >= latest.createdAt) latest = e;
   }
   if (latest === null) return false;
@@ -47,10 +54,21 @@ export function isKnown(evidence: readonly EvidenceLike[]): boolean {
   return POSITIVE_TYPES.has(latest.type) && !isGuess(latest.confidence);
 }
 
+/**
+ * A goal's target is reached only through a written answer or the learner's own "I know this": a right pick from
+ * choices (a click while measuring, a choice check in another goal, a Practice pick) never closes a goal, though a
+ * miss or a guess, however given, still undoes it. An old answer no card could vouch for as written (`written` null)
+ * doesn't count; evidence that doesn't carry the mark at all (`written` undefined) is taken as written.
+ */
+export function isReached(evidence: readonly EvidenceLike[]): boolean {
+  const pickedPass = (e: EvidenceLike) => POSITIVE_TYPES.has(e.type) && !isGuess(e.confidence) && (e.written === false || e.written === null);
+  return isKnown(evidence.filter((e) => !pickedPass(e)));
+}
+
 export function isSelfReported(evidence: readonly EvidenceLike[]): boolean {
   let latest: EvidenceLike | null = null;
   for (const e of evidence) {
-    if (!VERDICT_TYPES.has(e.type)) continue;
+    if (!VERDICT_TYPES.has(e.type) || isMeasureClick(e)) continue;
     if (latest === null || e.createdAt >= latest.createdAt) latest = e;
   }
   return latest?.type === "self_reported";
@@ -58,7 +76,7 @@ export function isSelfReported(evidence: readonly EvidenceLike[]): boolean {
 
 /** Maps a graded card to evidence. A partial answer is not a pass. */
 export function evidenceForVerdict(
-  kind: "measure" | "check" | "problem",
+  kind: "measure" | "check" | "problem" | "probe",
   verdict: Verdict,
 ): EvidenceType {
   const pass = verdict === "correct";
@@ -75,6 +93,13 @@ export interface GoalClaimState {
   known: boolean;
   /** Has any verdict evidence recorded in this goal (measured). */
   measured: boolean;
+  /**
+   * Placed by a "Where you are" click in this goal: the floor sits here, so the plan stops descending (like a known
+   * claim), but it isn't known anywhere and isn't taught.
+   */
+  placed?: boolean;
+  /** Its latest verdict in this goal is a miss (or a guess): where the learner's reasoning runs out. */
+  missed?: boolean;
 }
 
 /**
@@ -97,7 +122,7 @@ export function neededClaims(claims: readonly GoalClaimState[], edges: readonly 
     if (needed.has(id)) continue;
     needed.add(id);
     const c = byId.get(id)!;
-    if (c.known || c.parked) continue;
+    if (c.known || c.parked || c.placed) continue;
     for (const p of premises.get(id) ?? []) stack.push(p);
   }
   return needed;
@@ -115,7 +140,7 @@ export function setAsideCount(claims: readonly GoalClaimState[], edges: readonly
   );
   let n = 0;
   for (const c of claims) {
-    if (c.known || (needed.has(c.claimId) && !c.parked)) continue;
+    if (c.known || c.placed || (needed.has(c.claimId) && !c.parked)) continue;
     if (c.parked || ifUnparked.has(c.claimId)) n++;
   }
   return n;
@@ -131,57 +156,8 @@ export function planOrder(claims: readonly GoalClaimState[], edges: readonly Edg
   const needed = neededClaims(claims, edges);
   return ordered.filter((id) => {
     const c = byId.get(id)!;
-    return needed.has(id) && !c.known && !c.parked;
+    return needed.has(id) && !c.known && !c.parked && !c.placed;
   });
-}
-
-/**
- * Unknown, unparked claims whose in-goal premises are all known or parked.
- * That's where teaching starts.
- */
-export function frontier(claims: readonly GoalClaimState[], edges: readonly EdgeLike[]): string[] {
-  const byId = new Map(claims.map((c) => [c.claimId, c]));
-  return planOrder(claims, edges).filter((id) =>
-    edges
-      .filter((e) => e.claimId === id && byId.has(e.premiseId))
-      .every((e) => {
-        const p = byId.get(e.premiseId)!;
-        return p.known || p.parked;
-      }),
-  );
-}
-
-/**
- * Measure walks top-down. A claim still needs measuring when it has no
- * evidence yet and is reachable from a target through claims that were
- * measured and found unknown. Anything under a known claim is skipped.
- * Returns the claims still to measure, top-down; empty means Measure is done.
- */
-export function claimsToMeasure(claims: readonly GoalClaimState[], edges: readonly EdgeLike[]): string[] {
-  const byId = new Map(claims.map((c) => [c.claimId, c]));
-  const premises = new Map<string, string[]>();
-  for (const e of edges) {
-    if (!byId.has(e.premiseId) || !byId.has(e.claimId)) continue;
-    const list = premises.get(e.claimId);
-    if (list) list.push(e.premiseId);
-    else premises.set(e.claimId, [e.premiseId]);
-  }
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const queue = claims.filter((c) => c.target).map((c) => c.claimId);
-  while (queue.length > 0) {
-    const id = queue.shift()!;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const c = byId.get(id)!;
-    if (c.parked || c.known) continue;
-    if (!c.measured) {
-      out.push(id);
-      continue;
-    }
-    for (const p of premises.get(id) ?? []) queue.push(p);
-  }
-  return out;
 }
 
 export function goalDone(claims: readonly GoalClaimState[]): boolean {

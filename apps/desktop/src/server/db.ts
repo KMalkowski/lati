@@ -12,7 +12,16 @@ export type Db = DatabaseSync;
 
 const ulidFactory = monotonicFactory();
 export const newId = (): string => ulidFactory();
-export const nowIso = (): string => new Date().toISOString();
+let lastNow = 0;
+/**
+ * Now, as an ISO time that never repeats or goes back: a skip or rescope can't share a millisecond with a click. A
+ * burst of writes can run it a few milliseconds ahead of the wall clock; it catches up as soon as writes pause. Code
+ * that compares against these stamps should take "now" from here too.
+ */
+export const nowIso = (): string => {
+  lastNow = Math.max(Date.now(), lastNow + 1);
+  return new Date(lastNow).toISOString();
+};
 
 const SYNCED_TABLES = [
   "claims",
@@ -267,6 +276,45 @@ const MIGRATIONS: Migration[] = [
     if (!has("goals", "no_date")) db.exec("ALTER TABLE goals ADD COLUMN no_date INTEGER NOT NULL DEFAULT 0");
     // Where the question budget starts counting: reset when the scope changes.
     if (!has("goals", "measure_from")) db.exec("ALTER TABLE goals ADD COLUMN measure_from TEXT");
+  },
+  // 11: whether an answer was written in the learner's own words (an open goal's target is reached only that way, or
+  // by "I know this"), read back for earlier answers from the cards they graded.
+  (db) => {
+    const has = (db.prepare("PRAGMA table_info(evidence)").all() as { name: string }[]).some((c) => c.name === "written");
+    if (!has) db.exec("ALTER TABLE evidence ADD COLUMN written INTEGER");
+    // Read each graded answer off the card it graded: a click is a pick; a check or problem is written unless its
+    // card had choices. The k-th graded card on a claim (of a kind, in a chat) goes with the k-th answer recorded for
+    // it; times can't pair them, since a job's evidence takes its commit time, after a recheck it asked. Where the
+    // counts disagree, the rows stay null (not vouched for as written).
+    db.exec("UPDATE evidence SET written = 0 WHERE written IS NULL AND card_kind = 'measure'");
+    const rows = db
+      .prepare("SELECT id, claim_id, chat_id, card_kind FROM evidence WHERE written IS NULL AND card_kind IN ('check', 'problem') AND chat_id IS NOT NULL AND job_id IS NULL ORDER BY created_at, id")
+      .all() as { id: string; claim_id: string; chat_id: string; card_kind: string }[];
+    const groups = new Map<string, string[]>();
+    for (const r of rows) {
+      const key = `${r.chat_id} ${r.card_kind} ${r.claim_id}`;
+      groups.set(key, [...(groups.get(key) ?? []), r.id]);
+    }
+    const graded = new Map<string, boolean[]>();
+    const chats = new Set(rows.map((r) => r.chat_id));
+    const messages = db.prepare("SELECT parts FROM messages WHERE chat_id = ? ORDER BY created_at, id");
+    for (const chatId of chats) {
+      for (const m of messages.all(chatId) as { parts: string }[]) {
+        for (const p of JSON.parse(m.parts) as { type: string; card?: { kind: string; claimIds: string[]; choices: unknown; verdict: unknown } }[]) {
+          if (p.type !== "card" || !p.card || p.card.verdict == null) continue;
+          for (const claimId of p.card.claimIds) {
+            const key = `${chatId} ${p.card.kind} ${claimId}`;
+            graded.set(key, [...(graded.get(key) ?? []), Array.isArray(p.card.choices) && p.card.choices.length > 0]);
+          }
+        }
+      }
+    }
+    const set = db.prepare("UPDATE evidence SET written = ? WHERE id = ?");
+    for (const [key, ids] of groups) {
+      const cards = graded.get(key) ?? [];
+      if (cards.length !== ids.length) continue;
+      ids.forEach((id, k) => set.run(cards[k] ? 0 : 1, id));
+    }
   },
 ];
 

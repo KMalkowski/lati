@@ -11,6 +11,8 @@ export interface ClaimLine {
   statement: string;
   status: ClaimStatus;
   target?: boolean;
+  /** What "Where you are" found here: "placed" (the floor), "missed", "past the edge", "untested". */
+  tag?: string;
   premiseIds?: string[];
 }
 
@@ -27,7 +29,7 @@ export function formatClaims(claims: readonly ClaimLine[]): string {
   if (claims.length === 0) return "(none)";
   return claims
     .map((c) => {
-      const tags = [c.status, c.target ? "target" : null].filter(Boolean).join(", ");
+      const tags = [c.status, c.target ? "target" : null, c.tag ?? null].filter(Boolean).join(", ");
       const rests = c.premiseIds && c.premiseIds.length > 0 ? ` — rests on ${c.premiseIds.join(", ")}` : "";
       return `- [${c.id}] ${c.name} (${tags}): ${c.statement}${rests}`;
     })
@@ -73,18 +75,18 @@ export function draftJob(input: { goal: string; learnerMessage: string | null })
 export function measureJob(input: {
   goal: string;
   claims: readonly ClaimLine[];
-  toMeasure: readonly ClaimLine[];
   answered: AnsweredCard | null;
   /** The last question got "I don't know", which Lati recorded itself (no grading needed). */
   skippedLast?: boolean;
+  /** What to ask now, as Lati worked it out. */
+  next: string;
 }): string {
   return job([
     `Goal: ${input.goal}`,
     `Draft claims:\n${formatClaims(input.claims)}`,
     input.answered ? `The learner answered:\n${formatAnswer(input.answered)}\n\nGrade it first.` : "",
-    input.skippedLast && !input.answered ? "They answered \"I don't know\" to your last question; Lati recorded it as not held." : "",
-    `Still to measure (top-down):\n${formatClaims(input.toMeasure)}`,
-    "Ask the next measure question.",
+    input.skippedLast && !input.answered ? "They answered \"I don't know\" to your last question; Lati recorded it." : "",
+    input.next,
   ]);
 }
 
@@ -95,7 +97,18 @@ export function teachJob(input: {
   attempt: number;
   answered: AnsweredCard | null;
   note: string | null;
+  /** "probe": find out first whether they hold it, in their own words, before any teaching. */
+  mode?: "probe" | "teach";
 }): string {
+  if (input.mode === "probe" && !input.answered) {
+    return job([
+      `Goal: ${input.goal}`,
+      `Claim to probe now:\n${formatClaims([input.current])}`,
+      `It rests on:\n${formatClaims(input.premises)}`,
+      input.note ?? "",
+      'Probe it: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", no choices, with a modelSolution). Don\'t teach, hint or predict first.',
+    ]);
+  }
   return job([
     `Goal: ${input.goal}`,
     `Claim to teach now:\n${formatClaims([input.current])}`,
@@ -104,7 +117,11 @@ export function teachJob(input: {
     input.note ?? "",
     input.answered
       ? `The learner answered:\n${formatAnswer(input.answered)}\n\n${
-          input.answered.kind === "check" ? "Grade it first." : input.answered.answer.dontKnow ? "Explain it directly, then check." : "Resolve the prediction, then explain."
+          input.answered.kind === "check" || input.answered.kind === "probe"
+            ? "Grade it first."
+            : input.answered.answer.dontKnow
+              ? "Explain it directly, then check."
+              : "Resolve the prediction, then explain."
         }`
       : "Start teaching this claim.",
   ]);

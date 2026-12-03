@@ -25,6 +25,10 @@
   --color-parked-soft: #faf0dc;
   --color-warn: #b45309;
   --color-warn-soft: #fdf3e5;
+  /* Deleting: red, kept apart from the amber of warnings. */
+  --color-danger: #c4382b;
+  --color-danger-solid: #c4382b;
+  --color-danger-ink: #ffffff;
   --color-edge: #b9b7af;
 
 }
@@ -50,6 +54,9 @@
     --color-parked-soft: #33291a;
     --color-warn: #f0a050;
     --color-warn-soft: #33261a;
+    --color-danger: #f07167;
+    --color-danger-solid: #b8392f;
+    --color-danger-ink: #ffffff;
     --color-edge: #6b6a64;
   }
 }

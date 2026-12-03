@@ -10,6 +10,7 @@ import {
 import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { Sidebar } from "./components/Sidebar.tsx";
+import { Toaster } from "./components/Toaster.tsx";
 import { bridge } from "./lib/rpc.ts";
 import { ChatPage } from "./routes/Chat.tsx";
 import { GraphPage } from "./routes/Graph.tsx";
@@ -37,6 +38,7 @@ function Shell() {
       <Sidebar />
       <main className="relative flex min-w-0 flex-1 flex-col border-l border-line bg-canvas">
         <Outlet />
+        <Toaster />
       </main>
     </div>
   );

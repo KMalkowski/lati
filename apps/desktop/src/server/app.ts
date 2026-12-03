@@ -30,6 +30,8 @@ export interface AppHost {
   /** Opens a save dialog; null when cancelled. */
   pickSaveFile(title: string, defaultName: string): Promise<string | null>;
   homeDir: string;
+  /** Writes text to the system clipboard. Absent in tests. */
+  copyText?(text: string): void;
   /** Encrypts and decrypts secrets at rest (Electron safeStorage, backed by the Keychain). Absent in tests. */
   secrets?: { encrypt(plain: string): Promise<string>; decrypt(cipher: string): Promise<string> };
 }
@@ -192,18 +194,27 @@ export class LatiApp {
         return { ok: true };
       }
       case "chats.delete": {
-        const { chatId } = input as RpcInput<"chats.delete">;
-        if (!repo.chat(chatId)) throw new Error("Chat not found.");
-        // Undo the running job's pending writes in the same breath as the delete.
-        engine.cancel(chatId);
-        const running = engine.jobState(chatId);
+        const { chatIds } = input as RpcInput<"chats.delete">;
+        const ids = [...new Set(chatIds)].filter((id) => repo.chat(id));
+        if (ids.length === 0) throw new Error("Chat not found.");
+        // Undo running jobs' pending writes in the same breath as the delete; only once that has committed are the
+        // tutors stopped and their queues dropped (a delete that fails leaves them working).
         transaction(repo.db, () => {
-          if (running) repo.discardJob(running.id, "cancelled", null);
-          repo.deleteChat(chatId);
+          for (const id of ids) {
+            const running = engine.jobState(id);
+            if (running) repo.discardJob(running.id, "cancelled", null);
+            repo.deleteChat(id);
+          }
         });
-        const sessions = path.join(this.dataDir, "sessions");
-        const dir = path.resolve(sessions, chatId);
-        if (path.dirname(dir) === path.resolve(sessions)) await rm(dir, { recursive: true, force: true });
+        for (const id of ids) engine.forget(id);
+        // The chats are gone; a tutor folder that won't go is only clutter, and must not make the delete look failed.
+        const sessions = path.resolve(this.dataDir, "sessions");
+        await Promise.all(
+          ids.map(async (id) => {
+            const dir = path.resolve(sessions, id);
+            if (path.dirname(dir) === sessions) await rm(dir, { recursive: true, force: true }).catch((e: unknown) => console.warn(`Couldn't remove ${dir}:`, e));
+          }),
+        );
         this.emit({ type: "chats.changed" });
         this.emit({ type: "graph.changed" });
         return { ok: true };
@@ -317,6 +328,12 @@ export class LatiApp {
         if (!file) return null;
         await writeFile(file, JSON.stringify(this.exportAll(), null, 2));
         return { path: file };
+      }
+      case "app.copyText": {
+        const { text } = input as RpcInput<"app.copyText">;
+        if (!this.host.copyText) throw new Error("Copying isn't available here.");
+        this.host.copyText(text);
+        return { ok: true };
       }
     }
   }

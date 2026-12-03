@@ -429,7 +429,8 @@ export const RpcInputs = {
   "chats.cancel": z.object({ chatId: Id }),
   "chats.retry": z.object({ chatId: Id }),
   "chats.rename": z.object({ chatId: Id, title: z.string().trim().min(1).max(200) }),
-  "chats.delete": z.object({ chatId: Id }),
+  /** One chat, or a whole sidebar section ("Delete all finished"). */
+  "chats.delete": z.object({ chatIds: z.array(Id).min(1).max(5_000) }),
   "chats.read": z.object({ chatId: Id }),
   "goals.planAction": z.object({
     goalId: Id,
@@ -467,6 +468,8 @@ export const RpcInputs = {
     claudeProxyToken: z.string().max(500).nullable().optional(),
   }),
   "data.export": z.object({}),
+  /** The renderer can't reach the clipboard (every web permission is denied), so main writes it. */
+  "app.copyText": z.object({ text: z.string().min(1).max(10_000) }),
 } as const;
 
 export type RpcMethod = keyof typeof RpcInputs;
@@ -511,6 +514,7 @@ export interface RpcOutputs {
   "prompts.reset": PromptView;
   "settings.save": Settings;
   "data.export": { path: string } | null;
+  "app.copyText": { ok: true };
 }
 
 export type RpcResult<M extends RpcMethod> =

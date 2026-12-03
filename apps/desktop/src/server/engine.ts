@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import type {
   Card,
@@ -501,6 +501,18 @@ export class Engine {
     }
   }
 
+  /**
+   * The chat was deleted (its jobs went with it): drop its waiting jobs and stop the running one, quietly (no
+   * "wasn't sent" notice). The running job's own cleanup forgets the chat once it unwinds.
+   */
+  forget(chatId: string): void {
+    const rt = this.runtimes.get(chatId);
+    if (!rt) return;
+    rt.queue = [];
+    if (rt.running) rt.running.abort.abort();
+    else this.runtimes.delete(chatId);
+  }
+
   private shuttingDown = false;
 
   /** If a quit was called off after shutdown(), start draining again. */
@@ -567,7 +579,9 @@ export class Engine {
   }
 
   private async drain(chatId: string): Promise<void> {
-    const rt = this.rt(chatId);
+    // Deleted before its turn came: nothing to run, and nothing to bring back.
+    const rt = this.runtimes.get(chatId);
+    if (!rt) return;
     while (!rt.running && rt.queue.length > 0 && !this.shuttingDown) {
       const { input, jobId } = rt.queue.shift()!;
       try {
@@ -691,9 +705,14 @@ export class Engine {
     const running = rt.running;
     rt.running = null;
     if (!this.repo.chat(chatId)) {
-      // The chat was deleted while this ran.
+      // The chat was deleted while this ran. Its tutor may have written to its folder while stopping.
       this.repo.discardJob(jobId, "cancelled", null);
       this.runtimes.delete(chatId);
+      try {
+        rmSync(path.join(this.deps.sessionsDir, chatId), { recursive: true, force: true });
+      } catch (error) {
+        console.warn("[lati] couldn't remove a deleted chat's folder", error);
+      }
       return;
     }
     const discard = (status: "cancelled" | "failed", message: string | null, notice: MessagePart) => {
@@ -893,7 +912,7 @@ export class Engine {
       ctx.deltaTimer = null;
       signal.removeEventListener("abort", onParentAbort);
       const superseded = this.runtimes.get(chatId)?.running?.superseded === true;
-      if (streaming.trim() && !ctx.askedCard && !superseded) this.appendPart(ctx, { type: "text", text: streaming });
+      if (streaming.trim() && !ctx.askedCard && !superseded && this.repo.chat(chatId)) this.appendPart(ctx, { type: "text", text: streaming });
     }
   }
 

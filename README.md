@@ -19,6 +19,20 @@ pnpm check      # typecheck, lint, tests
 
 `pnpm build && pnpm start` runs the production bundle. Data lives in `~/Library/Application Support/Lati/data` (override with `LATI_DATA_DIR`).
 
+### Looking into a thread
+
+Every chat's "···" menu (in the sidebar or the chat's header) has **Copy chat ID**. With that ID:
+
+```bash
+pnpm thread list            # recent chats: id, stage, messages, failed jobs, misses
+pnpm thread <chatId>        # the goal and plan, every message and card with the answer and verdict,
+                            # each tutor job and its error, the evidence recorded, and the tutor's
+                            # own Claude Code transcript (prompts, tool calls, tool results)
+pnpm thread <chatId> --full # nothing cut short; --prompts adds edited tutor prompts
+```
+
+It opens the database read-only, so it's safe while Lati runs, and never reads Lati's settings (where the proxy token is kept). It works while the chat exists: deleting a chat deletes what the report is built from.
+
 ## How it fits together
 
 ```

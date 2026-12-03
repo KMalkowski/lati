@@ -11,7 +11,8 @@
     "typecheck": "pnpm -r typecheck",
     "lint": "oxlint .",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm lint && pnpm test"
+    "check": "pnpm typecheck && pnpm lint && pnpm test",
+    "thread": "node apps/desktop/scripts/thread.ts"
   },
   "devDependencies": {
     "oxlint": "^1.95.0",

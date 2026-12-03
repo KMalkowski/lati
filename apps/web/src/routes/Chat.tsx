@@ -1,8 +1,10 @@
 import type { Card, CardAnswer, ChatView, Message, MessagePart, ServerEvent } from "@lati/contracts";
-import { useNavigate, useParams } from "@tanstack/react-router";
-import { AlertTriangle, Info, MoreHorizontal, PanelRight, Pencil, RotateCw, Sparkles, Trash2 } from "lucide-react";
+import { useParams } from "@tanstack/react-router";
+import { AlertTriangle, Info, MoreHorizontal, PanelRight, RotateCw, Sparkles } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CardView } from "../components/CardView.tsx";
+import { useChatActions, useRename } from "../components/ChatActions.tsx";
+import { anchorBelow, Menu, type MenuAnchor } from "../components/Menu.tsx";
 import { Composer } from "../components/Composer.tsx";
 import { burndownStatus } from "../components/Burndown.tsx";
 import { GoalPanel } from "../components/GoalPanel.tsx";
@@ -47,39 +49,24 @@ export function ChatPage() {
     if (data) void rpc("chats.read", { chatId }).catch(() => {});
   }, [chatId, lastMessageId, Boolean(data)]);
 
-  if (error) return <div className="grid h-full place-items-center text-ink-2">{error}</div>;
+  // A refetch that fails (the chat was just deleted, and the app is on its way Home) keeps what's on screen.
+  if (error && !data) return <div className="grid h-full place-items-center text-ink-2">{error}</div>;
   if (!data) return <div className="drag h-[52px]" />;
-  return <ChatBody view={data} streaming={streaming} />;
+  // Keyed by chat: nothing in progress (a rename, a menu) carries over to the next chat.
+  return <ChatBody key={chatId} view={data} streaming={streaming} />;
 }
 
 function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | null }) {
   const { chat, messages, job, goal } = view;
-  const navigate = useNavigate();
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const openCardId = view.openCardId;
   const lastCardId = useMemo(() => findLastCard(messages)?.id ?? null, [messages]);
-  const [menu, setMenu] = useState(false);
-  // Renamed in place (Electron has no prompt()): Enter or leaving the box saves, Escape cancels.
-  const [renaming, setRenaming] = useState(false);
-  const [title, setTitle] = useState(chat.title);
-  // A ref, not state: Escape (or Enter) then the box's blur must not save twice, or save a cancelled edit.
-  const editing = useRef(false);
-  const startRename = () => {
-    setTitle(chat.title);
-    editing.current = true;
-    setRenaming(true);
-  };
-  const stopRename = () => {
-    editing.current = false;
-    setRenaming(false);
-  };
-  const saveTitle = async () => {
-    if (!editing.current) return;
-    stopRename();
-    const next = title.trim();
-    if (next && next !== chat.title) await rpc("chats.rename", { chatId: chat.id, title: next }).catch(() => {});
-  };
+  const [menu, setMenu] = useState<MenuAnchor | null>(null);
+  const actions = useChatActions();
+  const menuButton = useRef<HTMLButtonElement>(null);
+  // Finished from the keyboard, focus goes to the "···" that offers Rename.
+  const rename = useRename(chat, () => menuButton.current);
   const narrow = useNarrow(1100);
   const [panelOpen, setPanelOpen] = useState<boolean | null>(null);
   const showPanel = goal !== null && (panelOpen ?? !narrow);
@@ -138,32 +125,15 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
     <div className="relative flex h-full min-h-0">
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="drag flex h-[52px] shrink-0 items-center gap-3 border-b border-line/70 px-5">
-          {renaming ? (
-            <form
-              className="no-drag min-w-0 flex-1"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void saveTitle();
-              }}
-            >
+          {rename.renaming ? (
+            <form className="no-drag min-w-0 flex-1" onSubmit={rename.onSubmit}>
               <input
-                autoFocus
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                onBlur={() => void saveTitle()}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    stopRename();
-                  }
-                }}
-                maxLength={200}
-                aria-label="Chat name"
-                className="w-full max-w-[420px] rounded-md border border-line-strong bg-surface px-2 py-0.5 text-[13.5px] font-medium text-ink outline-none"
+                {...rename.inputProps}
+                className="w-full max-w-[420px] rounded-md border border-accent/70 bg-surface px-2 py-0.5 text-[13.5px] font-medium text-ink outline-none"
               />
             </form>
           ) : (
-            <h1 className="no-drag min-w-0 truncate text-[13.5px] font-medium text-ink" onDoubleClick={startRename} title="Double-click to rename">
+            <h1 className="no-drag min-w-0 truncate text-[13.5px] font-medium text-ink" onDoubleClick={rename.start} title="Double-click to rename">
               {chat.title}
             </h1>
           )}
@@ -193,35 +163,20 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
             </button>
           )}
           <div className={cx("no-drag relative", !goal && "ml-auto")}>
-            <button type="button" onClick={() => setMenu((m) => !m)} className="grid size-7 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink" title="More">
+            <button
+              type="button"
+              ref={menuButton}
+              onClick={(e) => setMenu(menu ? null : anchorBelow(e.currentTarget))}
+              aria-label="Chat actions"
+              aria-haspopup="menu"
+              aria-expanded={menu !== null}
+              className={cx("grid size-7 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink", menu && "bg-ink/5 text-ink")}
+              title="Rename, copy ID, delete"
+            >
               <MoreHorizontal size={16} />
             </button>
-            {menu && (
-              <div className="absolute top-8 right-0 z-10 w-44 rounded-lg border border-line bg-surface p-1 shadow-lg" onMouseLeave={() => setMenu(false)}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenu(false);
-                    startRename();
-                  }}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px] text-ink-2 hover:bg-raised hover:text-ink"
-                >
-                  <Pencil size={13} /> Rename
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    setMenu(false);
-                    if (!confirm(`Delete “${chat.title}”? Claims it added stay in your graph.`)) return;
-                    await rpc("chats.delete", { chatId: chat.id });
-                    void navigate({ to: "/" });
-                  }}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px] text-warn hover:bg-raised"
-                >
-                  <Trash2 size={13} /> Delete
-                </button>
-              </div>
-            )}
+            {menu && <Menu anchor={menu} label={chat.title} items={actions.itemsFor({ ...chat, running: Boolean(job) }, rename.start)} onClose={() => setMenu(null)} />}
+            {actions.dialog}
           </div>
         </header>
 

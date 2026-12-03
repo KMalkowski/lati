@@ -1,9 +1,11 @@
 import type { ChatSummary, ServerEvent } from "@lati/contracts";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { ChevronRight, Dumbbell, LoaderCircle, MessageSquare, Network, Plus, Settings, Target } from "lucide-react";
+import { ChevronRight, Dumbbell, LoaderCircle, MessageSquare, MoreHorizontal, Network, Plus, Settings, Target, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { cx, relativeTime, STAGES } from "../lib/format.ts";
 import { rpc, useRpc } from "../lib/rpc.ts";
+import { useChatActions, useRename } from "./ChatActions.tsx";
+import { anchorBelow, anchorUnder, Menu, type MenuAnchor, type MenuItem } from "./Menu.tsx";
 
 const refresh = (e: ServerEvent) => e.type === "chats.changed" || e.type === "providers.changed" || e.type === "graph.changed";
 
@@ -23,6 +25,8 @@ export function Sidebar() {
   const others = chats.filter((c) => c.kind !== "goal");
   const claude = data?.providers.find((p) => p.id === "claude");
   const claudeOk = claude?.installed && claude.authenticated !== false;
+  const actions = useChatActions();
+  const row = (c: ChatSummary) => <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} actions={actions} />;
   const due = data?.practice.due ?? 0;
   const fresh = data?.practice.fresh ?? 0;
 
@@ -68,39 +72,41 @@ export function Sidebar() {
           {goals.length === 0 ? (
             <p className="px-2.5 py-1 text-[12.5px] text-ink-3">{finished.length > 0 ? "None in progress." : "No goals yet."}</p>
           ) : (
-            goals.map((c) => <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} />)
+            goals.map(row)
           )}
         </Section>
         {finished.length > 0 && (
           <div className="mb-4">
-            <button
-              type="button"
-              onClick={toggleFinished}
-              aria-expanded={showFinished}
-              className="flex w-full items-center gap-1 px-2.5 pb-1 text-[11px] font-medium tracking-wide text-ink-3 uppercase transition hover:text-ink-2"
-            >
-              <ChevronRight size={12} className={cx("transition", showFinished && "rotate-90")} />
-              Finished
-              <span className="ml-auto font-normal tabular-nums">{finished.length}</span>
-            </button>
-            {/* The open chat stays listed even while the section is folded. */}
-            <div className="space-y-px">
-              {finished
-                .filter((c) => showFinished || path === `/chat/${c.id}`)
-                .map((c) => (
-                  <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} />
-                ))}
+            <div className="group/section relative flex h-6 items-center">
+              <button
+                type="button"
+                onClick={toggleFinished}
+                aria-expanded={showFinished}
+                className="flex h-full min-w-0 flex-1 items-center gap-1 px-2.5 text-[11px] font-medium tracking-wide text-ink-3 uppercase transition hover:text-ink-2"
+              >
+                <ChevronRight size={12} className={cx("transition", showFinished && "rotate-90")} />
+                Finished
+                {/* Right-aligned with the rows' times; the "···" takes this spot on hover. */}
+                <span className={cx("ml-auto font-normal tabular-nums", finished.length > 1 && "group-hover/section:invisible group-has-[[aria-haspopup]:focus-visible]/section:invisible group-has-[[aria-haspopup][aria-expanded=true]]/section:invisible")}>
+                  {finished.length}
+                </span>
+              </button>
+              {finished.length > 1 && <SectionMenu label="Finished goals" items={[{ label: `Delete all ${finished.length} finished goals…`, icon: <Trash2 size={13} />, danger: true, onSelect: () => actions.askDelete(finished, "finished goals") }]} />}
             </div>
+            {/* The open chat stays listed even while the section is folded. */}
+            <div className="mt-1 space-y-px">{finished.filter((c) => showFinished || path === `/chat/${c.id}`).map(row)}</div>
           </div>
         )}
         {others.length > 0 && (
-          <Section title="Sessions">
-            {others.map((c) => (
-              <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} />
-            ))}
+          <Section
+            title="Sessions"
+            menu={others.length > 1 && <SectionMenu label="Sessions" items={[{ label: `Delete all ${others.length} sessions…`, icon: <Trash2 size={13} />, danger: true, onSelect: () => actions.askDelete(others, "sessions") }]} />}
+          >
+            {others.map(row)}
           </Section>
         )}
       </div>
+      {actions.dialog}
 
       <div className="border-t border-line/70 p-2">
         <Link
@@ -149,46 +155,120 @@ function NavItem(props: { icon: ReactNode; label: string; to?: string; onClick?:
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, menu, children }: { title: string; menu?: ReactNode; children: ReactNode }) {
   return (
     <div className="mb-4">
-      <h3 className="px-2.5 pb-1 text-[11px] font-medium tracking-wide text-ink-3 uppercase">{title}</h3>
-      <div className="space-y-px">{children}</div>
+      <div className="group/section relative flex h-6 items-center">
+        <h3 className="min-w-0 flex-1 px-2.5 text-[11px] font-medium tracking-wide text-ink-3 uppercase">{title}</h3>
+        {menu}
+      </div>
+      <div className="mt-1 space-y-px">{children}</div>
     </div>
   );
 }
 
-function ChatRow({ chat, active }: { chat: ChatSummary; active: boolean }) {
+/** A section's own actions ("Delete all…"), behind a "···" that shows on hover, where the rows show their "···". */
+function SectionMenu({ label, items }: { label: string; items: MenuItem[] }) {
+  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={(e) => setAnchor(anchor ? null : anchorBelow(e.currentTarget, e.currentTarget.parentElement))}
+        aria-label={`${label}: more`}
+        aria-haspopup="menu"
+        aria-expanded={anchor !== null}
+        title="More"
+        className={cx(
+          "absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded text-ink-3 opacity-0 transition group-hover/section:opacity-100 hover:bg-ink/10 hover:text-ink focus-visible:opacity-100",
+          anchor && "bg-ink/10 text-ink opacity-100",
+        )}
+      >
+        <MoreHorizontal size={14} />
+      </button>
+      {anchor && <Menu anchor={anchor} items={items} label={label} onClose={() => setAnchor(null)} />}
+    </>
+  );
+}
+
+function ChatRow({ chat, active, actions }: { chat: ChatSummary; active: boolean; actions: ReturnType<typeof useChatActions> }) {
   const stageIndex = chat.stage ? STAGES.findIndex((s) => s.id === chat.stage) : -1;
   const Icon = chat.kind === "goal" ? Target : chat.kind === "practice" ? Dumbbell : MessageSquare;
+  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
+  // Finished from the keyboard, focus goes back to the row.
+  const rename = useRename(chat, () => document.querySelector<HTMLElement>(`[data-chat-row="${chat.id}"]`));
+  const stages = chat.kind === "goal" && stageIndex >= 0 && (
+    <div className="mt-1 flex items-center gap-[3px]" aria-label={`Stage: ${chat.stage}`}>
+      {STAGES.map((s, i) => (
+        <span key={s.id} className={cx("h-[3px] flex-1 rounded-full", i < stageIndex ? "bg-known/70" : i === stageIndex ? "bg-accent" : "bg-line-strong/60")} />
+      ))}
+    </div>
+  );
+  const icon = <Icon size={14} className={cx("shrink-0", active || rename.renaming ? "text-ink-2" : "text-ink-3")} />;
+
+  // Same box and height as the row, so nothing below it moves. The box runs into the time's spot; the stage bar
+  // stops short of it, as in the row.
+  if (rename.renaming) {
+    return (
+      <form className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 rounded-md bg-ink/[0.07] px-2.5 py-1.5" onSubmit={rename.onSubmit}>
+        <span className={cx("flex", stages && "row-span-2")}>{icon}</span>
+        <input
+          {...rename.inputProps}
+          className="col-span-2 -mx-1.5 -my-px block min-w-0 rounded border border-accent/70 bg-surface px-1.5 text-[13px] leading-[18px] text-ink outline-none"
+        />
+        {stages && <div className="col-start-2">{stages}</div>}
+        {stages && <span className="min-w-6" />}
+      </form>
+    );
+  }
+
   return (
-    <Link
-      to="/chat/$chatId"
-      params={{ chatId: chat.id }}
-      className={cx(
-        "group flex items-center gap-2.5 rounded-md px-2.5 py-1.5 transition hover:bg-ink/5",
-        active && "bg-ink/[0.07]",
-      )}
+    <div
+      className="group relative"
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setAnchor(anchorUnder(e.currentTarget));
+      }}
     >
-      <Icon size={14} className={cx("shrink-0", active ? "text-ink-2" : "text-ink-3")} />
-      <div className="min-w-0 flex-1">
-        <div className={cx("truncate text-[13px]", active ? "text-ink" : "text-ink-2 group-hover:text-ink")}>{chat.title}</div>
-        {chat.kind === "goal" && stageIndex >= 0 && (
-          <div className="mt-1 flex items-center gap-[3px]" aria-label={`Stage: ${chat.stage}`}>
-            {STAGES.map((s, i) => (
-              <span key={s.id} className={cx("h-[3px] flex-1 rounded-full", i < stageIndex ? "bg-known/70" : i === stageIndex ? "bg-accent" : "bg-line-strong/60")} />
-            ))}
-          </div>
+      <Link
+        to="/chat/$chatId"
+        params={{ chatId: chat.id }}
+        data-chat-row={chat.id}
+        className={cx("flex items-center gap-2.5 rounded-md px-2.5 py-1.5 transition hover:bg-ink/5", (active || anchor) && "bg-ink/[0.07]")}
+      >
+        {icon}
+        <div className="min-w-0 flex-1">
+          <div className={cx("truncate text-[13px] leading-[18px]", active ? "text-ink" : "text-ink-2 group-hover:text-ink")}>{chat.title}</div>
+          {stages}
+        </div>
+        {/* Working: a spinner. A reply you haven't opened: the blue dot. Otherwise: when it last changed. The "···"
+            takes this spot on hover. */}
+        <span className={cx("flex min-w-6 shrink-0 justify-end group-hover:invisible group-has-[:focus-visible]:invisible", anchor?.trigger && "invisible")}>
+          {chat.running ? (
+            <LoaderCircle size={13} className="animate-spin text-ink-3" aria-label="Working" />
+          ) : chat.unread && !active ? (
+            <span className="size-2 rounded-full bg-accent" aria-label="Unread reply" title="Unread reply" />
+          ) : (
+            <span className="text-[11px] text-ink-3 tabular-nums">{relativeTime(chat.updatedAt)}</span>
+          )}
+        </span>
+      </Link>
+      <button
+        type="button"
+        onClick={(e) => setAnchor(anchor ? null : anchorBelow(e.currentTarget, e.currentTarget.parentElement))}
+        aria-label={`${chat.title}: more`}
+        aria-haspopup="menu"
+        aria-expanded={anchor !== null}
+        title="Rename, copy ID, delete"
+        className={cx(
+          "absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded text-ink-3 opacity-0 transition group-hover:opacity-100 group-has-[:focus-visible]:opacity-100 hover:bg-ink/10 hover:text-ink",
+          // Lit while its own menu is open; a right-click menu leaves it quiet.
+          anchor?.trigger && "bg-ink/10 text-ink opacity-100",
         )}
-      </div>
-      {/* Working: a spinner. A reply you haven't opened: the blue dot. Otherwise: when it last changed. */}
-      {chat.running ? (
-        <LoaderCircle size={13} className="shrink-0 animate-spin text-ink-3" aria-label="Working" />
-      ) : chat.unread && !active ? (
-        <span className="size-2 shrink-0 rounded-full bg-accent" aria-label="Unread reply" title="Unread reply" />
-      ) : (
-        <span className="shrink-0 text-[11px] text-ink-3 tabular-nums">{relativeTime(chat.updatedAt)}</span>
-      )}
-    </Link>
+      >
+        <MoreHorizontal size={14} />
+      </button>
+      {anchor && <Menu anchor={anchor} label={chat.title} items={actions.itemsFor(chat, rename.start)} onClose={() => setAnchor(null)} />}
+    </div>
   );
 }

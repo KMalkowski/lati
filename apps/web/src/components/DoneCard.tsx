@@ -1,9 +1,10 @@
-import type { GoalView, SkillHow } from "@lati/contracts";
-import { useNavigate } from "@tanstack/react-router";
-import { Check, Circle, CircleDot, Map as MapIcon, Plus, Sparkles } from "lucide-react";
+import type { GoalOutcome, GoalView, SkillHow } from "@lati/contracts";
+import { Check, Circle, Sparkles } from "lucide-react";
 import { cx } from "../lib/format.ts";
-import { rpc, useAction } from "../lib/rpc.ts";
+import { localDay, shortDay } from "../lib/dates.ts";
+import { lowerFirst, plural, spanLabel } from "../lib/tree.ts";
 import { PracticeGoal } from "./GoalPanel.tsx";
+import type { TreeActions } from "./TreeActions.tsx";
 
 const HOW: Record<SkillHow, string> = {
   written: "shown in writing",
@@ -14,18 +15,14 @@ const HOW: Record<SkillHow, string> = {
 };
 
 /**
- * A finished goal, said plainly: each skill and how it was shown (as of when it closed), then the subject's areas:
- * in this goal, reached in an earlier goal of its line, or not yet (each one click from being the next goal).
+ * A finished goal, said plainly. A tree goal: what you reached (each milestone and when, the final task passed on
+ * every criterion), or, wrapped up early, how far it got and Keep going. An older goal: each skill and how it was
+ * shown, as of when it closed.
  */
-export function DoneCard({ view }: { view: GoalView }) {
-  const navigate = useNavigate();
+export function DoneCard({ view, actions }: { view: GoalView; actions?: TreeActions }) {
   const { goal, outcome } = view;
-  const next = useAction(async (areaId: string) => {
-    const { chatId } = await rpc("goals.nextInLine", { goalId: goal.id, areaId });
-    void navigate({ to: "/chat/$chatId", params: { chatId } });
-  });
-  const map = useAction(() => rpc("goals.mapSubject", { goalId: goal.id }));
   if (!outcome) return null;
+  if (outcome.tree) return <TreeDone view={view} tree={outcome.tree} actions={actions} />;
 
   return (
     <div className="rise my-4 rounded-xl border border-known/30 bg-known-soft/40 p-4">
@@ -47,61 +44,81 @@ export function DoneCard({ view }: { view: GoalView }) {
           </ul>
         </>
       )}
-
-      {goal.scope ? (
-        <>
-          <p className="mt-4 text-[13px] text-ink-2">
-            Of <span className="font-medium text-ink">{goal.scope.subject}</span>:
-          </p>
-          <ul className="mt-1.5 space-y-1">
-            {outcome.areas.map((a) => (
-              <li key={a.id} className="flex items-center gap-2.5 rounded-lg px-1 py-1">
-                {a.mark === "here" ? (
-                  <CircleDot size={14} className="shrink-0 text-known" aria-label="In this goal" />
-                ) : a.mark === "earlier" ? (
-                  <Check size={14} className="shrink-0 text-known" aria-label="Reached in an earlier goal" />
-                ) : (
-                  <Circle size={14} className="shrink-0 text-ink-3" aria-label="Not yet" />
-                )}
-                <span className="min-w-0 flex-1" title={a.mark === "earlier" && a.skill ? `Reached in an earlier goal: ${a.skill}` : a.line}>
-                  <span className="text-[13px] text-ink">{a.name}</span>
-                  {a.mark === "here" && a.skill && <span className="text-[12px] text-ink-2"> · {a.skill}</span>}
-                  {a.mark === "earlier" && <span className="text-[12px] text-ink-3"> · reached in an earlier goal</span>}
-                  {a.mark === "open" && <span className="block text-[12px] text-ink-3">{a.line}</span>}
-                </span>
-                {a.mark === "open" && (
-                  <button
-                    type="button"
-                    disabled={next.busy}
-                    onClick={() => void next.run(a.id)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[12px] text-ink-2 transition hover:border-line-strong hover:text-ink disabled:opacity-60"
-                  >
-                    <Plus size={11} /> Make this my next goal
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </>
-      ) : (
-        <div className="mt-4 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-2">
-          <span>How big is this subject?</span>
-          <button
-            type="button"
-            disabled={map.busy}
-            onClick={() => void map.run()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-[12.5px] text-ink transition hover:border-line-strong disabled:opacity-60"
-          >
-            <MapIcon size={12} /> Map this subject
-          </button>
-        </div>
-      )}
-      {(next.error || map.error) && <p className="mt-2 text-[12px] text-warn">{next.error ?? map.error}</p>}
       {view.practicable > 0 && (
         <div className="mt-3 max-w-[260px]">
           <PracticeGoal goalTitle={goal.title} claimIds={view.plan.map((p) => p.claim.id)} />
         </div>
       )}
     </div>
+  );
+}
+
+const day = (iso: string) => shortDay(localDay(new Date(iso)));
+
+function TreeDone({ view, tree, actions }: { view: GoalView; tree: NonNullable<GoalOutcome["tree"]>; actions?: TreeActions | undefined }) {
+  const { goal } = view;
+  const wrapped = tree.closedReason === "wrapped";
+  const reached = tree.milestones.filter((m) => m.reachedAt);
+  const span = spanLabel(tree.startedAt, tree.closedAt);
+  const title = tree.capstone?.name ?? goal.title;
+  return (
+    <section className={cx("rise my-4 rounded-xl border p-4", wrapped ? "border-line bg-surface" : "border-known/35 bg-known-soft/45")}>
+      <p className={cx("flex items-center gap-1.5 text-[11px] font-medium tracking-wide uppercase", wrapped ? "text-ink-2" : "text-known")}>
+        <Sparkles size={12} /> {wrapped ? "Wrapped up" : "Goal reached"}
+      </p>
+      <h3 className="mt-1 text-[16px] leading-snug font-semibold text-ink">
+        {wrapped ? `You reached ${reached.length} of ${plural(tree.milestones.length, "milestone")}` : `You reached: ${title}`}
+      </h3>
+      <p className="mt-1 text-[13px] text-ink-2">
+        {wrapped
+          ? `${plural(tree.ideas, "idea")} learned along the way${span ? `, over ${span}` : ""}. The rest is here when you want it.`
+          : `${plural(tree.milestones.length, "milestone")}, ${plural(tree.ideas, "idea")}${span ? `, over ${span}` : ""}.`}
+      </p>
+      <ul className="mt-3 space-y-1.5">
+        {tree.milestones.map((m) => (
+          <li key={m.key} className="flex items-baseline gap-2.5 text-[13.5px]">
+            {m.reachedAt ? (
+              <Check size={13} strokeWidth={2.6} className="shrink-0 translate-y-0.5 text-known" aria-label="Reached" />
+            ) : (
+              <Circle size={12} className="shrink-0 translate-y-0.5 text-ink-3" aria-label="Not reached" />
+            )}
+            <span className="min-w-0">
+              <span className={m.reachedAt ? "font-medium text-ink" : "text-ink-2"}>{m.name}</span>
+              <span className="text-[12.5px] text-ink-2">
+                {m.skill && ` · ${m.reachedAt ? "you can " : "would let you "}${lowerFirst(m.skill).replace(/\.$/, "")}`}
+              </span>
+              <span className="block text-[11.5px] text-ink-3">{m.reachedAt ? `Reached in writing, ${day(m.reachedAt)}` : "Not reached"}</span>
+            </span>
+          </li>
+        ))}
+        {tree.capstone && (
+          <li className="flex items-baseline gap-2.5 border-t border-line pt-2 text-[13.5px]">
+            {tree.capstone.passed ? <Check size={13} strokeWidth={2.6} className="shrink-0 translate-y-0.5 text-known" /> : <Circle size={12} className="shrink-0 translate-y-0.5 text-ink-3" />}
+            <span className="min-w-0">
+              <span className={tree.capstone.passed ? "font-medium text-ink" : "text-ink-2"}>The final task</span>
+              <span className="text-[12.5px] text-ink-2"> · {tree.capstone.passed ? "passed on every criterion" : "not taken"}</span>
+              {tree.capstone.skill && <span className="block text-[11.5px] text-ink-3">{tree.capstone.skill}</span>}
+            </span>
+          </li>
+        )}
+      </ul>
+      <div className="mt-3.5 flex flex-wrap items-center gap-2">
+        {wrapped && actions && (
+          <button
+            type="button"
+            disabled={actions.busy !== null}
+            onClick={() => void actions.keepGoing()}
+            className="rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-semibold text-accent-ink transition hover:opacity-90 disabled:opacity-60"
+          >
+            Keep going
+          </button>
+        )}
+        {view.practicable > 0 && (
+          <div className="w-[220px] [&>button]:mt-0">
+            <PracticeGoal goalTitle={goal.title} claimIds={view.plan.map((p) => p.claim.id)} />
+          </div>
+        )}
+      </div>
+    </section>
   );
 }

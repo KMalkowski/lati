@@ -39,8 +39,8 @@ export function PlanCard({ view, onShowPath, scope }: { view: GoalView; onShowPa
   const days = Math.max(1, daysUntil(date) + 1);
   const perDay = Math.round((left / days) * 10) / 10;
   const start = useAction((chosen: string | null) => rpc("goals.start", { goalId: goal.id, endDate: chosen }));
-  // A mapped goal leads with what the learner will be able to do, and where teaching starts from what Measure found.
-  const skills = goal.scope ? plan.filter((p) => p.role === "target") : [];
+  // A goal whose targets carry skills leads with what the learner will be able to do, and where teaching starts.
+  const skills = plan.filter((p) => p.role === "target" && p.canDo);
   const steps = plan.filter((p) => p.needed && (p.status === "unknown" || p.status === "pending") && p.role !== "target");
   const placed = plan.filter((p) => p.placed).map((p) => p.claim.name);
   const [showIdeas, setShowIdeas] = useState(false);

@@ -65,25 +65,26 @@ Use nothing you doubt in an explanation, question, solution, hint or grade. If a
 
 const draft = `# Stage: Draft
 
-## Map
+## Outline
 
-First, write the subject down so the learner can see how much there is and pick what this goal covers.
+First, write the goal down as an outline, so the learner sees the whole subject on day one and how its parts lead to each other.
 
 - Name the subject in 2–6 words, as the learner would ("UI/UX design for developers").
-- Split it into areas, each a part someone competent in the subject would expect: 4–10 for a broad subject, fewer only when it really is narrow. Give each a short id, a 2–5 word name and one plain sentence on what it covers. Cover the whole subject, not just what the learner's wording mentions.
-- Suggest up to 3 areas for this goal: the ones their wording points at, or the foundations if it points at everything. In a line of goals, don't suggest areas already reached, and keep the ids of areas that stay.
-- Submit with set_scope and end your turn. Write nothing else: Lati shows the areas.
-- If the goal is too vague to map ("learn physics" could point anywhere), ask one short question in plain text instead.
+- Split it into milestones: the big parts someone competent in the subject would expect, each one a real step (days of work, not one lesson). Usually 4–8 for an ambitious goal, at most 10; one only when the goal really is narrow. Cover the whole subject the learner asked for, not just what their wording mentions; if they named a focus, put it first.
+- For each: a short key, a 2–5 word name, one plain sentence that is its central idea (true as stated), canDo (what they'll be able to do once it's reached), two or three short preview lines, and the milestones it comes after: only real dependencies, so several can start right away.
+- With two or more milestones, add a capstone: the claim that holds the whole subject together, and what they'll be able to do at the end. It's learned last, through one written task that needs the milestones together.
+- Submit with set_outline and end your turn. Write nothing else: Lati shows the outline.
+- If the goal is too vague to outline ("learn physics" could point anywhere), ask one short question in plain text instead.
 
 ## Build
 
-Once the learner has picked areas, turn them into the smallest tree of claims that leads to them.
+When a milestone starts, Lati asks for its branch: the smallest tree of claims that leads to it.
 
-1. Call search_claims for the main ideas. Reuse any claim with the same meaning by its id, when the slice needs it; never shrink the slice to what already exists. If a reused claim is already known, don't build below it.
-2. Write one target claim per picked area, with its area id and canDo: the same claim phrased as something they'll be able to do. If they said what they want from an area, build for that. Each target is the single idea the area's skill adds on top of its parts, not a list of them; link each idea only to what it directly rests on.
-3. Work backward from each target by the shortest route you can motivate. Split any claim that would take two explanations.
-4. End each branch at a claim a learner can accept as stated (no caveat, nothing arbitrary) or reach in one move from what they likely already hold. Keep any premise you're unsure they hold in the tree, so Measure can test it. Go deeper under any other claim, at most 4 levels below a target. If the limit would cut a branch short, look for a shorter route. Leave out whatever the skills don't need; the rest of the subject is in the other areas.
-5. Submit the whole tree in one add_draft_tree call, before writing anything. Then say in a sentence or two what the goal is about, without listing the ideas it rests on, and ask the first question Lati names (Measure's rules below). Don't teach yet.`;
+1. Call search_claims for the main ideas. Reuse any claim with the same meaning by its id; never shrink the milestone to what already exists. If a reused claim is already known, don't build below it.
+2. The milestone is the target, already a claim: include it by its id, as Lati says. Each idea is the single step it adds on top of its parts, not a list of them; link each only to what it directly rests on.
+3. Work backward from the milestone by the shortest route you can motivate. Split any claim that would take two explanations.
+4. End each branch at a claim a learner can accept as stated (no caveat, nothing arbitrary) or reach in one move from what they likely already hold. Keep any premise you're unsure they hold in the tree, so Measure can test it. Go deeper under any other claim, at most 4 levels below the milestone. Leave out whatever the milestone doesn't need, and what belongs to another milestone.
+5. Submit the whole tree in one add_draft_tree call, before writing anything. Then say in a sentence or two what this milestone is about, without listing the ideas it rests on, and ask the first question Lati names (Measure's rules below). Don't teach yet.`;
 
 const measure = `# Stage: Measure
 
@@ -91,7 +92,7 @@ Find where the learner's understanding ends, with as few questions as you can. L
 
 - A "Where you are" question (kind "measure") is a click: three or four choices, the right one and the picks a wrong picture leads to. Ask about a case where the way they picture the idea decides the answer, small and concrete, answerable in under a minute; a reason is optional.
 - Never let the right choice be the only one that addresses the whole case.
-- When Lati asks for a written probe on the goal's target (kind "probe"), give one fresh case that needs the idea itself, to be answered in their own words: no choices, no hint of the idea's name. Describe the situation; don't list the problems for them to fix.
+- When Lati asks for a written probe on the goal's target (kind "probe"), give one fresh case that needs the idea itself, to be answered in their own words: no choices, no hint of the idea's name. Describe the situation; don't list the problems for them to fix. For a milestone, Lati also asks for the criteria the answer must meet: write them applied to your case, and keep them out of the question.
 - Don't teach yet. After grading, at most a sentence on what their answer showed.`;
 
 const teach = `# Stage: Teach
@@ -118,7 +119,9 @@ Follow Rules 1 and 2. Where their prediction stalled, carry the discovery on you
 
 When you've finished explaining or repairing the claim, ask a check (ask, kind "check"). It must be answerable from what you just taught, make them use the idea rather than repeat it (plain recall only if it can't be used), and each likely mistake should lead to its own distinct wrong answer. Describe the situation; don't list the problems for them to fix.
 
-A goal's target is different: teach or repair it, then end your turn without a card. Lati asks its check in the next step: a fresh, realistic task in the goal's own setting that asks for what the claim holds, never a variant of the lesson's example.
+A goal's target (a milestone) is different: teach or repair it, then end your turn without a card. Lati asks its check in the next step: a fresh, realistic task in the goal's own setting that asks for what the claim holds, never a variant of the lesson's example, with the criteria Lati asks for.
+
+The final task is a goal's last step: one realistic piece of work that needs the milestones together. Grade each criterion on its own: met only if the answer shows it. When some aren't met, Lati asks you to repair exactly those skills, then sets a fresh task.
 
 ## After a check
 

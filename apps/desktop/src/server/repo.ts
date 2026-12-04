@@ -12,7 +12,8 @@ import {
   type EvidenceType,
   type Goal,
   type GoalClaimRole,
-  type GoalScope,
+  type GoalOutline,
+  type RubricItem,
   type JobKind,
   type JobStatus,
   type Message,
@@ -59,6 +60,7 @@ function toEvidence(r: Row): Evidence {
     goalId: strOrNull(r.goal_id),
     cardKind: strOrNull(r.card_kind),
     written: r.written == null ? null : Number(r.written) === 1,
+    targetId: strOrNull(r.target_id),
     note: strOrNull(r.note),
     createdAt: str(r.created_at),
   };
@@ -75,10 +77,14 @@ function toGoal(r: Row): Goal {
     endDate: strOrNull(r.end_date),
     noDate: Number(r.no_date ?? 0) === 1,
     measureFrom: strOrNull(r.measure_from),
-    scope: r.scope == null ? null : (JSON.parse(str(r.scope)) as GoalScope),
-    scopeRevision: Number(r.scope_revision ?? 0),
-    lineId: strOrNull(r.line_id),
+    outline: r.outline == null ? null : (JSON.parse(str(r.outline)) as GoalOutline),
+    outlineRevision: Number(r.scope_revision ?? 0),
     checkDue: strOrNull(r.check_due),
+    currentMilestoneId: strOrNull(r.current_milestone_id),
+    capstoneClaimId: strOrNull(r.capstone_claim_id),
+    capstoneRubric: r.capstone_rubric == null ? null : (JSON.parse(str(r.capstone_rubric)) as RubricItem[]),
+    closedReason: r.closed_reason == null ? null : (str(r.closed_reason) as "reached" | "wrapped"),
+    closedAt: strOrNull(r.closed_at),
     createdAt: str(r.created_at),
     updatedAt: str(r.updated_at),
   };
@@ -135,10 +141,28 @@ export interface GoalClaimRow {
   depth: number;
   pending: boolean;
   createdAt: string;
-  /** Target rows: the area covered and the skill promised. */
+  /** Target rows: the area covered (goals from before trees) and the skill promised. */
   area: string | null;
   canDo: string | null;
+  /** Tree goals: the milestone whose branch first brought the claim in, and whether that branch created it. */
+  branch: string | null;
+  owned: boolean;
+  /** Milestone rows: their steps, each set once (an attempt restarts from `attemptFrom`). */
+  milestoneOrder: number | null;
+  expanded: boolean;
+  measureFrom: string | null;
+  measuredAt: string | null;
+  reachedAt: string | null;
+  stuck: boolean;
+  attemptFrom: string | null;
+  /** Its check was due when the learner switched away: asked when it resumes. */
+  checkPending: boolean;
 }
+
+/** A tree goal's started outline: its stored stage is draft, teach or done, and `stage` reads as its step. */
+export const isTreeGoal = (goal: Pick<Goal, "outline">): boolean => !!goal.outline?.startedAt;
+
+export type MilestonePatch = Partial<Pick<GoalClaimRow, "expanded" | "measureFrom" | "measuredAt" | "reachedAt" | "stuck" | "attemptFrom" | "milestoneOrder" | "canDo" | "checkPending">>;
 
 export class Repo {
   constructor(readonly db: Db) {}
@@ -336,6 +360,8 @@ export class Repo {
     cardKind?: string | null;
     /** Answered in their own words (true) or picked from choices (false); null when there was no answer to read. */
     written?: boolean | null;
+    /** A "Where you are" click: the milestone it was asked for. */
+    targetId?: string | null;
     note: string | null;
     jobId: string | null;
   }): void {
@@ -343,10 +369,10 @@ export class Repo {
     const written = input.written == null ? null : input.written ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO evidence (id, claim_id, type, confidence, chat_id, goal_id, card_kind, written, note, job_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO evidence (id, claim_id, type, confidence, chat_id, goal_id, card_kind, written, target_id, note, job_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(newId(), input.claimId, input.type, input.confidence, input.chatId, input.goalId, input.cardKind ?? null, written, input.note, input.jobId, now, now);
+      .run(newId(), input.claimId, input.type, input.confidence, input.chatId, input.goalId, input.cardKind ?? null, written, input.targetId ?? null, input.note, input.jobId, now, now);
   }
 
   /**
@@ -407,13 +433,17 @@ export class Repo {
   }
 
   /** Graded checks on a claim within a goal (drives the recheck ladder). */
-  checkAttempts(goalId: string, claimId: string): number {
+  /**
+   * `since`: only within the current attempt (a tree goal's milestone, tried again). `milestoneId`: only checks asked
+   * while that milestone was being learned (another milestone's checks on a shared idea are its own budget).
+   */
+  checkAttempts(goalId: string, claimId: string, since: string | null = null, milestoneId: string | null = null): number {
     return (
       this.db
         .prepare(
-          "SELECT count(*) AS n FROM evidence WHERE goal_id = ? AND claim_id = ? AND card_kind = 'check'",
+          `SELECT count(*) AS n FROM evidence WHERE goal_id = ? AND claim_id = ? AND card_kind = 'check'${since ? " AND created_at > ?" : ""}${milestoneId ? " AND target_id = ?" : ""}`,
         )
-        .get(goalId, claimId) as { n: number }
+        .get(goalId, claimId, ...(since ? [since] : []), ...(milestoneId ? [milestoneId] : [])) as { n: number }
     ).n;
   }
 
@@ -489,11 +519,6 @@ export class Repo {
     const rows = this.db.prepare("SELECT id, ref, label FROM claim_sources WHERE claim_id = ? AND kind IN ('lh_session', 'lh_notes')").all(claimId) as Row[];
     const del = this.db.prepare("DELETE FROM claim_sources WHERE id = ?");
     for (const r of rows) if (sessionKey(r) === topicKey) del.run(str(r.id));
-  }
-
-  /** The goals of one line (made from one another), oldest first. */
-  goalsInLine(lineId: string): Goal[] {
-    return (this.db.prepare("SELECT * FROM goals WHERE coalesce(line_id, id) = ? ORDER BY created_at").all(lineId) as Row[]).map(toGoal);
   }
 
   goalIds(): string[] {
@@ -583,7 +608,25 @@ export class Repo {
 
   goal(id: string): Goal | null {
     const r = this.db.prepare("SELECT * FROM goals WHERE id = ?").get(id) as Row | undefined;
-    return r ? toGoal(r) : null;
+    if (!r) return null;
+    const goal = toGoal(r);
+    return isTreeGoal(goal) ? { ...goal, stage: this.treeStage(goal) } : goal;
+  }
+
+  /**
+   * The one place a tree goal's stage is read: learning (stored "teach") reads as the current milestone's step, worked
+   * out from its row (drafting its branch, measuring, teaching; each step only moves forward), teach on the final
+   * task, or paused (no milestone, a stuck one, or one already reached). Draft and done read as stored.
+   */
+  private treeStage(goal: Goal): Goal["stage"] {
+    if (goal.stage !== "teach") return goal.stage;
+    const id = goal.currentMilestoneId;
+    if (!id) return "paused";
+    if (id === goal.capstoneClaimId) return "teach";
+    const row = this.db.prepare("SELECT expanded, measured_at, reached_at, stuck FROM goal_claims WHERE goal_id = ? AND claim_id = ?").get(goal.id, id) as Row | undefined;
+    if (!row || row.reached_at != null || Number(row.stuck) === 1) return "paused";
+    if (Number(row.expanded) !== 1) return "draft";
+    return row.measured_at == null ? "measure" : "teach";
   }
 
   insertGoal(chatId: string, title: string): Goal {
@@ -643,7 +686,18 @@ export class Repo {
     });
   }
 
-  updateGoal(id: string, patch: Partial<Pick<Goal, "stage" | "currentClaimId" | "startDate" | "endDate" | "title" | "scope" | "scopeRevision" | "lineId" | "checkDue">>): void {
+  updateGoal(
+    id: string,
+    patch: Partial<
+      Pick<Goal, "stage" | "currentClaimId" | "startDate" | "endDate" | "title" | "outline" | "outlineRevision" | "checkDue" | "currentMilestoneId" | "capstoneClaimId" | "capstoneRubric" | "closedReason" | "closedAt">
+    >,
+  ): void {
+    // A tree goal stores only draft, teach and done: its milestones' steps live on their rows.
+    if (patch.stage && patch.stage !== "draft" && patch.stage !== "teach" && patch.stage !== "done") {
+      const r = this.db.prepare("SELECT outline FROM goals WHERE id = ?").get(id) as Row | undefined;
+      if (r?.outline != null && (JSON.parse(str(r.outline)) as GoalOutline).startedAt) throw new Error(`A tree goal can't be set to "${patch.stage}".`);
+      if (patch.stage === "paused") throw new Error(`"paused" is never stored.`);
+    }
     const cols: string[] = [];
     const vals: (string | number | null)[] = [];
     const map: Record<string, string> = {
@@ -652,14 +706,20 @@ export class Repo {
       startDate: "start_date",
       endDate: "end_date",
       title: "title",
-      scope: "scope",
-      scopeRevision: "scope_revision",
-      lineId: "line_id",
+      outline: "outline",
+      // The column the areas design added for its revisions, reused: an outline's revision plays the same part.
+      outlineRevision: "scope_revision",
       checkDue: "check_due",
+      currentMilestoneId: "current_milestone_id",
+      capstoneClaimId: "capstone_claim_id",
+      capstoneRubric: "capstone_rubric",
+      closedReason: "closed_reason",
+      closedAt: "closed_at",
     };
+    const json = new Set(["outline", "capstoneRubric"]);
     for (const [k, v] of Object.entries(patch)) {
       cols.push(`${map[k]} = ?`);
-      vals.push(k === "scope" ? (v == null ? null : JSON.stringify(v)) : ((v as string | number | null) ?? null));
+      vals.push(json.has(k) ? (v == null ? null : JSON.stringify(v)) : ((v as string | number | null) ?? null));
     }
     if (cols.length === 0) return;
     this.db.prepare(`UPDATE goals SET ${cols.join(", ")}, updated_at = ? WHERE id = ?`).run(...vals, nowIso(), id);
@@ -677,12 +737,45 @@ export class Repo {
       createdAt: str(r.created_at),
       area: strOrNull(r.area),
       canDo: strOrNull(r.can_do),
+      branch: strOrNull(r.branch),
+      owned: Number(r.owned ?? 0) === 1,
+      milestoneOrder: r.milestone_order == null ? null : Number(r.milestone_order),
+      expanded: Number(r.expanded ?? 0) === 1,
+      measureFrom: strOrNull(r.measure_from),
+      measuredAt: strOrNull(r.measured_at),
+      reachedAt: strOrNull(r.reached_at),
+      stuck: Number(r.stuck ?? 0) === 1,
+      attemptFrom: strOrNull(r.attempt_from),
+      checkPending: Number(r.check_pending ?? 0) === 1,
     }));
   }
 
-  /** A target's area and the skill it promises. */
-  setTargetSkill(goalId: string, claimId: string, area: string | null, canDo: string | null): void {
-    this.db.prepare("UPDATE goal_claims SET area = ?, can_do = ? WHERE goal_id = ? AND claim_id = ?").run(area, canDo, goalId, claimId);
+  /** A milestone row's steps (and its skill). */
+  setMilestone(goalId: string, claimId: string, patch: MilestonePatch): void {
+    const map: Record<string, string> = {
+      expanded: "expanded",
+      measureFrom: "measure_from",
+      measuredAt: "measured_at",
+      reachedAt: "reached_at",
+      stuck: "stuck",
+      attemptFrom: "attempt_from",
+      milestoneOrder: "milestone_order",
+      canDo: "can_do",
+      checkPending: "check_pending",
+    };
+    const cols: string[] = [];
+    const vals: (string | number | null)[] = [];
+    for (const [k, v] of Object.entries(patch)) {
+      cols.push(`${map[k]} = ?`);
+      vals.push(typeof v === "boolean" ? (v ? 1 : 0) : ((v as string | number | null) ?? null));
+    }
+    if (cols.length === 0) return;
+    this.db.prepare(`UPDATE goal_claims SET ${cols.join(", ")} WHERE goal_id = ? AND claim_id = ?`).run(...vals, goalId, claimId);
+  }
+
+  /** Which branch brought a claim into a tree goal, and whether that branch created it. Set once. */
+  setBranch(goalId: string, claimId: string, branch: string, owned: boolean): void {
+    this.db.prepare("UPDATE goal_claims SET branch = ?, owned = ? WHERE goal_id = ? AND claim_id = ? AND branch IS NULL").run(branch, owned ? 1 : 0, goalId, claimId);
   }
 
   addGoalClaim(goalId: string, claimId: string, role: GoalClaimRole, depth: number, jobId: string | null, proposedFor: string | null = null): boolean {
@@ -696,17 +789,34 @@ export class Repo {
     return Number(res.changes) > 0;
   }
 
-  proposalsFor(goalId: string, claimId: string): number {
+  /** `since`: only within the current attempt. */
+  proposalsFor(goalId: string, claimId: string, since: string | null = null): number {
     return (
-      this.db.prepare("SELECT count(*) AS n FROM goal_claims WHERE goal_id = ? AND proposed_for = ?").get(goalId, claimId) as { n: number }
+      this.db
+        .prepare(`SELECT count(*) AS n FROM goal_claims WHERE goal_id = ? AND proposed_for = ?${since ? " AND created_at > ?" : ""}`)
+        .get(goalId, claimId, ...(since ? [since] : [])) as { n: number }
     ).n;
   }
 
-  logGoalChange(goalId: string, claimId: string, change: "added" | "parked" | "unparked", jobId: string | null): void {
+  /** `byLearner`: the learner's own choice (Set aside, Bring back), not a rule's. */
+  logGoalChange(goalId: string, claimId: string, change: "added" | "parked" | "unparked", jobId: string | null, byLearner = false): void {
     const now = nowIso();
     this.db
-      .prepare("INSERT INTO goal_log (id, goal_id, claim_id, change, job_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(newId(), goalId, claimId, change, jobId, now, now);
+      .prepare("INSERT INTO goal_log (id, goal_id, claim_id, change, job_id, by_learner, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(newId(), goalId, claimId, change, jobId, byLearner ? 1 : 0, now, now);
+  }
+
+  /**
+   * Claims whose latest set-aside or bring-back (committed) is a rule's set-aside after `since`: the learner's own
+   * choice, before or after it, wins.
+   */
+  parkedSince(goalId: string, since: string | null): string[] {
+    const rows = this.db
+      .prepare("SELECT claim_id, change, by_learner, created_at FROM goal_log WHERE goal_id = ? AND change IN ('parked','unparked') AND job_id IS NULL ORDER BY created_at, id")
+      .all(goalId) as Row[];
+    const latest = new Map<string, Row>();
+    for (const r of rows) latest.set(str(r.claim_id), r);
+    return [...latest.values()].filter((r) => r.change === "parked" && Number(r.by_learner) === 0 && (!since || str(r.created_at) > since)).map((r) => str(r.claim_id));
   }
 
   /** `jobId`: undefined = all rows; null = committed only; string = committed plus that job's. `asOf`: as it stood then. */
@@ -949,7 +1059,7 @@ export class Repo {
   listChats(): ChatSummary[] {
     const rows = this.db
       .prepare(
-        `SELECT chats.id, chats.kind, chats.title, chats.goal_id, chats.updated_at, goals.stage,
+        `SELECT chats.id, chats.kind, chats.title, chats.goal_id, chats.updated_at, goals.stage, goals.outline,
            EXISTS (SELECT 1 FROM jobs WHERE jobs.chat_id = chats.id AND jobs.status = 'running') AS running,
            EXISTS (SELECT 1 FROM messages WHERE messages.chat_id = chats.id AND messages.role = 'tutor'
                    AND messages.job_id IS NULL AND messages.created_at > COALESCE(chats.read_at, '')) AS unread
@@ -962,11 +1072,29 @@ export class Repo {
       kind: str(r.kind) as ChatKind,
       title: str(r.title),
       goalId: strOrNull(r.goal_id),
-      stage: strOrNull(r.stage) as Stage | null,
+      // A tree goal reads as its step (a milestone's, or paused), as everywhere else, with its milestones reached.
+      stage: r.goal_id != null && r.outline != null ? (this.goal(str(r.goal_id))?.stage ?? null) : (strOrNull(r.stage) as Stage | null),
+      milestones: r.goal_id != null && r.outline != null ? this.milestoneCounts(str(r.goal_id)) : null,
       updatedAt: str(r.updated_at),
       running: Number(r.running) === 1,
       unread: Number(r.unread) === 1,
     }));
+  }
+
+  /** A started tree goal's kept milestones, and how many are reached. */
+  private milestoneCounts(goalId: string): { reached: number; kept: number; states: ("reached" | "current" | "open")[] } | null {
+    const goal = this.goal(goalId);
+    if (!goal || !isTreeGoal(goal)) return null;
+    const rows = new Map(this.goalClaims(goalId).map((r) => [r.claimId, r]));
+    const kept = goal.outline!.milestones.filter((m) => !m.dropped && m.claimId && rows.has(m.claimId));
+    const at = kept.findIndex((m) => m.claimId === goal.currentMilestoneId);
+    const current = goal.stage === "paused" || goal.stage === "done" || at < 0 ? null : at;
+    return {
+      reached: kept.filter((m) => rows.get(m.claimId!)!.reachedAt).length,
+      kept: kept.length,
+      // Each kept milestone's own state, in order (so reaching a later one first fills its own segment).
+      states: kept.map((m, i) => (rows.get(m.claimId!)!.reachedAt ? "reached" : i === current ? "current" : "open")),
+    };
   }
 
   /** The user has seen everything in this chat so far. */

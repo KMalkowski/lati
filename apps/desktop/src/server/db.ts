@@ -327,6 +327,36 @@ const MIGRATIONS: Migration[] = [
     if (!has("goal_claims", "area")) db.exec("ALTER TABLE goal_claims ADD COLUMN area TEXT");
     if (!has("goal_claims", "can_do")) db.exec("ALTER TABLE goal_claims ADD COLUMN can_do TEXT");
   },
+  // 13: tree goals. The goal keeps its outline (milestone order lives there, never in edges), the milestone being learned,
+  // the final task's claim and criteria, and how it closed. A goal row records the branch that first brought the claim
+  // in (and whether that branch created it); a milestone's row records its steps, each set once, moving forward.
+  (db) => {
+    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
+    const add = (table: string, column: string, type: string) => {
+      if (!has(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    };
+    add("goals", "outline", "TEXT");
+    add("goals", "current_milestone_id", "TEXT");
+    add("goals", "capstone_claim_id", "TEXT");
+    add("goals", "capstone_rubric", "TEXT");
+    add("goals", "closed_reason", "TEXT");
+    add("goals", "closed_at", "TEXT");
+    add("goal_claims", "branch", "TEXT");
+    add("goal_claims", "owned", "INTEGER NOT NULL DEFAULT 0");
+    add("goal_claims", "milestone_order", "INTEGER");
+    add("goal_claims", "expanded", "INTEGER NOT NULL DEFAULT 0");
+    add("goal_claims", "measure_from", "TEXT");
+    add("goal_claims", "measured_at", "TEXT");
+    add("goal_claims", "reached_at", "TEXT");
+    add("goal_claims", "stuck", "INTEGER NOT NULL DEFAULT 0");
+    add("goal_claims", "attempt_from", "TEXT");
+    // A milestone left with its check still due (the learner switched away after its lesson): asked when it resumes.
+    add("goal_claims", "check_pending", "INTEGER NOT NULL DEFAULT 0");
+    // A click's milestone: "Where you are" in one milestone never places ideas for another.
+    add("evidence", "target_id", "TEXT");
+    // Who set an idea aside: the learner's own choice stays when a stuck milestone is tried again.
+    add("goal_log", "by_learner", "INTEGER NOT NULL DEFAULT 0");
+  },
 ];
 
 function changeLogTriggers(table: string): string {

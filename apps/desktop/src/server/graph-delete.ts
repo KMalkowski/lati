@@ -46,7 +46,11 @@ export function planDelete(repo: Repo, target: DeleteTarget, busy: (chatId: stri
     if (pending.has(claim.id)) throw new Error("It's part of a draft that isn't saved yet.");
     const rows = repo.db.prepare("SELECT goal_id, role FROM goal_claims WHERE claim_id = ? AND job_id IS NULL").all(claim.id) as { goal_id: string; role: string }[];
     const goals = rows.map((r) => ({ id: r.goal_id, title: title(r.goal_id), lostTarget: r.role === "target" }));
-    const ownTarget = rows.find((r) => r.role === "target" && repo.goal(r.goal_id)?.stage !== "done");
+    // A goal's target can't go while the goal is open, or while a wrapped-up tree goal can still be reopened (Keep going).
+    const ownTarget = rows.find((r) => {
+      const g = repo.goal(r.goal_id);
+      return r.role === "target" && (g?.stage !== "done" || g.closedReason === "wrapped");
+    });
     const blocked = ownTarget ? `“${claim.name}” is what the goal “${title(ownTarget.goal_id)}” is for. Delete that goal instead.` : blockedBusy;
     const gone = new Set([claim.id]);
     const links = cutLinks(gone);

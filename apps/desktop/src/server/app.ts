@@ -16,7 +16,7 @@ import { openDb, transaction } from "./db.ts";
 import { Engine } from "./engine.ts";
 import { importLearnHarness } from "./import-learnharness.ts";
 import { Prompts } from "./prompts.ts";
-import { Repo } from "./repo.ts";
+import { isTreeGoal, Repo } from "./repo.ts";
 import { planDelete, runDelete } from "./graph-delete.ts";
 import { chatView, claimDetail, goalView, graphView, topicClaimIds } from "./views.ts";
 
@@ -220,6 +220,14 @@ export class LatiApp {
         const goal = repo.goal(goalId);
         if (!goal) throw new Error("Goal not found.");
         if (!repo.goalClaims(goalId).some((r) => r.claimId === claimId)) throw new Error("That claim isn't in this goal.");
+        // A tree goal: nothing changes while a milestone's questions are being asked (they'd move the search under it),
+        // or once it's closed (its done card says what was shown then).
+        if (isTreeGoal(goal) && goal.stage === "measure") throw new Error("Finish or skip the questions first.");
+        if (isTreeGoal(goal) && goal.stage === "done") throw new Error("This goal is closed. Keep going to change its plan.");
+        // A tree goal's milestones and final task are reached only in writing, and set aside only by dropping them.
+        if (isTreeGoal(goal) && (action === "know" || action === "park") && repo.goalClaims(goalId).some((r) => r.claimId === claimId && r.role === "target")) {
+          throw new Error(action === "know" ? "A milestone is reached in writing: start it, and its questions show what you already hold." : "Drop a milestone from the plan instead.");
+        }
         if (action === "know") {
           // "I know this" makes the claim known, so it enters Practice, which tests it later.
           transaction(repo.db, () => {
@@ -237,7 +245,7 @@ export class LatiApp {
             repo.unscheduleIfUnverified(claimId);
           });
         } else {
-          repo.logGoalChange(goalId, claimId, action === "park" ? "parked" : "unparked", null);
+          repo.logGoalChange(goalId, claimId, action === "park" ? "parked" : "unparked", null, true);
           // Setting aside the claim being taught retires its open card and moves on.
           if (action === "park" && goal.stage === "teach") engine.claimRetired(goal.chatId, claimId);
         }
@@ -262,17 +270,29 @@ export class LatiApp {
         engine.rescope(goalId, text);
         return { ok: true };
       }
-      case "goals.confirmScope": {
-        const { goalId, revision, areaIds } = input as RpcInput<"goals.confirmScope">;
-        engine.confirmScope(goalId, revision, areaIds);
+      case "goals.startOutline": {
+        const { goalId, revision, keep } = input as RpcInput<"goals.startOutline">;
+        engine.startOutline(goalId, revision, keep);
         return { ok: true };
       }
-      case "goals.nextInLine": {
-        const { goalId, areaId } = input as RpcInput<"goals.nextInLine">;
-        return { chatId: engine.nextInLine(goalId, areaId) };
+      case "goals.milestone": {
+        const { goalId, key, action } = input as RpcInput<"goals.milestone">;
+        engine.milestoneAction(goalId, key, action);
+        return { ok: true };
       }
-      case "goals.mapSubject":
-        engine.mapSubject((input as RpcInput<"goals.mapSubject">).goalId);
+      case "goals.startCapstone":
+        engine.startCapstone((input as RpcInput<"goals.startCapstone">).goalId);
+        return { ok: true };
+      case "goals.addMilestones": {
+        const { goalId, text } = input as RpcInput<"goals.addMilestones">;
+        engine.addMilestones(goalId, text);
+        return { ok: true };
+      }
+      case "goals.wrapUp":
+        engine.wrapUp((input as RpcInput<"goals.wrapUp">).goalId);
+        return { ok: true };
+      case "goals.keepGoing":
+        engine.keepGoing((input as RpcInput<"goals.keepGoing">).goalId);
         return { ok: true };
       case "goals.start": {
         const { goalId, endDate } = input as RpcInput<"goals.start">;
@@ -387,6 +407,6 @@ export class LatiApp {
 
   /** For tests and the goal view outside a chat. */
   goal(goalId: string) {
-    return goalView(this.repo, goalId);
+    return goalView(this.repo, goalId, (g) => this.engine.capstoneMisses(g));
   }
 }

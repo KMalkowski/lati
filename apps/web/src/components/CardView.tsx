@@ -28,6 +28,8 @@ export function CardView(props: {
   locked?: boolean;
   onAnswer: (answer: CardAnswer) => Promise<unknown>;
   onNextProblem?: () => void;
+  /** The final task, after three misses: a quiet way to close the goal here. */
+  onWrapUp?: () => void;
 }) {
   const { card } = props;
   const meta = KIND[card.kind];
@@ -50,7 +52,7 @@ export function CardView(props: {
         <Icon size={14} className={meta.tone} />
         <span className="text-[12px] font-medium tracking-wide text-ink-2 uppercase">{meta.label}</span>
         {open && props.progress && <span className="text-[12px] text-ink-2 tabular-nums">· {props.progress}</span>}
-        {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && isGuess(card.answer)} unconfirmed={card.unconfirmed === true} />}
+        {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && !card.rubric && isGuess(card.answer)} unconfirmed={card.unconfirmed === true} />}
       </div>
       <div className="px-4 pt-3 pb-4">
         <Markdown text={card.question} />
@@ -75,6 +77,14 @@ export function CardView(props: {
           >
             Next problem <ChevronRight size={14} />
           </button>
+        )}
+        {props.onWrapUp && (
+          <p className="mt-3 text-[12.5px] text-ink-2">
+            This one keeps slipping?{" "}
+            <button type="button" onClick={props.onWrapUp} className="text-ink-2 underline underline-offset-2 transition hover:text-ink">
+              Wrap up here
+            </button>
+          </p>
         )}
       </div>
     </div>
@@ -123,11 +133,13 @@ function AnsweredView({ card }: { card: Card }) {
         {a.reasoning && <div className="selectable mt-1.5 whitespace-pre-wrap text-ink-2">{a.reasoning}</div>}
         {a.confidence !== null && card.kind !== "predict" && (
           <div className="mt-1.5 text-[11.5px] text-ink-3">
-            How sure: {confidenceLabel(a.confidence)} ({a.confidence}/5){a.confidence < CONFIDENT && ", a guess"}
+            How sure: {confidenceLabel(a.confidence)} ({a.confidence}/5){a.confidence < CONFIDENT && !card.rubric && ", a guess"}
           </div>
         )}
       </div>
       {card.feedback && <Markdown text={card.feedback} className="!text-[13px] text-ink-2" />}
+      {/* What the answer was graded on: shown only once it's graded (before, it would give the answer away). */}
+      {card.verdict && card.rubric && card.rubric.length > 0 && <Rubric items={card.rubric} />}
       {card.verdict && card.modelSolution && (
         <div>
           <button type="button" onClick={() => setShowKey((v) => !v)} className="inline-flex items-center gap-1 text-[12.5px] text-ink-3 hover:text-ink-2">
@@ -140,6 +152,33 @@ function AnsweredView({ card }: { card: Card }) {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function Rubric({ items }: { items: NonNullable<Card["rubric"]> }) {
+  const met = items.filter((r) => r.met).length;
+  return (
+    <div className="rounded-lg border border-line px-3 py-2.5">
+      <p className="text-[11px] font-medium tracking-wide text-ink-2 uppercase">
+        Graded on · {met} of {items.length} met
+      </p>
+      <ul className="mt-1.5 space-y-1">
+        {items.map((r) => (
+          <li key={r.id} className="flex items-start gap-2 text-[13px] leading-snug">
+            {r.met ? (
+              <Check size={13} strokeWidth={2.6} className="mt-[3px] shrink-0 text-known" aria-label="Met" />
+            ) : r.met === false ? (
+              <X size={13} strokeWidth={2.6} className="mt-[3px] shrink-0 text-parked" aria-label="Not met" />
+            ) : (
+              <span className="mt-[3px] w-[13px] shrink-0 text-center text-ink-3" aria-label="Not graded">
+                –
+              </span>
+            )}
+            <span className={r.met ? "text-ink" : "text-ink-2"}>{r.criterion}</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -333,7 +372,7 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
       )}
       {(showWhy || !card.choices) && <div className="-mt-1.5 flex">{keysHint}</div>}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        {needsConfidence && <ConfidenceScale value={confidence} onChange={setConfidence} nudge={tried && missingConfidence} />}
+        {needsConfidence && <ConfidenceScale value={confidence} onChange={setConfidence} nudge={tried && missingConfidence} guessZone={!card.rubric} />}
         <div className="ml-auto flex items-center gap-2">
           {isProblem ? (
             <>
@@ -375,16 +414,17 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
 /**
  * Five numbered steps from unsure (1) to sure (5), filled up to the pick. Steps 1 and 2 are tinted as the guess zone
  * before anything's picked, so the line is visible up front. Arrow keys move the pick; 1–5 work anywhere in the card
- * except a text box.
+ * except a text box. Without `guessZone` (a written answer graded on a rubric: meeting every criterion counts however
+ * sure) the pick is only recorded, so nothing is tinted or called a guess.
  */
-function ConfidenceScale({ value, onChange, nudge }: { value: Confidence | null; onChange: (c: Confidence) => void; nudge: boolean }) {
+function ConfidenceScale({ value, onChange, nudge, guessZone }: { value: Confidence | null; onChange: (c: Confidence) => void; nudge: boolean; guessZone: boolean }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const move = (to: number) => {
     const c = CONFIDENCE_LEVELS[Math.max(0, Math.min(CONFIDENCE_LEVELS.length - 1, to))]!;
     onChange(c.id);
     refs.current[c.id - 1]?.focus();
   };
-  const guess = value !== null && value < CONFIDENT;
+  const guess = guessZone && value !== null && value < CONFIDENT;
   const labelId = useId();
   // A digit key changes the pick while a step has focus: keep focus on the picked step (roving focus).
   useEffect(() => {
@@ -398,7 +438,7 @@ function ConfidenceScale({ value, onChange, nudge }: { value: Confidence | null;
       <div role="radiogroup" aria-labelledby={labelId} className="flex overflow-hidden rounded-lg border border-line-strong">
         {CONFIDENCE_LEVELS.map((c, i) => {
           const filled = value !== null && c.id <= value;
-          const zone = c.id < CONFIDENT;
+          const zone = guessZone && c.id < CONFIDENT;
           return (
             <button
               key={c.id}
@@ -446,10 +486,10 @@ function ConfidenceScale({ value, onChange, nudge }: { value: Confidence | null;
         ) : nudge ? (
           <>
             <span className="block font-medium text-ink">Pick how sure you are</span>
-            <span className="block text-parked">1–2 count as a guess</span>
+            {guessZone && <span className="block text-parked">1–2 count as a guess</span>}
           </>
         ) : (
-          <span className="text-parked">1–2 count as a guess</span>
+          guessZone && <span className="text-parked">1–2 count as a guess</span>
         )}
       </span>
     </div>

@@ -93,18 +93,20 @@ These are coding agents with file and shell access, so each one is boxed in:
 
 ## Learning loop
 
-1. **Draft**, in two steps.
-   - **Map:** the Tutor writes the subject down as areas (4–10 for a broad subject), each with one line, and suggests up to 3 (`set_scope`). The learner picks up to 3 on the area card, or says what to change in chat ("just typography" picks; "add accessibility" maps again). A subject with one area is picked at once, with no card. Each new map or reopened pick bumps the goal's scope revision; older cards and steps go stale.
-   - **Build:** for the picked areas only, the Tutor turns the goal into target claims (one per area, each with its area and the skill it promises, `canDo`) plus a tree of the claims they rest on, at most 4 levels deep. It reuses existing claims where the slice needs them. Its notes before the tree never show.
-   - The whole tree goes in **one** batched tool call (`add_draft_tree`).
+A goal is one ambitious subject, learned one milestone at a time (design: `docs/proposals/goal-tree.md`). Steps 2–4 run once per milestone; goals from before milestones keep running steps 1–4 once for the whole goal.
+
+1. **Outline**, then a **branch** per milestone.
+   - **Outline:** the Tutor writes the subject as milestones in order (at most 10 at first; each a claim with a skill, `canDo`, and two or three preview lines; "comes after" is order only, never a link in the graph) and, with two or more, a capstone: the final task's claim (`set_outline`). The learner shapes it in chat (each change is a new outline card) and starts it with the ticked milestones. More can be added after Start, and dropped ones brought back.
+   - **Branch:** when a milestone starts, the Tutor drafts the tree of claims it rests on, at most 25 new ones, at most 4 levels deep, in **one** batched call (`add_draft_tree`). It may reuse ideas (from the graph, or other branches) only as premises; a reused idea never gains premises from this goal, and a branch never rests on another milestone. Its notes before the tree never show.
    - Duplicate candidates are decided in **one** batch.
 2. **Measure ("Where you are"):** a binary search for the learner's edge (the floor they reason from, the ceiling where their reasoning runs out). Code picks every question; the Tutor writes it.
    - A target is never asked by click. Each click is about one claim: the one whose worse outcome settles the most open claims (exact bisection on a chain), taking turns between targets, with a wide target opening on its strongest direct part.
    - A right click **places** the claim: what's under it is covered (not asked, not taught). A miss (or a guess) marks what rests on it as past the edge, and the search narrows below it.
    - As soon as a target has a direct part placed (and none missed), it gets one **written probe**: a fresh case answered in the learner's own words. A pass reaches the target and settles its branch; a miss lets the search carry on. Probes don't count towards the question budget.
    - Measure ends when nothing is open and no probe is due, or after six clicks (what's still open is **untested**, and is taught). If every target was reached in writing, the goal is done right there.
-   - Skip ("New to this") and a change of scope start the measuring over: earlier clicks stop counting. A change of scope reopens the area card (same subject, nothing picked).
-3. **Plan:** code sorts the unknown claims so premises come first and shows the path. The plan card leads with the skills ("You'll be able to") and where teaching starts from what Measure placed.
+   - Skip ("New to this") starts the measuring over: earlier clicks stop counting. A milestone's clicks count only for it, and its probe and checks are graded against criteria: its skill and one per preview line, written for the case and hidden until graded. Its statements are hidden in the Plan while it measures.
+   - An old goal's change of scope redoes it as an outline of milestones.
+3. **Plan** (goals from before milestones): code sorts the unknown claims so premises come first and shows the path. The plan card leads with the skills ("You'll be able to") and where teaching starts from what Measure placed.
    - **Reorder:** only claims that don't depend on each other can swap places.
    - **"I know this":** records `self_reported` evidence. The claim still enters Practice, which tests it later.
    - **Remove:** parks the claim for this goal.
@@ -117,8 +119,10 @@ These are coding agents with file and shell access, so each one is boxed in:
      - At most 2 proposals per claim. A proposal that turns out to be already known still counts.
      - Proposed premises can't propose their own, and they stay within the depth limit.
      - If the claim is already at the depth limit, or the cap is reached, it is parked.
-   - **The goal is done** when every target claim is known or parked. Parked claims are listed as "still to crack".
-   - **The done card** says, per skill, how it was shown as of the close (in writing, "I know this", already yours, still to crack), and lists the subject's areas: in this goal, reached in an earlier goal of its line, or not yet, each one click from becoming the next goal. A finished goal from before areas can map its subject on request.
+   - **A milestone is reached** only in writing in this goal (its probe or check meeting every criterion), and stays reached. The goal then pauses: nothing starts on its own. A milestone that runs out of rechecks, ladder probes and premises (or can't hold an idea it borrows from another branch) is **stuck**: try it again (a fresh budget) or drop it. Nothing it borrowed is set aside.
+   - **The final task** opens once every kept milestone is reached: one realistic piece of work, graded per criterion (each milestone's skill, grouped past six, plus one tradeoff). Met criteria stay met; a repair turn covers what's missing, then a fresh task tests only that and the tradeoff. Passing it reaches the goal. **Wrap up** closes a goal early; **Keep going** reopens it.
+   - **An old goal is done** when every target claim is known or parked. Parked claims are listed as "still to crack".
+   - **The done card** says what was reached: each milestone's skill and when, and the final task (old goals: each skill and how it was shown as of the close).
 5. **Practice:** fresh problems that mix due claims from all goals, topped up with ideas from the knowledge graph not practiced yet (taught somewhere, such as an imported LearnHarness graph, or known). Practice needs a graph, not a goal.
    - Each problem names the claims it tests.
    - Grading records a result and the user's confidence for each claim.

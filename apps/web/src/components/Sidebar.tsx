@@ -192,15 +192,33 @@ function SectionMenu({ label, items }: { label: string; items: MenuItem[] }) {
 }
 
 function ChatRow({ chat, active, actions }: { chat: ChatSummary; active: boolean; actions: ReturnType<typeof useChatActions> }) {
-  const stageIndex = chat.stage ? STAGES.findIndex((s) => s.id === chat.stage) : -1;
+  // Paused (a tree goal between milestones) sits at Teach, drawn quiet: nothing runs until a milestone starts.
+  const paused = chat.stage === "paused";
+  const stageIndex = chat.stage ? STAGES.findIndex((s) => s.id === (paused ? "teach" : chat.stage)) : -1;
   const Icon = chat.kind === "goal" ? Target : chat.kind === "practice" ? Dumbbell : MessageSquare;
   const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
   // Finished from the keyboard, focus goes back to the row.
   const rename = useRename(chat, () => document.querySelector<HTMLElement>(`[data-chat-row="${chat.id}"]`));
-  const stages = chat.kind === "goal" && stageIndex >= 0 && (
-    <div className="mt-1 flex items-center gap-[3px]" aria-label={`Stage: ${chat.stage}`}>
+  // A started tree goal: one segment per kept milestone, the reached ones filled. Its stage is the current
+  // milestone's step, so the 5-stage bar would run backwards on every milestone.
+  const ms = chat.kind === "goal" ? chat.milestones : null;
+  const stages = ms && ms.kept > 0 ? (
+    <div
+      className="mt-1 flex items-center gap-[3px]"
+      aria-label={`${ms.reached} of ${ms.kept} milestones reached${paused ? ", paused" : ""}`}
+      title={paused ? `${ms.reached} of ${ms.kept} milestones · paused: start the next one` : `${ms.reached} of ${ms.kept} milestones`}
+    >
+      {/* Each segment is its own milestone, in order: reached ones filled, the one being learned tinted as GoalPanel
+          tints its row (so nothing reached yet isn't all grey). */}
+      {Array.from({ length: ms.kept }, (_, i) => {
+        const state = ms.states[i];
+        return <span key={i} className={cx("h-[3px] flex-1 rounded-full", state === "current" ? "bg-accent" : state === "reached" ? "bg-known/70" : "bg-line-strong/60")} />;
+      })}
+    </div>
+  ) : chat.kind === "goal" && stageIndex >= 0 && (
+    <div className="mt-1 flex items-center gap-[3px]" aria-label={`Stage: ${chat.stage}`} title={paused ? "Paused: start the next milestone" : undefined}>
       {STAGES.map((s, i) => (
-        <span key={s.id} className={cx("h-[3px] flex-1 rounded-full", i < stageIndex || chat.stage === "done" ? "bg-known/70" : i === stageIndex ? "bg-accent" : "bg-line-strong/60")} />
+        <span key={s.id} className={cx("h-[3px] flex-1 rounded-full", i < stageIndex || chat.stage === "done" ? "bg-known/70" : i === stageIndex ? (paused ? "bg-ink-3/70" : "bg-accent") : "bg-line-strong/60")} />
       ))}
     </div>
   );

@@ -13,6 +13,7 @@ export const STAGE_HINT: Record<Stage, string> = {
   measure: "Sizing your goal: finding what you already know, so only what's left counts.",
   plan: "Your path. Mark what you already know, set aside what you don't need, then start from the plan in the chat.",
   teach: "Each idea you really understand pushes your line down.",
+  paused: "Paused between milestones: nothing runs until you start the next one.",
   done: "Goal reached. What you learned now feeds Practice.",
 };
 

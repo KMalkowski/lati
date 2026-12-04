@@ -18,7 +18,12 @@ export * from "./confidence.ts";
 export const Confidence = z.number().int().min(1).max(5);
 export type Confidence = z.infer<typeof Confidence>;
 
-export const Stage = z.enum(["draft", "measure", "plan", "teach", "done"]);
+/**
+ * Stored: draft, measure, plan, teach, done. A tree goal stores only draft (shaping), teach (learning) and done; its
+ * `stage` as read is its current step: the milestone's (draft while its branch is drafted, measure, teach), teach on
+ * the final task, or "paused" between milestones (and while one is stuck).
+ */
+export const Stage = z.enum(["draft", "measure", "plan", "teach", "paused", "done"]);
 export type Stage = z.infer<typeof Stage>;
 
 export const ChatKind = z.enum(["goal", "practice", "free"]);
@@ -55,6 +60,8 @@ export interface Evidence {
   cardKind?: string | null;
   /** Answered in the learner's own words (false: picked from choices; null: recorded before this was kept). */
   written?: boolean | null;
+  /** A tree goal's "Where you are" click: the milestone it was asked for. */
+  targetId?: string | null;
   note: string | null;
   createdAt: string;
 }
@@ -72,35 +79,58 @@ export interface Goal {
   noDate: boolean;
   /** "Where you are" counts its questions from here (reset when the scope changes); null: from the start. */
   measureFrom: string | null;
-  /** The subject written down as areas, and the slice the learner picked. Null for goals from before (and before mapping). */
-  scope: GoalScope | null;
-  /** Bumped each time the subject is mapped again or the slice is reopened: older scope cards and steps are stale. */
-  scopeRevision: number;
-  /** Goals made from one another ("Make this my next goal") share a line; null: its own. */
-  lineId: string | null;
+  /** A tree goal's outline: shaped in the chat, materialised at Start. Null for goals from before trees. */
+  outline: GoalOutline | null;
+  /** Bumped each time the outline is written again: older outline cards and steps are stale. */
+  outlineRevision: number;
   /** A target whose check comes next, in its own step after the lesson. */
   checkDue: string | null;
+  /** Tree goals: the milestone being learned; null while paused (and before Start); the capstone's id on the final task. */
+  currentMilestoneId: string | null;
+  /** Tree goals with two or more milestones: the final task's claim. */
+  capstoneClaimId: string | null;
+  /** Tree goals: the final task's criteria so far (met ones stay met). */
+  capstoneRubric: RubricItem[] | null;
+  /** Why a tree goal closed (reached, or wrapped up early), and when. */
+  closedReason: "reached" | "wrapped" | null;
+  closedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
-export interface ScopeArea {
-  /** A short slug, stable across re-maps in a line. */
-  id: string;
+/** One big part of a tree goal's subject. */
+export interface OutlineMilestone {
+  /** A short slug, stable across revisions. */
+  key: string;
   name: string;
-  /** One sentence: what the area covers. */
-  line: string;
-  /** What the learner wants from it, if they said ("responsive type, not print"). */
-  aim?: string;
+  statement: string;
+  /** What the learner will be able to do once it's reached. */
+  canDo: string;
+  /** Two or three lines on what it covers. */
+  preview: string[];
+  /** Keys of the milestones it comes after (order only: never links in the knowledge graph). */
+  after: string[];
+  /** Set at Start (and when one is added later): the milestone's claim. */
+  claimId?: string;
+  /** Unticked before Start, or dropped later: what comes after it stops waiting. */
+  dropped?: boolean;
 }
 
-export interface GoalScope {
+export interface GoalOutline {
   subject: string;
-  areas: ScopeArea[];
-  suggested: string[];
-  /** The areas this goal covers, once picked. */
-  chosen: string[];
-  confirmedAt: string | null;
+  /** What the learner can do at the end: the final task's claim. Null for a narrow goal (one milestone). */
+  capstone: { name: string; statement: string; canDo: string } | null;
+  milestones: OutlineMilestone[];
+  /** When Start materialised it, and the revision of the card that was started (later additions don't post a card). */
+  startedAt: string | null;
+  startedRevision?: number;
+}
+
+/** A criterion of a written answer on a milestone or the final task. Hidden from the learner until graded. */
+export interface RubricItem {
+  id: string;
+  criterion: string;
+  met: boolean | null;
 }
 
 export const GoalClaimRole = z.enum(["target", "draft", "remediation"]);
@@ -162,14 +192,20 @@ export interface Card {
   targetId?: string;
   /** Measure, from before clicks only placed ideas: picked right with no reason on a big idea. Shown, no longer set. */
   unconfirmed?: boolean;
+  /** A tree goal's milestone or final task: what the answer must show, graded one criterion at a time. */
+  rubric?: RubricItem[];
 }
 
 export type MessagePart =
   | { type: "text"; text: string }
   | { type: "card"; card: Card }
   | { type: "notice"; tone: "info" | "progress" | "warning"; text: string; action?: "show-plan" }
-  /** The subject's areas to pick from: interactive only while `revision` is the goal's and nothing is picked yet. */
-  | { type: "scope"; revision: number; subject: string; areas: ScopeArea[]; suggested: string[] };
+  /** A tree goal's outline to shape: interactive only while `revision` is the goal's and it hasn't started. */
+  | { type: "outline"; revision: number; outline: GoalOutline }
+  /** A milestone was reached, or got stuck: drawn from the live goal view. */
+  | { type: "milestone"; event: "reached" | "stuck"; key: string }
+  /** Retired: a subject's areas (goals from before trees). Not drawn. */
+  | { type: "scope"; revision: number };
 
 export interface Message {
   id: string;
@@ -291,10 +327,72 @@ export interface GoalView {
   measure: { asked: number; more: number } | null;
   /** Of the goal's ideas, how many Practice can pose problems on. */
   practicable: number;
-  /** A finished goal: what it showed, against the subject's areas. */
+  /** A finished goal: what it showed. */
   outcome: GoalOutcome | null;
-  /** Areas already reached by earlier goals in this goal's line (for the scope card's ✓). */
-  reachedInLine: string[];
+  /** A tree goal once started: milestones, their branches, the final task. */
+  tree: TreeView | null;
+}
+
+/** `unreached`: a closed goal's milestone that was never reached (nothing waits, nothing starts). */
+export type MilestoneState = "reached" | "current" | "ready" | "waiting" | "stuck" | "dropped" | "unreached";
+
+export interface MilestoneView {
+  key: string;
+  claimId: string | null;
+  name: string;
+  statement: string;
+  canDo: string;
+  preview: string[];
+  /** Keys of the kept milestones it still comes after. */
+  after: string[];
+  /** Of those, the ones not reached yet (it waits on them). */
+  waitsOn: string[];
+  state: MilestoneState;
+  /** The current milestone's step. */
+  step: "expand" | "measure" | "teach" | null;
+  /** Ideas its branch owns (the milestone itself not counted), and how many are known. */
+  ideas: number;
+  known: number;
+  reachedAt: string | null;
+  /** In the outline's order. */
+  order: number;
+}
+
+/** An idea in a milestone's branch, as the Plan tab draws it. */
+export interface TreeIdea {
+  id: string;
+  name: string;
+  /** Empty while its milestone is being measured (so it can't give answers away). */
+  statement: string;
+  state: "known" | "placed" | "ready" | "now" | "locked" | "aside";
+  /** The key of the milestone it belongs to, when that's another branch's idea (a dropped one too). */
+  from: string | null;
+  /** The branch's own root (its milestone). */
+  milestone: boolean;
+  premiseIds: string[];
+  /** Not taught by "I know this": milestones and the final task are reached only in writing. */
+  selfReported: boolean;
+}
+
+export interface TreeView {
+  subject: string;
+  capstone: {
+    claimId: string;
+    name: string;
+    canDo: string;
+    /** `unreached`: the goal closed without it. */
+    state: "locked" | "open" | "current" | "reached" | "unreached";
+    /** Final tasks answered without meeting every criterion (since the last fresh start). */
+    misses: number;
+  } | null;
+  milestones: MilestoneView[];
+  /** Each started milestone's branch, keyed by milestone key. */
+  branches: Record<string, TreeIdea[]>;
+  /** Nothing runs until the learner starts a milestone (or the final task). */
+  paused: boolean;
+  /** Milestones reached (kept ones), and kept in all. */
+  reached: number;
+  kept: number;
 }
 
 /** How a goal's target was shown, as of when the goal closed. */
@@ -304,8 +402,15 @@ export interface GoalOutcome {
   /** "reached", or every target set aside. */
   allAside: boolean;
   skills: { claimId: string; skill: string; how: SkillHow }[];
-  /** The subject's areas: in this goal, reached in an earlier goal of the line, or not yet. */
-  areas: { id: string; name: string; line: string; mark: "here" | "earlier" | "open"; skill: string | null }[];
+  /** A tree goal: how it closed, each milestone, and its ideas and span. */
+  tree?: {
+    closedReason: "reached" | "wrapped";
+    milestones: { key: string; name: string; skill: string; reachedAt: string | null }[];
+    capstone: { name: string; skill: string; passed: boolean } | null;
+    ideas: number;
+    startedAt: string | null;
+    closedAt: string | null;
+  };
 }
 
 export interface ChatView {
@@ -328,6 +433,11 @@ export interface ChatSummary {
   title: string;
   goalId: string | null;
   stage: Stage | null;
+  /**
+   * A started tree goal: milestones reached, and kept in all, and each kept milestone's state in order (the sidebar
+   * draws one segment each).
+   */
+  milestones?: { reached: number; kept: number; states: ("reached" | "current" | "open")[] } | null;
   updatedAt: string;
   running: boolean;
   /** Has a tutor reply the user hasn't opened yet. */
@@ -462,6 +572,8 @@ export interface PracticeSummary {
 
 /** Row ids are ULIDs; validating them keeps arbitrary strings out of SQL and file paths. */
 const Id = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/, "Invalid id");
+/** A milestone's key. */
+const Slug = z.string().regex(/^[a-z0-9-]{1,40}$/, "Invalid key");
 
 export const RpcInputs = {
   "app.bootstrap": z.object({}),
@@ -499,14 +611,19 @@ export const RpcInputs = {
   "goals.start": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
   /** Skip the remaining "Where you are" questions: what's unmeasured counts as to learn. */
   "goals.skipMeasure": z.object({ goalId: Id }),
-  /** Before teaching: redraft the goal with a change of scope, in the learner's words. */
-  /** Empty text: just reopen the area picker (a mapped goal). */
-  "goals.rescope": z.object({ goalId: Id, text: z.string().trim().max(4_000) }),
-  "goals.confirmScope": z.object({ goalId: Id, revision: z.number().int().min(0), areaIds: z.array(z.string().min(1).max(60)).min(1).max(3) }),
-  /** A finished goal's next area, as a new goal in the same line. */
-  "goals.nextInLine": z.object({ goalId: Id, areaId: z.string().min(1).max(60) }),
-  /** A finished goal from before areas: write its subject down. */
-  "goals.mapSubject": z.object({ goalId: Id }),
+  /** Before teaching (a goal from before trees): redraft it with a change of scope, in the learner's words. */
+  "goals.rescope": z.object({ goalId: Id, text: z.string().trim().min(1).max(4_000) }),
+  /** A tree goal's outline card: start with the ticked milestones. */
+  "goals.startOutline": z.object({ goalId: Id, revision: z.number().int().min(0), keep: z.array(Slug).min(1).max(30) }),
+  /** A tree goal's milestone: start it (or switch to it), try a stuck one again, or drop it. */
+  "goals.milestone": z.object({ goalId: Id, key: Slug, action: z.enum(["start", "retry", "drop"]) }),
+  /** Every kept milestone reached: start the final task. */
+  "goals.startCapstone": z.object({ goalId: Id }),
+  /** Add milestones after Start, in the learner's words. */
+  "goals.addMilestones": z.object({ goalId: Id, text: z.string().trim().min(1).max(2_000) }),
+  /** Close a tree goal early, or reopen a wrapped-up one. */
+  "goals.wrapUp": z.object({ goalId: Id }),
+  "goals.keepGoing": z.object({ goalId: Id }),
   "goals.setEndDate": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
   "graph.get": z.object({ goalId: Id.nullable(), claimId: Id.nullable().optional() }),
   "graph.claim": z.object({ claimId: Id }),
@@ -573,9 +690,12 @@ export interface RpcOutputs {
   "goals.start": { ok: true };
   "goals.skipMeasure": { ok: true };
   "goals.rescope": { ok: true };
-  "goals.confirmScope": { ok: true };
-  "goals.nextInLine": { chatId: string };
-  "goals.mapSubject": { ok: true };
+  "goals.startOutline": { ok: true };
+  "goals.milestone": { ok: true };
+  "goals.startCapstone": { ok: true };
+  "goals.addMilestones": { ok: true };
+  "goals.wrapUp": { ok: true };
+  "goals.keepGoing": { ok: true };
   "goals.setEndDate": { ok: true };
   "graph.get": GraphView;
   "graph.claim": ClaimDetail;

@@ -1,4 +1,4 @@
-import type { CardAnswer, CardKind, ClaimStatus, GoalScope, JobKind, ScopeArea, Stage } from "@lati/contracts";
+import type { CardAnswer, CardKind, ClaimStatus, GoalOutline, Stage } from "@lati/contracts";
 
 /**
  * Job instructions: the <job> user turn Lati sends the Tutor. Code steers,
@@ -23,6 +23,8 @@ export interface AnsweredCard {
   choices: string[] | null;
   answer: CardAnswer;
   answerKey: string | null;
+  /** A milestone's or the final task's criteria: graded one at a time. */
+  rubric?: readonly { id: string; criterion: string }[];
 }
 
 export function formatClaims(claims: readonly ClaimLine[]): string {
@@ -56,6 +58,9 @@ export function formatAnswer(card: AnsweredCard): string {
     lines.push(`Confidence: ${a.confidence === null ? "not given" : `${a.confidence}/5`}`);
   }
   if (a.reasoning.trim()) lines.push(`Their thinking: ${a.reasoning.trim()}`);
+  if (card.rubric && card.rubric.length > 0) {
+    lines.push(`Grade it against each criterion (grade with rubric: one { id, met } per id; Lati works out the verdict):\n${card.rubric.map((r) => `- ${r.id}: ${r.criterion}`).join("\n")}`);
+  }
   if (card.answerKey) lines.push(`Your answer key: ${card.answerKey}`);
   return lines.join("\n");
 }
@@ -64,45 +69,61 @@ function job(body: string[]): string {
   return `<job>\n${body.filter((l) => l !== "").join("\n\n")}\n</job>`;
 }
 
-function formatAreas(areas: readonly ScopeArea[], mark?: (a: ScopeArea) => string): string {
-  return areas.map((a) => `- ${a.id}: ${a.name}: ${a.line}${a.aim ? ` (they want: ${a.aim})` : ""}${mark ? mark(a) : ""}`).join("\n");
+function formatOutline(outline: GoalOutline): string {
+  const names = new Map(outline.milestones.map((m) => [m.key, m.name]));
+  const lines = outline.milestones.map((m) =>
+    m.dropped
+      ? `- ${m.key}: ${m.name} [dropped: name it again, with this key, to bring it back]`
+      : `- ${m.key}: ${m.name}: ${m.statement} (can do: ${m.canDo})${m.after.length > 0 ? ` [after ${m.after.map((k) => names.get(k) ?? k).join(", ")}]` : ""}${m.claimId ? " [started]" : ""}`,
+  );
+  return [`Subject: ${outline.subject}`, outline.capstone ? `Capstone: ${outline.capstone.name}: ${outline.capstone.statement}` : "Capstone: none (one milestone)", ...lines].join("\n");
 }
 
 /**
- * Map the subject (no scope yet), or act on the learner's message while they pick areas: answer it, map again, or
- * confirm what they picked. `finished`: a finished goal from before areas, mapped after the fact (no picking).
+ * Write a new goal's outline, or act on the learner's message while they shape it (answer it, or write it again). After
+ * Start, `adding`: write it again with the milestones they asked for added (the started ones stay as they are).
  */
-export function scopeJob(input: { goal: string; scope: GoalScope | null; reached: readonly string[]; message: string | null; finished?: boolean }): string {
-  if (input.finished) {
+export function outlineJob(input: { goal: string; outline: GoalOutline | null; message: string | null; adding?: boolean }): string {
+  if (input.adding && input.outline) {
     return job([
-      `A goal the learner finished: ${input.goal}`,
-      "Write its subject down as areas with set_scope, so they can see what else there is to learn. Suggest none (suggested: []). Don't ask anything.",
+      `Goal: ${input.goal}`,
+      `Its outline so far:\n${formatOutline(input.outline)}`,
+      `The learner wants to add: ${input.message ?? ""}`,
+      "Call set_outline with the whole outline: every milestone above that isn't dropped, exactly as it is (same keys), plus the new ones (or a dropped one, by its key), each with the milestones it comes after. Add a capstone if there was none and there are now two or more milestones. If the request isn't clear enough to add anything, answer in one sentence instead.",
     ]);
   }
-  if (!input.scope) {
+  if (!input.outline) {
     return job([
       `Goal, in the learner's words: ${input.goal}`,
       input.message ? `Learner's latest message: ${input.message}` : "",
-      "Map the subject with set_scope, unless the goal first needs one clarifying question.",
+      "Write the outline with set_outline, unless the goal first needs one clarifying question.",
     ]);
   }
-  const reached = new Set(input.reached);
   return job([
     `Goal, in the learner's words: ${input.goal}`,
-    `The areas they're picking from (subject: ${input.scope.subject}):\n${formatAreas(input.scope.areas, (a) => (reached.has(a.id) ? " [already reached in an earlier goal]" : ""))}`,
-    `Suggested: ${input.scope.suggested.join(", ") || "none"}`,
+    `The outline they're shaping:\n${formatOutline(input.outline)}`,
     `Their message: ${input.message ?? ""}`,
-    "If it clearly picks areas (or says the suggestion is fine), call confirm_scope. If it asks for a different map, call set_scope again, keeping the ids of areas that stay. Otherwise just answer it in a sentence or two; the picker stays open.",
+    "If it asks to change the outline (add, drop, reorder, start elsewhere, a different focus), call set_outline with the whole new outline, keeping the keys of milestones that stay. If it asks to start with a milestone that comes after others, say in one sentence what it waits on and keep the order. Otherwise just answer in a sentence or two; the card stays open.",
   ]);
 }
 
-export function draftJob(input: { goal: string; learnerMessage: string | null; subject?: string; areas?: readonly ScopeArea[] }): string {
+/** Draft one milestone's branch: the milestone is the only target, already a claim. */
+export function expandJob(input: {
+  goal: string;
+  subject: string;
+  milestone: { id: string; name: string; statement: string; canDo: string; preview: readonly string[] };
+  /** The goal's other milestones, so the branch stays inside this one. */
+  others: readonly string[];
+  /** Ideas this goal already holds (other branches), to reuse rather than repeat. */
+  existing: readonly ClaimLine[];
+}): string {
+  const m = input.milestone;
   return job([
-    `Goal, in the learner's words: ${input.goal}`,
-    input.learnerMessage ? `Learner's latest message: ${input.learnerMessage}` : "",
-    input.areas && input.areas.length > 0
-      ? `The learner picked these areas of ${input.subject}:\n${formatAreas(input.areas)}\n\nBuild the claim tree for them: one target per area (each with its area id and canDo), and submit it with add_draft_tree.`
-      : "Draft the claim tree for this goal and submit it with add_draft_tree, unless the goal first needs one clarifying question.",
+    `Goal: ${input.goal} (subject: ${input.subject})`,
+    `The milestone to build now:\n[${m.id}] ${m.name}: ${m.statement}\nCan do: ${m.canDo}\nCovers: ${m.preview.join("; ")}`,
+    input.others.length > 0 ? `The goal's other milestones (leave their material to them): ${input.others.join("; ")}` : "",
+    input.existing.length > 0 ? `Ideas this goal already has (reuse by existingId where this branch rests on them; never add premises under them):\n${formatClaims(input.existing)}` : "",
+    `Build this milestone's branch and submit it with add_draft_tree: include the milestone itself as { key: "milestone", existingId: "${m.id}" } and make it the only target (targets: ["milestone"]). At most 25 new ideas, at most 4 levels below the milestone. Every link must end at the milestone or at an idea new in this tree: a reused idea is only ever a premise here.`,
   ]);
 }
 
@@ -138,12 +159,29 @@ export function teachJob(input: {
   mode?: "probe" | "teach" | "check";
   /** The claim is one of the goal's targets: its check comes in its own step, after the lesson. */
   target?: boolean;
+  /** A tree goal's milestone: its probe and check carry criteria (its skill, and one per preview line). */
+  milestone?: { canDo: string; preview: readonly string[] };
+  /** The final task: the criteria to set it against, and whether the tutor still has to name its tradeoff. */
+  capstone?: { criteria: readonly string[]; needTradeoff: boolean };
 }): string {
+  if (input.mode === "check" && !input.answered && input.capstone) {
+    const c = input.capstone;
+    return job([
+      `Goal: ${input.goal}`,
+      `The final task: [${input.current.id}] ${input.current.name}: ${input.current.statement}`,
+      `What the answer must show (Lati grades these; don't list them to the learner):\n${c.criteria.map((x) => `- ${x}`).join("\n")}`,
+      c.needTradeoff
+        ? "Set one synthesis task (ask, kind \"check\", no choices): a realistic piece of work in the subject's own setting that needs these skills together, and that makes them weigh one concrete tradeoff between milestones. Name that tradeoff in `tradeoff`. Don't name the criteria or the milestones in the task. Write nothing else."
+        : "Set a fresh synthesis task (ask, kind \"check\", no choices): a realistic piece of work that needs exactly these skills (and the tradeoff, if listed), not a variant of an earlier task. Don't name the criteria. Write nothing else.",
+    ]);
+  }
   if (input.mode === "check" && !input.answered) {
     return job([
       `Goal: ${input.goal}`,
       `Target just taught:\n${formatClaims([input.current])}`,
-      'Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal\'s own setting that asks for what the claim holds, not a variant of the lesson\'s example. Write nothing else.',
+      input.milestone
+        ? `Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal's own setting that asks for what the milestone holds, not a variant of the lesson's example. In \`rubric\`, give ${input.milestone.preview.length + 1} criteria the answer must meet, applied to this task: first "${input.milestone.canDo}", then one for each of: ${input.milestone.preview.join("; ")}. Don't list them to the learner. Write nothing else.`
+        : 'Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal\'s own setting that asks for what the claim holds, not a variant of the lesson\'s example. Write nothing else.',
     ]);
   }
   if (input.mode === "probe" && !input.answered) {
@@ -153,6 +191,7 @@ export function teachJob(input: {
       `It rests on:\n${formatClaims(input.premises)}`,
       input.note ?? "",
       'Probe it: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", no choices, with a modelSolution). Don\'t teach, hint or predict first.',
+      input.milestone ? milestoneRubric(input.milestone) : "",
     ]);
   }
   return job([
@@ -177,6 +216,11 @@ export function teachJob(input: {
         ? "Start teaching this claim. It's one of the goal's targets: teach it (a prediction first is fine), and end your turn without a check; Lati asks it next, in its own step."
         : "Start teaching this claim.",
   ]);
+}
+
+/** What a milestone's probe or check is graded on: its skill, then one criterion per preview line. */
+export function milestoneRubric(m: { canDo: string; preview: readonly string[] }): string {
+  return `It's a milestone: in \`rubric\`, give ${m.preview.length + 1} criteria the answer must meet, applied to your case: first "${m.canDo}", then one for each of: ${m.preview.join("; ")}. Don't list them to the learner.`;
 }
 
 export function practiceJob(input: {
@@ -216,11 +260,3 @@ export function chatJob(input: { stage: Stage | "practice" | "free"; message: st
 export function missingToolFollowUp(missing: string): string {
   return job([`You ended your turn without calling ${missing}. Call it now.`]);
 }
-
-export const JOB_FOR_STAGE: Record<Stage, JobKind | null> = {
-  draft: "draft",
-  measure: "measure",
-  plan: null,
-  teach: "teach",
-  done: null,
-};

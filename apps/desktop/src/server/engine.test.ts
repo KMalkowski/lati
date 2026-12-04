@@ -7,6 +7,8 @@ import { describe, expect, it } from "vitest";
 import { LatiApp } from "./app.ts";
 import { nowIso } from "./db.ts";
 import { planDelete } from "./graph-delete.ts";
+import { deriveGoal } from "./goal-state.ts";
+import { depthsFromTargets } from "@lati/learning-core";
 
 /** One scripted provider turn: may say text and call tools in order; the returned text comes last. */
 type Script = (turn: {
@@ -112,17 +114,71 @@ const ids = (app: LatiApp, goalId: string) => {
 const ids2 = (app: LatiApp, chatId: string) =>
   Object.fromEntries(app.repo.claims(app.repo.goalClaims(app.repo.chat(chatId)!.goalId!).map((r) => r.claimId)).map((c) => [c.name, c.id])) as Record<string, string>;
 
-/** The scope step for a subject of one area: it's picked at once, so the goal goes straight on to drafting. */
-const mapOne = async ({ call }: { call: (name: string, args: unknown) => Promise<string> }) => {
-  await call("set_scope", { subject: "The subject", areas: [{ id: "main", name: "The whole of it", line: "Everything this goal is about." }], suggested: ["main"] });
-  return "";
+type DraftTree = {
+  targets: string[];
+  claims: ({ key: string; name: string; statement: string } | { key: string; existingId: string })[];
+  edges: { premise: string; claim: string }[];
 };
 
-/** A new goal whose subject maps to one area: the scripts queued for it start at drafting. */
-function startGoal(app: LatiApp, provider: FakeProvider, text: string): string {
-  provider.scripts.unshift(mapOne);
-  return app.engine.createGoal(text);
+/**
+ * A goal from before milestones, as old data has it: its tree drafted (targets and what they rest on) and now
+ * measuring. Its next step is queued.
+ */
+function legacyGoal(app: LatiApp, text: string, draft: DraftTree): string {
+  const chat = app.repo.insertChat("goal", text);
+  const goal = app.repo.insertGoal(chat.id, text);
+  app.repo.setChatGoal(chat.id, goal.id);
+  app.repo.insertMessage(chat.id, "user", [{ type: "text", text }]);
+  const idOf = new Map<string, string>();
+  for (const c of draft.claims) {
+    if ("existingId" in c) {
+      idOf.set(c.key, c.existingId);
+      continue;
+    }
+    const claim = app.repo.insertClaim({ name: c.name, statement: c.statement, jobId: null });
+    app.repo.addSource(claim.id, "chat", chat.id, text, null);
+    idOf.set(c.key, claim.id);
+  }
+  for (const e of draft.edges) app.repo.insertEdge(idOf.get(e.premise)!, idOf.get(e.claim)!, null);
+  const targets = draft.targets.map((k) => idOf.get(k)!);
+  const depths = depthsFromTargets(targets, [...idOf.values()], app.repo.allEdges(null));
+  for (const id of new Set(idOf.values())) app.repo.addGoalClaim(goal.id, id, targets.includes(id) ? "target" : "draft", depths.get(id) ?? 0, null);
+  app.repo.updateGoal(goal.id, { stage: "measure" });
+  app.engine["enqueue"](chat.id, { type: "continue" });
+  return chat.id;
 }
+
+type MilestoneSpec = { key: string; name: string; statement: string; canDo: string; preview: string[]; after: string[] };
+const milestone = (key: string, name: string, after: string[] = []): MilestoneSpec => ({
+  key,
+  name,
+  statement: `${name} holds as stated.`,
+  canDo: `Use ${name}`,
+  preview: [`${name}: one part`, `${name}: another part`],
+  after,
+});
+const CAPSTONE = { name: "The whole", statement: "The parts hold together as one.", canDo: "Do the whole thing" };
+
+/** The outline step, writing these milestones (and a capstone for two or more). */
+const outlineScript =
+  (ms: MilestoneSpec[]): Script =>
+  async ({ call }) => {
+    await call("set_outline", { subject: "The subject", capstone: ms.length >= 2 ? CAPSTONE : null, milestones: ms });
+    return "";
+  };
+
+/** A new tree goal, outlined and started with every milestone: the scripts queued for it start at the first branch. */
+async function treeGoal(app: LatiApp, provider: FakeProvider, text: string, ms: MilestoneSpec[] = [milestone("main", "Main")]): Promise<{ chatId: string; goalId: string }> {
+  provider.scripts.unshift(outlineScript(ms));
+  const chatId = app.engine.createGoal(text);
+  await idle(app, chatId);
+  const goal = app.repo.goal(app.repo.chat(chatId)!.goalId!)!;
+  app.engine.startOutline(goal.id, goal.outlineRevision, goal.outline!.milestones.map((m) => m.key));
+  return { chatId, goalId: goal.id };
+}
+
+/** The current milestone's claim. */
+const current = (app: LatiApp, goalId: string) => app.repo.goal(goalId)!.currentMilestoneId!;
 
 const answer = (confidence: number, text = "because…") => ({
   text,
@@ -135,25 +191,6 @@ const answer = (confidence: number, text = "because…") => ({
 describe("engine: the learning loop", () => {
   it("drafts, places the edge by click, probes the target in writing, teaches with the ladder, and reaches the goal", async () => {
     const { app, provider } = setup();
-    const draft: Script = async ({ call }) => {
-      await call("search_claims", { query: "packets routing" });
-      const res = await call("add_draft_tree", {
-        targets: ["t"],
-        claims: [
-          { key: "t", name: "Routing", statement: "Routers forward packets hop by hop toward their destination." },
-          { key: "a", name: "Packets", statement: "All internet data travels in packets." },
-          { key: "l", name: "Bits", statement: "Digital data is a sequence of bits." },
-        ],
-        edges: [
-          { premise: "a", claim: "t" },
-          { premise: "l", claim: "a" },
-        ],
-      });
-      // Lati names the first click: the middle of the chain, never the target.
-      expect(res).toContain(`claimIds ["${id("Packets")}"]`);
-      expect(res).toContain("without listing the ideas");
-      return "This goal is about how data finds its way. A few quick questions first.";
-    };
     let goalId = "";
     let id: (n: string) => string = () => "";
     const measureA: Script = async ({ call }) => {
@@ -165,9 +202,20 @@ describe("engine: the learning loop", () => {
       await call("ask", { kind: "measure", choices: ["In packets", "As one stream", "By post", "In packets?"], question: "How does an email travel?", claimIds: [id("Packets")], modelSolution: "In packets" });
       return "";
     };
-    provider.scripts.push(draft, measureA);
+    provider.scripts.push(measureA);
 
-    const chatId = startGoal(app, provider, "Understand how routing works");
+    const chatId = legacyGoal(app, "Understand how routing works", {
+      targets: ["t"],
+      claims: [
+        { key: "t", name: "Routing", statement: "Routers forward packets hop by hop toward their destination." },
+        { key: "a", name: "Packets", statement: "All internet data travels in packets." },
+        { key: "l", name: "Bits", statement: "Digital data is a sequence of bits." },
+      ],
+      edges: [
+        { premise: "a", claim: "t" },
+        { premise: "l", claim: "a" },
+      ],
+    });
     goalId = app.repo.chat(chatId)!.goalId!;
     id = (n) => ids(app, goalId)(n);
     await idle(app, chatId);
@@ -311,19 +359,23 @@ describe("engine: the learning loop", () => {
 
   it("discards pending graph writes when a job fails", async () => {
     const { app, provider } = setup();
+    let goalId = "";
     provider.scripts.push(async ({ call }) => {
       await call("add_draft_tree", {
-        targets: ["t"],
-        claims: [{ key: "t", name: "X", statement: "X is a thing that holds." }],
-        edges: [],
+        targets: ["m"],
+        claims: [{ key: "m", existingId: current(app, goalId) }, { key: "x", name: "X", statement: "X is a thing that holds." }],
+        edges: [{ premise: "x", claim: "m" }],
       });
       throw new Error("provider crashed");
     });
-    const chatId = startGoal(app, provider, "Learn X");
+    const started = await treeGoal(app, provider, "Learn X");
+    goalId = started.goalId;
+    const chatId = started.chatId;
     await idle(app, chatId);
-    expect(app.repo.claimCount()).toBe(0);
-    expect(app.repo.db.prepare("SELECT count(*) AS n FROM claims").get()).toEqual({ n: 0 });
-    expect(app.repo.goal(app.repo.chat(chatId)!.goalId!)!.stage).toBe("draft");
+    // Only the milestone itself (made at Start) is left.
+    expect(app.repo.claimCount()).toBe(1);
+    expect(app.repo.db.prepare("SELECT count(*) AS n FROM claims").get()).toEqual({ n: 1 });
+    expect(app.repo.goal(goalId)!.stage).toBe("draft");
     const notices = app.repo.messages(chatId).flatMap((m) => m.parts).filter((p) => p.type === "notice");
     expect(notices.at(-1)).toMatchObject({ tone: "warning" });
   });
@@ -335,12 +387,12 @@ describe("engine: the learning loop", () => {
       async ({ input, call }) => {
         expect(input.prompt).toContain("without calling add_draft_tree");
         await call("add_draft_tree", {
-          targets: ["t"],
+          targets: ["m"],
           claims: [
-            { key: "t", name: "Y", statement: "Y holds always." },
+            { key: "m", existingId: current(app, app.repo.chat(chatId)!.goalId!) },
             { key: "b", name: "YBase", statement: "Y's base holds always." },
           ],
-          edges: [{ premise: "b", claim: "t" }],
+          edges: [{ premise: "b", claim: "m" }],
         });
         return "";
       },
@@ -349,7 +401,7 @@ describe("engine: the learning loop", () => {
         return "";
       },
     );
-    const chatId = startGoal(app, provider, "Learn Y");
+    const { chatId } = await treeGoal(app, provider, "Learn Y");
     await idle(app, chatId);
     expect(app.repo.goal(app.repo.chat(chatId)!.goalId!)!.stage).toBe("measure");
   });
@@ -400,24 +452,18 @@ describe("engine: the learning loop", () => {
 
   it("leaves a card ungraded when the job fails after grading, so Retry works", async () => {
     const { app, provider } = setup();
-    provider.scripts.push(
-      async ({ call }) => {
-        await call("add_draft_tree", {
-          targets: ["t"],
-          claims: [
-            { key: "t", name: "Z", statement: "Z always holds." },
-            { key: "b", name: "ZBase", statement: "Z's base always holds." },
-          ],
-          edges: [{ premise: "b", claim: "t" }],
-        });
-        return "Draft.";
-      },
-      async ({ call }) => {
-        await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Does Z's base hold?", claimIds: [ids2(app, chatId).ZBase!], modelSolution: "Yes" });
-        return "";
-      },
-    );
-    const chatId = startGoal(app, provider, "Learn Z");
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Does Z's base hold?", claimIds: [ids2(app, chatId).ZBase!], modelSolution: "Yes" });
+      return "";
+    });
+    const chatId = legacyGoal(app, "Learn Z", {
+      targets: ["t"],
+      claims: [
+        { key: "t", name: "Z", statement: "Z always holds." },
+        { key: "b", name: "ZBase", statement: "Z's base always holds." },
+      ],
+      edges: [{ premise: "b", claim: "t" }],
+    });
     await idle(app, chatId);
     const card = lastCard(app, chatId);
     const zId = card.claimIds[0]!;
@@ -448,11 +494,7 @@ describe("engine: the learning loop", () => {
     const { app, provider } = setup();
     const known = app.repo.insertClaim({ name: "K", statement: "K is already known.", jobId: null });
     app.repo.insertEvidence({ claimId: known.id, type: "checked_correct", confidence: 5, chatId: null, goalId: null, cardKind: "check", written: true, note: null, jobId: null });
-    provider.scripts.push(async ({ call }) => {
-      await call("add_draft_tree", { targets: ["k"], claims: [{ key: "k", existingId: known.id }], edges: [] });
-      return "It rests on something you know.";
-    });
-    const chatId = startGoal(app, provider, "Learn K");
+    const chatId = legacyGoal(app, "Learn K", { targets: ["k"], claims: [{ key: "k", existingId: known.id }], edges: [] });
     await idle(app, chatId);
     const goalId = app.repo.chat(chatId)!.goalId!;
     // Nothing to ask and the target already reached: done right away, no agent call.
@@ -465,42 +507,40 @@ describe("engine: the learning loop", () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     let pendingId = "";
+    let firstGoal = "";
     provider.scripts.push(async ({ call }) => {
-      await call("add_draft_tree", { targets: ["p"], claims: [{ key: "p", name: "Photons", statement: "Light comes in photons." }], edges: [] });
+      await call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: current(app, firstGoal) }, { key: "p", name: "Photons", statement: "Light comes in photons." }], edges: [{ premise: "p", claim: "m" }] });
       pendingId = app.repo.pendingClaimIds().values().next().value!;
       await gate;
       throw new Error("first chat fails");
     });
-    const first = startGoal(app, provider, "Learn photons");
+    const one = await treeGoal(app, provider, "Learn photons", [milestone("photons", "Photon picture")]);
+    firstGoal = one.goalId;
+    const first = one.chatId;
     await new Promise((r) => setTimeout(r, 20));
+    let secondGoal = "";
+    provider.scripts.push(outlineScript([milestone("light", "Light picture")]));
+    const second = app.engine.createGoal("Learn light");
+    await idle(app, second);
+    secondGoal = app.repo.chat(second)!.goalId!;
     provider.scripts.push(async ({ call }) => {
       expect(await call("search_claims", { query: "photons light" })).toContain("No similar claims");
       await expect(
-        call("add_draft_tree", { targets: ["p"], claims: [{ key: "p", existingId: pendingId }], edges: [] }),
+        call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: current(app, secondGoal) }, { key: "p", existingId: pendingId }], edges: [{ premise: "p", claim: "m" }] }),
       ).rejects.toThrow(/No existing claim/);
       return "Which part of light?";
     });
-    const second = startGoal(app, provider, "Learn light");
+    app.engine.startOutline(secondGoal, 1, ["light"]);
     await idle(app, second);
     release();
     await idle(app, first);
-    expect(app.repo.claimCount()).toBe(0);
+    // Only the two milestones (made at Start).
+    expect(app.repo.claimCount()).toBe(2);
   });
 
   it("only lets a card speak for the claims the rules allow", async () => {
     const { app, provider } = setup();
     provider.scripts.push(
-      async ({ call }) => {
-        await call("add_draft_tree", {
-          targets: ["t"],
-          claims: [
-            { key: "t", name: "Top", statement: "The top claim holds." },
-            { key: "b", name: "Base", statement: "The base claim holds." },
-          ],
-          edges: [{ premise: "b", claim: "t" }],
-        });
-        return "Draft.";
-      },
       async ({ call }) => {
         const byName = ids2(app, chatId);
         await expect(call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Both?", claimIds: [byName.Top, byName.Base], modelSolution: "Yes" })).rejects.toThrow(/this claim alone/);
@@ -510,28 +550,20 @@ describe("engine: the learning loop", () => {
         return "";
       },
     );
-    const chatId = startGoal(app, provider, "Learn top");
+    const chatId = legacyGoal(app, "Learn top", {
+      targets: ["t"],
+      claims: [
+        { key: "t", name: "Top", statement: "The top claim holds." },
+        { key: "b", name: "Base", statement: "The base claim holds." },
+      ],
+      edges: [{ premise: "b", claim: "t" }],
+    });
     await idle(app, chatId);
     expect(lastCard(app, chatId).kind).toBe("measure");
   });
 
   it("after a proposed premise is held, returns to the original claim, not another ready branch", async () => {
     const { app, provider } = setup();
-    provider.scripts.push(async ({ call }) => {
-      await call("add_draft_tree", {
-        targets: ["t"],
-        claims: [
-          { key: "t", name: "Target", statement: "The target claim holds." },
-          { key: "x", name: "LeafX", statement: "Leaf X holds." },
-          { key: "z", name: "LeafZ", statement: "Leaf Z holds." },
-        ],
-        edges: [
-          { premise: "x", claim: "t" },
-          { premise: "z", claim: "t" },
-        ],
-      });
-      return "Draft.";
-    });
     // Measure: both leaves wrong (the target itself is never asked by click).
     const measure = (name: string): Script => async ({ call }) => {
       await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: `Do you know ${name}?`, claimIds: [ids2(app, chatId)[name]!], modelSolution: "Yes" });
@@ -543,7 +575,18 @@ describe("engine: the learning loop", () => {
       return "";
     };
     provider.scripts.push(measure("LeafX"));
-    const chatId = startGoal(app, provider, "Learn the target");
+    const chatId = legacyGoal(app, "Learn the target", {
+      targets: ["t"],
+      claims: [
+        { key: "t", name: "Target", statement: "The target claim holds." },
+        { key: "x", name: "LeafX", statement: "Leaf X holds." },
+        { key: "z", name: "LeafZ", statement: "Leaf Z holds." },
+      ],
+      edges: [
+        { premise: "x", claim: "t" },
+        { premise: "z", claim: "t" },
+      ],
+    });
     await idle(app, chatId);
     for (const next of ["LeafZ", null]) {
       provider.scripts.push(gradeThen(next));
@@ -605,24 +648,18 @@ describe("engine: the learning loop", () => {
 
   it("keeps a failed learning step retryable across a restart, even after a failed side question", async () => {
     const { app, provider, dir } = setup();
-    provider.scripts.push(
-      async ({ call }) => {
-        await call("add_draft_tree", {
-          targets: ["t"],
-          claims: [
-            { key: "t", name: "W", statement: "W always holds." },
-            { key: "b", name: "WBase", statement: "W's base always holds." },
-          ],
-          edges: [{ premise: "b", claim: "t" }],
-        });
-        return "Draft.";
-      },
-      async ({ call }) => {
-        await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Does W's base hold?", claimIds: [ids2(app, chatId).WBase!], modelSolution: "Yes" });
-        return "";
-      },
-    );
-    const chatId = startGoal(app, provider, "Learn W");
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "measure", choices: ["Yes", "No", "Not sure it applies"], question: "Does W's base hold?", claimIds: [ids2(app, chatId).WBase!], modelSolution: "Yes" });
+      return "";
+    });
+    const chatId = legacyGoal(app, "Learn W", {
+      targets: ["t"],
+      claims: [
+        { key: "t", name: "W", statement: "W always holds." },
+        { key: "b", name: "WBase", statement: "W's base always holds." },
+      ],
+      edges: [{ premise: "b", claim: "t" }],
+    });
     await idle(app, chatId);
     const card = lastCard(app, chatId);
     provider.scripts.push(async () => {
@@ -1040,14 +1077,16 @@ describe("engine: the learning loop", () => {
     const { app, provider } = setup();
     for (let i = 0; i < 12; i++) app.repo.insertClaim({ name: `Light ${i}`, statement: `Light ${i} light light travels light.`, jobId: null });
     app.repo.insertClaim({ name: "Speed", statement: "Light travels fast.", jobId: null });
+    let goalId = "";
     provider.scripts.push(async ({ call }) => {
       await expect(
-        call("add_draft_tree", { targets: ["t"], claims: [{ key: "t", name: "Fast light", statement: "light   travels FAST" }], edges: [] }),
+        call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: current(app, goalId) }, { key: "f", name: "Fast light", statement: "light   travels FAST" }], edges: [{ premise: "f", claim: "m" }] }),
       ).rejects.toThrow(/already exists/);
       return "Which part of light?";
     });
-    const chatId = startGoal(app, provider, "Learn light");
-    await idle(app, chatId);
+    const started = await treeGoal(app, provider, "Learn light");
+    goalId = started.goalId;
+    await idle(app, started.chatId);
   });
 
   it("makes each practice problem cover a due review while one is waiting", async () => {
@@ -1140,23 +1179,26 @@ describe("engine: the learning loop", () => {
 
   it("asks the first measure question in the drafting turn, without a second job", async () => {
     const { app, provider } = setup();
+    let goalId = "";
     provider.scripts.push(async ({ call }) => {
       await expect(call("ask", measureCard("x"))).rejects.toThrow(/Submit the draft tree first/);
       const res = await call("add_draft_tree", {
-        targets: ["t"],
+        targets: ["m"],
         claims: [
-          { key: "t", name: "Routing", statement: "Routers forward packets hop by hop toward their destination." },
+          { key: "m", existingId: current(app, goalId) },
           { key: "a", name: "Packets", statement: "All internet data travels in packets." },
         ],
-        edges: [{ premise: "a", claim: "t" }],
+        edges: [{ premise: "a", claim: "m" }],
       });
       expect(res).toContain("Ask the next \"Where you are\" question about this claim alone");
       await call("ask", measureCard(res.match(/\[([0-9A-Z]{26})\] Packets/)![1]!));
       return "";
     });
-    const chatId = startGoal(app, provider, "Understand routing");
+    const started = await treeGoal(app, provider, "Understand routing");
+    goalId = started.goalId;
+    const chatId = started.chatId;
     await idle(app, chatId);
-    // The map, then the draft (which asks the first question itself): no measuring job in between.
+    // The outline, then the branch (which asks the first question itself): no measuring job in between.
     expect(provider.prompts.length).toBe(2);
     const goal = app.repo.goal(app.repo.chat(chatId)!.goalId!)!;
     expect(goal.stage).toBe("measure");
@@ -1233,37 +1275,29 @@ describe("engine: the learning loop", () => {
     const { app, provider } = setup();
     const reused = app.repo.insertClaim({ name: "Bits", statement: "Digital data is a sequence of bits.", jobId: null });
     app.repo.insertEvidence({ claimId: reused.id, type: "taught", confidence: null, chatId: null, goalId: null, note: "Imported", jobId: null });
-    provider.scripts.push(async ({ call }) => {
-      await call("add_draft_tree", {
-        targets: ["t"],
-        claims: [{ key: "t", name: "History", statement: "ARPANET first linked four sites in 1969." }, { key: "b", existingId: reused.id }],
-        edges: [{ premise: "b", claim: "t" }],
-      });
-      return "Your goal rests on the history of the network.";
-    });
     provider.scripts.push(async () => "");
-    const chatId = startGoal(app, provider, "The internet");
+    const chatId = legacyGoal(app, "The internet", {
+      targets: ["t"],
+      claims: [{ key: "t", name: "History", statement: "ARPANET first linked four sites in 1969." }, { key: "b", existingId: reused.id }],
+      edges: [{ premise: "b", claim: "t" }],
+    });
     await idle(app, chatId);
     const goalId = app.repo.chat(chatId)!.goalId!;
     const history = app.repo.goalClaims(goalId).map((r) => r.claimId).find((id) => id !== reused.id)!;
     provider.scripts.length = 0;
-    // The words go to the scope step, which maps it again (one area: picked at once); then the plan is rebuilt.
+    // An old goal redrafted is outlined afresh: the words go to the outline step.
     provider.scripts.push(async ({ input, call }) => {
       expect(input.prompt).toContain("Change of scope: just how packets move");
-      await call("set_scope", { subject: "How packets move", areas: [{ id: "packets", name: "Packets", line: "How data is split and sent." }], suggested: ["packets"] });
+      await call("set_outline", { subject: "How packets move", capstone: null, milestones: [milestone("packets", "Packets")] });
       return "";
     });
-    provider.scripts.push(async ({ call }) => {
-      await call("add_draft_tree", { targets: ["t"], claims: [{ key: "t", name: "Packets", statement: "All internet data travels in packets." }], edges: [] });
-      return "Your goal rests on packets.";
-    });
-    provider.scripts.push(async () => "");
     await app.handle("goals.rescope", { goalId, text: "just how packets move" });
     await idle(app, chatId);
-    expect(app.repo.goal(goalId)!.scope!.subject).toBe("How packets move");
+    expect(app.repo.goal(goalId)!.outline!.subject).toBe("How packets move");
+    expect(app.repo.goal(goalId)!.stage).toBe("draft");
     expect(app.repo.claim(history)).toBeNull();
     expect(app.repo.claim(reused.id)).not.toBeNull();
-    expect(app.repo.claims(app.repo.goalClaims(goalId).map((r) => r.claimId)).map((c) => c.name)).toEqual(["Packets"]);
+    expect(app.repo.goalClaims(goalId)).toEqual([]);
     // The question budget starts over for the new scope.
     expect(app.repo.goal(goalId)!.measureFrom).not.toBeNull();
   });
@@ -2241,251 +2275,801 @@ describe("deleting from the knowledge map", () => {
   });
 });
 
-describe("the subject's areas: map, pick, build, and what reached means", () => {
-  const UX = {
-    subject: "UI/UX design for developers",
-    areas: [
-      { id: "hierarchy", name: "Hierarchy & spacing", line: "What's noticed first and what belongs together." },
-      { id: "type", name: "Typography", line: "Sizes, weights and line height that read well." },
-      { id: "color", name: "Color", line: "A palette with one accent and readable contrast." },
-      { id: "components", name: "Components & states", line: "Buttons, inputs and their hover, focus and error states." },
-    ],
-    suggested: ["hierarchy", "type", "color"],
-  };
-  const mapUx = async ({ call, say }: { call: (n: string, a: unknown) => Promise<string>; say: (t: string) => Promise<void> }) => {
-    await say("Let me split this subject into its parts.");
-    await call("set_scope", UX);
-    return "";
-  };
-  const scopeParts = (app: LatiApp, chatId: string) => app.repo.messages(chatId).flatMap((m) => m.parts).filter((p) => p.type === "scope");
-  const texts = (app: LatiApp, chatId: string) => app.repo.messages(chatId).flatMap((m) => m.parts).flatMap((p) => (p.type === "text" ? [p.text] : []));
 
-  it("maps the subject first and waits for the learner to pick, with nothing of the map's prose shown", async () => {
+
+describe("tree goals: an outline, milestones one at a time, a final task", () => {
+  /** A branch for the current milestone: these new ideas, each resting under the milestone (or as `edges` say). */
+  const expand =
+    (app: LatiApp, goalId: () => string, ideas: string[], edges?: [string, string][], extra: DraftTree["claims"] = []): Script =>
+    async ({ call }) => {
+      await call("add_draft_tree", {
+        targets: ["m"],
+        claims: [{ key: "m", existingId: current(app, goalId()) }, ...ideas.map((n) => ({ key: n, name: n, statement: `${n} holds in this branch.` })), ...extra],
+        edges: edges ? edges.map(([premise, claim]) => ({ premise, claim })) : ideas.map((n) => ({ premise: n, claim: "m" })),
+      });
+      return "";
+    };
+  const rubric3 = (prefix: string) => [`${prefix}: the skill`, `${prefix}: first part`, `${prefix}: second part`];
+  const allMet = (card: Card, met = true) => card.rubric!.map((r) => ({ id: r.id, met }));
+  const parts = (app: LatiApp, chatId: string) => app.repo.messages(chatId).flatMap((m) => m.parts);
+
+  it("checks the outline: no loops in the order (naming the existing one), at most 10 at first, a capstone only with two or more", async () => {
     const { app, provider } = setup();
-    provider.scripts.push(async ({ call, input }) => {
-      expect(input.prompt).toContain("Map the subject with set_scope");
-      await expect(call("set_scope", { ...UX, areas: [...UX.areas, UX.areas[0]] })).rejects.toThrow(/own id/);
-      await expect(call("set_scope", { ...UX, suggested: ["nope"] })).rejects.toThrow(/aren't areas/);
-      return mapUx({ call, say: async () => {} });
+    provider.scripts.push(async ({ call, input, say }) => {
+      expect(input.prompt).toContain("Write the outline with set_outline");
+      await say("Notes the learner never sees.");
+      const a = milestone("a", "Alpha", ["b"]);
+      const b = milestone("b", "Beta", ["a"]);
+      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [a, b] })).rejects.toThrow(/"Alpha" can't come after "Beta": "Beta" already comes after "Alpha"/);
+      const eleven = Array.from({ length: 11 }, (_, i) => milestone(`m${i}`, `M${i}`));
+      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: eleven })).rejects.toThrow(/at most 10/);
+      await expect(call("set_outline", { subject: "Subject S", capstone: null, milestones: [milestone("a", "Alpha"), milestone("b", "Beta")] })).rejects.toThrow(/add a capstone/);
+      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha")] })).rejects.toThrow(/one milestone has no capstone/);
+      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma")] });
+      return "";
     });
-    const chatId = app.engine.createGoal("i want my apps to look like someone with taste designed them");
+    const chatId = app.engine.createGoal("Learn S, the whole of it");
     await idle(app, chatId);
     const goal = app.repo.goal(app.repo.chat(chatId)!.goalId!)!;
-    expect([goal.stage, goal.scopeRevision, goal.scope!.confirmedAt]).toEqual(["draft", 1, null]);
-    expect(scopeParts(app, chatId)).toMatchObject([{ revision: 1, subject: UX.subject, suggested: UX.suggested }]);
-    expect(texts(app, chatId).some((t) => t.includes("split this subject"))).toBe(false);
-    // Waiting on the learner: no Continue.
-    expect(app.engine.resumable(chatId)).toBeNull();
+    expect(goal.stage).toBe("draft");
+    expect(goal.outline!.startedAt).toBeNull();
+    const card = parts(app, chatId).find((p) => p.type === "outline");
+    expect(card).toMatchObject({ type: "outline", revision: 1 });
+    // Its prose before the outline never shows; nothing is in the knowledge graph yet.
+    expect(parts(app, chatId).some((p) => p.type === "text" && p.text.includes("never sees"))).toBe(false);
+    expect(app.repo.claimCount()).toBe(0);
   });
 
-  it("shows the scope step's answer when it maps nothing (a question, or a side question while picking)", async () => {
+  it("shapes the outline from messages (a new revision and card), and answers when nothing changes", async () => {
     const { app, provider } = setup();
-    provider.scripts.push(async () => "Which part of physics: mechanics or electricity?");
-    const chatId = app.engine.createGoal("learn physics");
-    await idle(app, chatId);
-    expect(texts(app, chatId)).toContain("Which part of physics: mechanics or electricity?");
-    expect(app.repo.goal(app.repo.chat(chatId)!.goalId!)!.scope).toBeNull();
-  });
-
-  it("builds the plan for the picked areas: one target each, with its skill; notes before the tree never show", async () => {
-    const { app, provider } = setup();
-    provider.scripts.push(mapUx);
-    const chatId = app.engine.createGoal("make my apps look designed");
+    provider.scripts.push(outlineScript([milestone("a", "Alpha"), milestone("b", "Beta", ["a"])]));
+    const chatId = app.engine.createGoal("Learn S");
     await idle(app, chatId);
     const goalId = app.repo.chat(chatId)!.goalId!;
-    // Picking is checked: a bad set, a stale card.
-    await expect(app.handle("goals.confirmScope", { goalId, revision: 1, areaIds: ["nope"] })).rejects.toThrow(/one to three/);
-    await expect(app.handle("goals.confirmScope", { goalId, revision: 0, areaIds: ["type"] })).rejects.toThrow(/changed; pick again/);
-    provider.scripts.push(async ({ call, say, input }) => {
-      expect(input.prompt).toContain("Typography");
-      expect(input.prompt).toContain("Components & states");
-      await say("Existing link runs the other way; I'll drop it.");
-      const claims = [
-        { key: "t", name: "Type scale", statement: "Readable type uses a few sizes from one ratio, with weight and line height doing the rest." },
-        { key: "c", name: "Component states", statement: "Every control shows its hover, focus, disabled and error states distinctly." },
-        { key: "p", name: "Ratios", statement: "A ratio scale multiplies each size by the same factor." },
-      ];
-      const edges = [{ premise: "p", claim: "t" }];
-      await expect(call("add_draft_tree", { targets: [{ key: "t", area: "type", canDo: "Set text with a scale" }], claims, edges })).rejects.toThrow(/No target covers these picked areas: components/);
-      await expect(call("add_draft_tree", { targets: [{ key: "t", area: "color", canDo: "x x x" }, { key: "c", area: "components", canDo: "y y y" }], claims, edges })).rejects.toThrow(/wasn't picked/);
-      await call("add_draft_tree", {
-        targets: [
-          { key: "t", area: "type", canDo: "Set a screen's text with a few sizes from one scale" },
-          { key: "c", area: "components", canDo: "Design a control's every state" },
-        ],
-        claims,
-        edges,
-      });
-      await say("This goal is about type and the states of controls. A few quick questions first.");
-      return "";
-    });
-    provider.scripts.push(async () => "");
-    await app.handle("goals.confirmScope", { goalId, revision: 1, areaIds: ["type", "components"] });
-    // A repeat of the same pick is fine; another pick isn't.
-    await app.handle("goals.confirmScope", { goalId, revision: 1, areaIds: ["type", "components"] });
-    await expect(app.handle("goals.confirmScope", { goalId, revision: 1, areaIds: ["color"] })).rejects.toThrow(/Already building/);
-    await idle(app, chatId);
-    const view = app.goal(goalId)!;
-    const targets = view.plan.filter((p) => p.role === "target");
-    expect(targets.map((t) => [t.area, t.canDo]).toSorted()).toEqual([
-      ["components", "Design a control's every state"],
-      ["type", "Set a screen's text with a few sizes from one scale"],
-    ]);
-    expect(texts(app, chatId).some((t) => t.includes("runs the other way"))).toBe(false);
-    expect(texts(app, chatId).some((t) => t.includes("A few quick questions"))).toBe(true);
-  });
-
-  it("lets a typed message pick, map again, or just get an answer while the areas wait", async () => {
-    const { app, provider } = setup();
-    provider.scripts.push(mapUx);
-    const chatId = app.engine.createGoal("make my apps look designed");
-    await idle(app, chatId);
-    const goalId = app.repo.chat(chatId)!.goalId!;
-    // A question: answered, the card stays.
-    provider.scripts.push(async () => "Color covers palettes, contrast and dark mode.");
-    app.engine.send(chatId, "what does color cover?");
-    await idle(app, chatId);
-    expect(texts(app, chatId)).toContain("Color covers palettes, contrast and dark mode.");
-    expect(app.repo.goal(goalId)!.scopeRevision).toBe(1);
-    // A different map: a new card at a new revision; the old one goes stale.
-    provider.scripts.push(async ({ call, input }) => {
-      expect(input.prompt).toContain("drop color, add accessibility");
-      await call("set_scope", { ...UX, areas: [...UX.areas.filter((a) => a.id !== "color"), { id: "a11y", name: "Accessibility", line: "Contrast, focus and keyboard use." }], suggested: ["type", "a11y"] });
-      return "";
-    });
-    app.engine.send(chatId, "drop color, add accessibility");
-    await idle(app, chatId);
-    expect(app.repo.goal(goalId)!.scopeRevision).toBe(2);
-    expect(scopeParts(app, chatId).map((p) => p.type === "scope" && p.revision)).toEqual([1, 2]);
-    // A pick in words: confirmed when the step commits, and the plan is built.
-    provider.scripts.push(async ({ call }) => {
-      await expect(call("confirm_scope", { areaIds: ["zzz"] })).rejects.toThrow(/aren't area ids/);
-      await call("confirm_scope", { areaIds: ["type"] });
-      return "";
-    });
-    provider.scripts.push(async ({ call }) => {
-      await call("add_draft_tree", { targets: [{ key: "t", area: "type", canDo: "Set text with one scale" }], claims: [{ key: "t", name: "Type scale", statement: "Readable type uses a few sizes from one ratio." }], edges: [] });
-      return "";
-    });
-    provider.scripts.push(async () => "");
-    app.engine.send(chatId, "just typography, go");
-    await idle(app, chatId);
-    expect(app.repo.goal(goalId)!.scope!.chosen).toEqual(["type"]);
-    expect(app.repo.goalClaims(goalId).length).toBe(1);
-  });
-
-  it("can't end a confirmed draft on a question, and drops a build for a scope that changed", async () => {
-    const { app, provider } = setup();
-    provider.scripts.push(mapUx);
-    const chatId = app.engine.createGoal("make my apps look designed");
-    await idle(app, chatId);
-    const goalId = app.repo.chat(chatId)!.goalId!;
-    provider.scripts.push(async () => "Do you mean web or mobile?", async () => "Still asking: web or mobile?");
-    await app.handle("goals.confirmScope", { goalId, revision: 1, areaIds: ["type"] });
-    await idle(app, chatId);
-    // It needed a tree: the step failed (Retry), with the follow-up asked.
-    expect(provider.prompts.at(-1)).toContain("add_draft_tree");
-    expect(app.engine.resumable(chatId)?.kind).toBe("retry");
-    // A build queued for an older revision does nothing.
-    app.repo.updateGoal(goalId, { scopeRevision: 5 });
-    const before = provider.prompts.length;
-    app.engine.retry(chatId);
-    await idle(app, chatId);
-    expect(provider.prompts.length).toBe(before);
-  });
-
-  it("changing the scope reopens the same areas to pick again, keeping the goal's line", async () => {
-    const { app, provider } = setup();
-    provider.scripts.push(mapUx);
-    const chatId = app.engine.createGoal("make my apps look designed");
-    await idle(app, chatId);
-    const goalId = app.repo.chat(chatId)!.goalId!;
-    provider.scripts.push(async ({ call }) => {
-      await call("add_draft_tree", { targets: [{ key: "t", area: "type", canDo: "Set text with one scale" }], claims: [{ key: "t", name: "Type scale", statement: "Readable type uses a few sizes from one ratio." }], edges: [] });
-      return "";
-    });
-    provider.scripts.push(async () => "");
-    await app.handle("goals.confirmScope", { goalId, revision: 1, areaIds: ["type"] });
-    await idle(app, chatId);
-    app.repo.updateGoal(goalId, { lineId: "LINE".padEnd(26, "0") });
-    await app.handle("goals.rescope", { goalId, text: "" });
-    const goal = app.repo.goal(goalId)!;
-    expect([goal.stage, goal.scopeRevision, goal.scope!.chosen, goal.scope!.confirmedAt, goal.lineId]).toEqual(["draft", 2, [], null, "LINE".padEnd(26, "0")]);
-    expect(scopeParts(app, chatId).at(-1)).toMatchObject({ revision: 2, subject: UX.subject });
-    expect(app.repo.goalClaims(goalId)).toEqual([]);
-  });
-
-  it("frames a finished goal: how each skill was shown, the subject's areas, and the next area as a goal in the same line", async () => {
-    const { app } = setup();
-    const chat = app.repo.insertChat("goal", "Type and color");
-    const goal = app.repo.insertGoal(chat.id, "Type and color");
-    app.repo.setChatGoal(chat.id, goal.id);
-    const mk = (name: string) => app.repo.insertClaim({ name, statement: `${name} holds here.`, jobId: null });
-    const [t, c] = [mk("Type scale"), mk("Palette")];
-    app.repo.addGoalClaim(goal.id, t.id, "target", 0, null);
-    app.repo.addGoalClaim(goal.id, c.id, "target", 0, null);
-    app.repo.setTargetSkill(goal.id, t.id, "type", "Set text with one scale");
-    app.repo.setTargetSkill(goal.id, c.id, "color", "Build a palette");
-    app.repo.updateGoal(goal.id, { scope: { ...UX, chosen: ["type", "color"], confirmedAt: nowIso() }, scopeRevision: 1 });
-    await new Promise((r) => setTimeout(r, 5));
-    app.repo.insertEvidence({ claimId: t.id, type: "checked_correct", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "check", written: true, note: null, jobId: null });
-    app.repo.insertEvidence({ claimId: c.id, type: "self_reported", confidence: null, chatId: chat.id, goalId: goal.id, note: "I know this", jobId: null });
-    app.repo.updateGoal(goal.id, { stage: "done" });
-    app.repo.insertMessage(chat.id, "system", [{ type: "notice", tone: "progress", text: "Goal reached." }]);
-    // A later miss in Practice doesn't change how it was shown.
-    await new Promise((r) => setTimeout(r, 5));
-    app.repo.insertEvidence({ claimId: t.id, type: "missed", confidence: 4, chatId: null, goalId: null, cardKind: "problem", written: true, note: null, jobId: null });
-    const outcome = app.goal(goal.id)!.outcome!;
-    expect(outcome.skills.map((s) => [s.skill, s.how])).toEqual([
-      ["Set text with one scale", "written"],
-      ["Build a palette", "self"],
-    ]);
-    expect(outcome.areas.map((a) => [a.id, a.mark])).toEqual([
-      ["hierarchy", "open"],
-      ["type", "here"],
-      ["color", "here"],
-      ["components", "open"],
-    ]);
-    // The next area: a goal in the same line, waiting on its area card (no mapping step).
-    const next = await app.handle("goals.nextInLine", { goalId: goal.id, areaId: "components" });
-    const g2 = app.repo.goal(app.repo.chat(next.chatId)!.goalId!)!;
-    expect([g2.stage, g2.lineId, g2.scope!.suggested, g2.scopeRevision]).toEqual(["draft", goal.id, ["components"], 1]);
-    expect(scopeParts(app, next.chatId)).toHaveLength(1);
-    expect(app.repo.chat(next.chatId)!.title).toBe("UI/UX design for developers: Components & states");
-    // Its card shows what the line already reached.
-    expect(app.goal(g2.id)!.reachedInLine.toSorted()).toEqual(["color", "type"]);
-  });
-
-  it("maps a finished goal from before areas on request, with nothing placed", async () => {
-    const { app, provider } = setup();
-    const chat = app.repo.insertChat("goal", "Old goal");
-    const goal = app.repo.insertGoal(chat.id, "Old goal");
-    app.repo.setChatGoal(chat.id, goal.id);
-    app.repo.updateGoal(goal.id, { stage: "done" });
     provider.scripts.push(async ({ input, call }) => {
-      expect(input.prompt).toContain("A goal the learner finished");
-      await call("set_scope", UX);
+      expect(input.prompt).toContain("Their message: add gamma");
+      expect(input.prompt).toContain("b: Beta");
+      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma")] });
       return "";
     });
-    await app.handle("goals.mapSubject", { goalId: goal.id });
-    await idle(app, chat.id);
-    const scope = app.repo.goal(goal.id)!.scope!;
-    expect([scope.chosen, scope.suggested, scope.confirmedAt !== null]).toEqual([[], [], true]);
-    expect(scopeParts(app, chat.id)).toHaveLength(0);
-    expect(app.goal(goal.id)!.outcome!.areas.every((a) => a.mark === "open")).toBe(true);
-    await expect(app.handle("goals.mapSubject", { goalId: goal.id })).rejects.toThrow(/already mapped/);
+    app.engine.send(chatId, "add gamma");
+    await idle(app, chatId);
+    expect(app.repo.goal(goalId)!.outlineRevision).toBe(2);
+    expect(parts(app, chatId).filter((p) => p.type === "outline").map((p) => (p as { revision: number }).revision)).toEqual([1, 2]);
+    provider.scripts.push(async () => "Beta builds on Alpha, so it comes second.");
+    app.engine.send(chatId, "why is beta second?");
+    await idle(app, chatId);
+    expect(app.repo.goal(goalId)!.outlineRevision).toBe(2);
+    expect(parts(app, chatId).at(-1)).toMatchObject({ type: "text", text: "Beta builds on Alpha, so it comes second." });
+    // An old card can't start the goal.
+    expect(() => app.engine.startOutline(goalId, 1, ["a"])).toThrow(/outline changed/);
   });
 
-  it("clears a target's due check when it's marked known", async () => {
-    const { app } = setup();
-    const chat = app.repo.insertChat("goal", "Learn T");
-    const goal = app.repo.insertGoal(chat.id, "Learn T");
-    app.repo.setChatGoal(chat.id, goal.id);
-    const t = app.repo.insertClaim({ name: "T", statement: "T holds here.", jobId: null });
-    app.repo.addGoalClaim(goal.id, t.id, "target", 0, null);
-    app.repo.updateGoal(goal.id, { stage: "teach", startDate: nowIso(), checkDue: t.id, currentClaimId: t.id });
-    await app.handle("goals.planAction", { goalId: goal.id, claimId: t.id, action: "know" });
-    expect(app.repo.goal(goal.id)!.checkDue).toBeNull();
+  it("starts with the ticked milestones: targets of their own branches, a capstone, the order kept out of the graph", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineScript([milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma", ["b"])]));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    const goalId = app.repo.chat(chatId)!.goalId!;
+    let expandPrompt = "";
+    provider.scripts.push(async ({ input }) => {
+      expandPrompt = input.prompt;
+      return "";
+    });
+    // Beta unticked: Gamma came after it, so it stops waiting on it.
+    app.engine.startOutline(goalId, 1, ["a", "c"]);
+    const goal = app.repo.goal(goalId)!;
+    const outline = goal.outline!;
+    expect(outline.startedAt).not.toBeNull();
+    expect(outline.milestones.find((m) => m.key === "b")!.dropped).toBe(true);
+    expect(outline.milestones.find((m) => m.key === "c")!.after).toEqual([]);
+    const rows = app.repo.goalClaims(goalId);
+    const alpha = outline.milestones.find((m) => m.key === "a")!.claimId!;
+    expect(rows.map((r) => r.role)).toEqual(["target", "target", "target"]);
+    expect(rows.find((r) => r.claimId === alpha)).toMatchObject({ branch: alpha, owned: true, milestoneOrder: 0, canDo: "Use Alpha" });
+    expect(goal.capstoneClaimId).not.toBeNull();
+    // Order is never a link between ideas.
+    expect(app.repo.allEdges(null)).toEqual([]);
+    // The first milestone that can start begins: its branch is drafted first.
+    expect(goal.currentMilestoneId).toBe(alpha);
+    expect(goal.stage).toBe("draft");
+    await idle(app, chatId);
+    expect(expandPrompt).toContain("The milestone to build now");
+    expect(expandPrompt).toContain(`existingId: "${alpha}"`);
+    expect(expandPrompt).toContain("Gamma (Use Gamma)");
+    // A milestone and the final task are reached in writing, never by "I know this".
+    await expect(app.handle("goals.planAction", { goalId, claimId: alpha, action: "know" })).rejects.toThrow(/reached in writing/);
+    expect(() => app.repo.updateGoal(goalId, { stage: "measure" })).toThrow(/tree goal can't be set/);
+  });
+
+  it("keeps a branch to its own milestone: reused ideas only as premises, at most 25 new ones, rows tagged with the branch", async () => {
+    const { app, provider } = setup();
+    const outside = app.repo.insertClaim({ name: "Outside", statement: "An idea from elsewhere in the graph.", jobId: null });
+    let goalId = "";
+    provider.scripts.push(async ({ call }) => {
+      const m = current(app, goalId);
+      await expect(
+        call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: m }, { key: "o", existingId: outside.id }, { key: "n", name: "New", statement: "A new idea here." }], edges: [{ premise: "n", claim: "o" }, { premise: "o", claim: "m" }] }),
+      ).rejects.toThrow(/only be premises/);
+      const many = Array.from({ length: 26 }, (_, i) => ({ key: `i${i}`, name: `I${i}`, statement: `Idea ${i} holds.` }));
+      await expect(call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: m }, ...many], edges: many.map((c) => ({ premise: c.key, claim: "m" })) })).rejects.toThrow(/At most 25 new ideas/);
+      await expect(call("add_draft_tree", { targets: ["n"], claims: [{ key: "m", existingId: m }, { key: "n", name: "New", statement: "A new idea here." }], edges: [] })).rejects.toThrow(/only target/);
+      await call("add_draft_tree", {
+        targets: ["m"],
+        claims: [{ key: "m", existingId: m }, { key: "o", existingId: outside.id }, { key: "n", name: "New", statement: "A new idea here." }],
+        edges: [{ premise: "o", claim: "n" }, { premise: "n", claim: "m" }],
+      });
+      return "";
+    }, async () => "");
+    goalId = (await treeGoal(app, provider, "Learn S")).goalId;
+    await idle(app, app.repo.goal(goalId)!.chatId);
+    const m = current(app, goalId);
+    const rows = app.repo.goalClaims(goalId);
+    const idNew = rows.find((r) => r.role === "draft" && r.claimId !== outside.id)!.claimId;
+    expect(rows.find((r) => r.claimId === idNew)).toMatchObject({ branch: m, owned: true, depth: 1 });
+    expect(rows.find((r) => r.claimId === outside.id)).toMatchObject({ branch: m, owned: false, depth: 2 });
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === m)!.expanded).toBe(true);
+    expect(app.repo.goal(goalId)!.stage).toBe("measure");
+  });
+
+  it("reaches a milestone by a written probe that meets every criterion (whatever the confidence), then pauses with nothing started", async () => {
+    const { app, provider } = setup();
+    let goalId = "";
+    const chat = () => app.repo.goal(goalId)!.chatId;
+    // The branch: one idea under the milestone, which the learner places by a click; then the milestone's probe.
+    provider.scripts.push(expand(app, () => goalId, ["Part"]), async ({ call }) => {
+      await call("ask", { kind: "measure", question: "Which?", choices: ["This", "That", "Neither"], claimIds: [ids2(app, chat()).Part!], modelSolution: "This" });
+      return "";
+    });
+    goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta", ["a"])])).goalId;
+    await idle(app, chat());
+    const click = lastCard(app, chat());
+    expect(click.targetId).toBe(current(app, goalId));
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: click.id, verdict: "correct" });
+      expect(res).toContain("criteria the answer must meet");
+      const m = current(app, goalId);
+      await expect(call("ask", { kind: "probe", question: "Use Alpha here.", claimIds: [m], modelSolution: "x" })).rejects.toThrow(/exactly 3 criteria/);
+      await call("ask", { kind: "probe", question: "Use Alpha here.", claimIds: [m], modelSolution: "x", rubric: rubric3("Alpha") });
+      return "";
+    });
+    app.engine.answerCard(chat(), click.id, { ...answer(5), choice: "This", text: "" });
+    await idle(app, chat());
+    const probe = lastCard(app, chat());
+    expect(probe.rubric!.map((r) => r.id)).toEqual(["c1", "c2", "c3"]);
+    expect(probe.rubric!.every((r) => r.met === null)).toBe(true);
+    provider.scripts.push(async ({ call, input }) => {
+      expect(input.prompt).toContain("c2: Alpha: first part");
+      await expect(call("grade", { cardId: probe.id, verdict: "correct" })).rejects.toThrow(/rubric: one \{ id, met \}/);
+      await expect(call("grade", { cardId: probe.id, rubric: [{ id: "c1", met: true }] })).rejects.toThrow(/exactly one result per criterion/);
+      await call("grade", { cardId: probe.id, rubric: allMet(probe) });
+      return "";
+    });
+    // Unsure, but every criterion met in writing: it counts.
+    app.engine.answerCard(chat(), probe.id, answer(2, "A full answer, written out."));
+    await idle(app, chat());
+    const goal = app.repo.goal(goalId)!;
+    const alpha = goal.outline!.milestones[0]!.claimId!;
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === alpha)!.reachedAt).not.toBeNull();
+    expect(goal.stage).toBe("paused");
+    expect(goal.currentMilestoneId).toBeNull();
+    expect(lastCard(app, chat()).verdict).toBe("correct");
+    expect(parts(app, chat()).at(-1)).toEqual({ type: "milestone", event: "reached", key: "a" });
+    // Nothing starts on its own, and there's no Continue.
+    expect(app.engine.queued(chat())).toBe(0);
+    expect(app.engine.resumable(chat())).toBeNull();
+    // A later miss elsewhere doesn't un-reach it.
+    app.repo.insertEvidence({ claimId: alpha, type: "missed", confidence: 5, chatId: null, goalId: null, cardKind: "problem", note: null, jobId: null });
+    expect(app.goal(goalId)!.tree!.milestones.find((m) => m.key === "a")!.state).toBe("reached");
+    // Beta can start now; the final task waits for it.
+    expect(app.goal(goalId)!.tree!.milestones.find((m) => m.key === "b")!.state).toBe("ready");
+    expect(app.goal(goalId)!.tree!.capstone!.state).toBe("locked");
+    await expect(app.handle("goals.startCapstone", { goalId })).rejects.toThrow(/every milestone is reached/);
+  });
+
+  /** Mark milestones reached (their branch drafted, measured, reached in writing), as if done earlier. */
+  const reach = (app: LatiApp, goalId: string, ...keys: string[]) => {
+    const outline = app.repo.goal(goalId)!.outline!;
+    const at = nowIso();
+    for (const k of keys) app.repo.setMilestone(goalId, outline.milestones.find((m) => m.key === k)!.claimId!, { expanded: true, measuredAt: at, reachedAt: at });
+  };
+  const claimOf = (app: LatiApp, goalId: string, key: string) => app.repo.goal(goalId)!.outline!.milestones.find((m) => m.key === key)!.claimId!;
+  /** A missed check, as asked while the current milestone was being learned. */
+  const wrong = (app: LatiApp, goalId: string, claimId: string) =>
+    app.repo.insertEvidence({ claimId, type: "checked_wrong", confidence: 5, chatId: app.repo.goal(goalId)!.chatId, goalId, cardKind: "check", written: true, targetId: app.repo.goal(goalId)!.currentMilestoneId, note: null, jobId: null });
+
+  it("marks a milestone stuck when it runs out of attempts, and Try again starts a fresh budget (and brings back what its branch set aside)", async () => {
+    const { app, provider } = setup();
+    let goalId = "";
+    provider.scripts.push(expand(app, () => goalId, ["Q"]));
+    goalId = (await treeGoal(app, provider, "Learn S")).goalId;
+    const chatId = app.repo.goal(goalId)!.chatId;
+    await idle(app, chatId);
+    const m = current(app, goalId);
+    const q = ids2(app, chatId).Q!;
+    app.engine.skipMeasure(goalId);
+    await idle(app, chatId);
+    // As if earlier: three missed checks, two premises already proposed (held), and Q set aside.
+    for (let i = 0; i < 3; i++) wrong(app, goalId, m);
+    for (const n of ["P1", "P2"]) {
+      const p = app.repo.insertClaim({ name: n, statement: `${n} holds.`, jobId: null });
+      app.repo.insertEdge(p.id, m, null);
+      app.repo.addGoalClaim(goalId, p.id, "remediation", 1, null, m);
+      app.repo.setBranch(goalId, p.id, m, true);
+      app.repo.insertEvidence({ claimId: p.id, type: "checked_correct", confidence: 5, chatId, goalId, cardKind: "check", written: true, note: null, jobId: null });
+    }
+    app.repo.logGoalChange(goalId, q, "parked", null);
+    app.repo.updateGoal(goalId, { checkDue: m });
+    const check: Script = async ({ call }) => {
+      await call("ask", { kind: "check", question: "Use it now.", claimIds: [m], rubric: rubric3("Main") });
+      return "";
+    };
+    provider.scripts.push(check);
+    app.engine["enqueue"](chatId, { type: "continue" });
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chatId).id, rubric: allMet(lastCard(app, chatId), false) });
+      expect(res).toContain("pauses here");
+      await expect(call("ask", { kind: "check", question: "Again?", claimIds: [m], rubric: rubric3("Main") })).rejects.toThrow(/pauses here/);
+      return "It pauses here for now.";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(4, "My attempt."));
+    await idle(app, chatId);
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === m)!.stuck).toBe(true);
+    expect(app.repo.goal(goalId)!.stage).toBe("paused");
+    expect(app.repo.parkedSet(goalId, null).has(m)).toBe(false);
+    expect(parts(app, chatId).at(-1)).toEqual({ type: "milestone", event: "stuck", key: "main" });
+    expect(app.engine.resumable(chatId)).toBeNull();
+    await expect(app.handle("goals.milestone", { goalId, key: "main", action: "start" })).rejects.toThrow(/stuck/);
+
+    // Try again: a fresh budget of checks, and Q comes back (so it's taught first).
+    provider.scripts.push(async ({ input, say, call }) => {
+      expect(input.prompt).toContain(`[${q}] Q`);
+      await say("Here is Q, built up step by step from what you already hold.");
+      await call("ask", { kind: "check", question: "Use Q here.", claimIds: [q] });
+      return "";
+    });
+    await app.handle("goals.milestone", { goalId, key: "main", action: "retry" });
+    await idle(app, chatId);
+    const row = app.repo.goalClaims(goalId).find((r) => r.claimId === m)!;
+    expect(row.stuck).toBe(false);
+    expect(app.repo.checkAttempts(goalId, m, row.attemptFrom)).toBe(0);
+    expect(app.repo.parkedSet(goalId, null).has(q)).toBe(false);
+    expect(app.repo.goal(goalId)!.stage).toBe("teach");
+  });
+
+  it("teaches another branch's unknown idea in place, and a miss there it can't recover marks this milestone stuck, setting nothing aside", async () => {
+    const { app, provider } = setup();
+    let goalId = "";
+    provider.scripts.push(expand(app, () => goalId, ["X"]));
+    goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta")])).goalId;
+    const chatId = app.repo.goal(goalId)!.chatId;
+    await idle(app, chatId);
+    const x = ids2(app, chatId).X!;
+    // Alpha's questions skipped; on to Beta, whose branch rests on Alpha's X.
+    app.engine.skipMeasure(goalId);
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    provider.scripts.push(async ({ call }) => {
+      await call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: current(app, goalId) }, { key: "x", existingId: x }], edges: [{ premise: "x", claim: "m" }] });
+      return "";
+    });
+    await app.handle("goals.milestone", { goalId, key: "b", action: "start" });
+    await idle(app, chatId);
+    const b = current(app, goalId);
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === x)!.branch).toBe(claimOf(app, goalId, "a"));
+    // While Beta measures, its branch's statements are hidden; X shows as Alpha's.
+    const measuring = app.goal(goalId)!.tree!.branches.b!;
+    expect(measuring.find((i) => i.id === x)).toMatchObject({ from: "a", statement: "" });
+    expect(measuring.find((i) => i.id === b)!.statement).not.toBe("");
+    app.engine.skipMeasure(goalId);
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    for (let i = 0; i < 2; i++) wrong(app, goalId, x);
+    provider.scripts.push(async ({ call, say, input }) => {
+      expect(input.prompt).toContain(`[${x}] X`);
+      await say("Here is X, built up from what you hold, one step at a time.");
+      await call("ask", { kind: "check", question: "Use X here.", claimIds: [x] });
+      return "";
+    });
+    app.engine["enqueue"](chatId, { type: "continue" });
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chatId).id, verdict: "wrong" });
+      expect(res).toContain("pauses here");
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(4, "No."));
+    await idle(app, chatId);
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === b)!.stuck).toBe(true);
+    // X is untouched in its own branch.
+    expect(app.repo.parkedSet(goalId, null).has(x)).toBe(false);
+    expect(app.goal(goalId)!.tree!.milestones.find((m) => m.key === "b")!.state).toBe("stuck");
+  });
+
+  it("switches only once the open question is answered or skipped, drops what isn't reached (what came after stops waiting), and keeps reached ones", async () => {
+    const { app, provider } = setup();
+    let goalId = "";
+    provider.scripts.push(expand(app, () => goalId, ["P"]), async ({ call }) => {
+      await call("ask", { kind: "measure", question: "Which?", choices: ["This", "That", "Neither"], claimIds: [ids2(app, app.repo.goal(goalId)!.chatId).P!], modelSolution: "This" });
+      return "";
+    });
+    goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta"), milestone("c", "Gamma", ["b"])])).goalId;
+    const chatId = app.repo.goal(goalId)!.chatId;
+    await idle(app, chatId);
+    expect(app.goal(goalId)!.measure).toEqual({ asked: 1, more: 0 });
+    await expect(app.handle("goals.milestone", { goalId, key: "b", action: "start" })).rejects.toThrow(/open question/);
+    await expect(app.handle("goals.milestone", { goalId, key: "c", action: "start" })).rejects.toThrow(/comes after others/);
+    // Drop Beta: Gamma stops waiting on it; only Beta's own claim is set aside.
+    await app.handle("goals.milestone", { goalId, key: "b", action: "drop" });
+    const outline = app.repo.goal(goalId)!.outline!;
+    expect(outline.milestones.find((m) => m.key === "b")!.dropped).toBe(true);
+    expect(outline.milestones.find((m) => m.key === "c")!.after).toEqual([]);
+    expect([...app.repo.parkedSet(goalId, null)]).toEqual([claimOf(app, goalId, "b")]);
+    // Drop the current one: its open card goes, and the goal pauses.
+    await app.handle("goals.milestone", { goalId, key: "a", action: "drop" });
+    expect(app.engine.openCardId(chatId)).toBeNull();
+    expect(app.repo.goal(goalId)!.stage).toBe("paused");
+    provider.scripts.push(async () => "");
+    await app.handle("goals.milestone", { goalId, key: "c", action: "start" });
+    expect(app.repo.goal(goalId)!.currentMilestoneId).toBe(claimOf(app, goalId, "c"));
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    reach(app, goalId, "c");
+    await expect(app.handle("goals.milestone", { goalId, key: "c", action: "drop" })).rejects.toThrow(/reached milestone stays/);
+  });
+
+  it("opens the final task when every kept milestone is reached: its criteria narrow to what's still missing, and it closes the goal in writing", async () => {
+    const { app, provider, dir } = setup();
+    const { goalId, chatId } = await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta")]);
+    reach(app, goalId, "a", "b");
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    await idle(app, chatId);
+    expect(app.goal(goalId)!.tree!.capstone!.state).toBe("open");
+    const cap = app.repo.goal(goalId)!.capstoneClaimId!;
+    provider.scripts.push(async ({ call, input }) => {
+      expect(input.prompt).toContain("The final task");
+      expect(input.prompt).toContain("- Use Alpha");
+      await expect(call("ask", { kind: "check", question: "Build the whole thing.", claimIds: [cap] })).rejects.toThrow(/tradeoff/);
+      await call("ask", { kind: "check", question: "Build the whole thing.", claimIds: [cap], tradeoff: "Keep Alpha while adding Beta" });
+      return "";
+    });
+    await app.handle("goals.startCapstone", { goalId });
+    await idle(app, chatId);
+    const first = lastCard(app, chatId);
+    expect(first.rubric!.map((r) => r.id)).toEqual(["m:a", "m:b", "tradeoff"]);
+    // A milestone can't be dropped while the final task is open.
+    provider.scripts.push(async ({ call, say }) => {
+      const res = await call("grade", { cardId: first.id, rubric: [{ id: "m:a", met: true }, { id: "m:b", met: false }, { id: "tradeoff", met: true }] });
+      expect(res).toContain("Still missing: Use Beta");
+      expect(res).not.toContain("Use Alpha");
+      // The repair ends with no card: a fresh task comes in its own step.
+      await expect(call("ask", { kind: "check", question: "Too soon.", claimIds: [cap] })).rejects.toThrow(/its own step|Teach before/);
+      await say("Beta was missing: here is how it fits with what you built, step by step.");
+      return "";
+    }, async ({ call, input }) => {
+      // The fresh task: only what's missing, plus the tradeoff.
+      expect(input.prompt).toContain("- Use Beta");
+      expect(input.prompt).not.toContain("- Use Alpha");
+      await call("ask", { kind: "check", question: "Another piece of work.", claimIds: [cap] });
+      return "";
+    });
+    app.engine.answerCard(chatId, first.id, answer(4, "My whole piece of work."));
+    await idle(app, chatId);
+    expect(app.repo.goal(goalId)!.capstoneRubric!.map((r) => r.met)).toEqual([true, false, true]);
+    const second = lastCard(app, chatId);
+    expect(second.id).not.toBe(first.id);
+    expect(second.rubric!.map((r) => r.id)).toEqual(["m:b", "tradeoff"]);
+    expect(app.goal(goalId)!.tree!.capstone!.misses).toBe(1);
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: second.id, rubric: allMet(second) });
+      expect(res).toContain("goal is reached");
+      return "That's the whole of it.";
+    });
+    app.engine.answerCard(chatId, second.id, answer(3, "This time with Beta."));
+    await idle(app, chatId);
+    const goal = app.repo.goal(goalId)!;
+    expect(goal.stage).toBe("done");
+    expect(goal.closedReason).toBe("reached");
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === cap)!.reachedAt).not.toBeNull();
+    const outcome = app.goal(goalId)!.outcome!.tree!;
+    expect(outcome.capstone).toMatchObject({ passed: true });
+    expect(outcome.milestones.map((m) => m.reachedAt !== null)).toEqual([true, true]);
+    // A tree goal is never reopened at launch.
+    const again = new LatiApp(dir, provider, Promise.resolve({}), { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null }, () => {});
+    again.start();
+    expect(again.repo.goal(goalId)!.stage).toBe("done");
+  });
+
+  it("closes the final task again when a milestone is added, keeping what was met; wraps up and keeps going", async () => {
+    const { app, provider } = setup();
+    const { goalId, chatId } = await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta")]);
+    reach(app, goalId, "a", "b");
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    await idle(app, chatId);
+    const cap = app.repo.goal(goalId)!.capstoneClaimId!;
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "check", question: "Build it.", claimIds: [cap], tradeoff: "Alpha against Beta" });
+      return "";
+    });
+    await app.handle("goals.startCapstone", { goalId });
+    await idle(app, chatId);
+    await expect(app.handle("goals.milestone", { goalId, key: "a", action: "drop" })).rejects.toThrow(/reached milestone|final task/);
+    provider.scripts.push(async ({ call, input }) => {
+      expect(input.prompt).toContain("The learner wants to add: gamma too");
+      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha")] })).rejects.toThrow(/Keep every milestone/);
+      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta"), milestone("c", "Gamma", ["a"])] });
+      return "";
+    });
+    await app.handle("goals.addMilestones", { goalId, text: "gamma too" });
+    await idle(app, chatId);
+    const goal = app.repo.goal(goalId)!;
+    expect(goal.currentMilestoneId).toBeNull();
+    expect(app.engine.openCardId(chatId)).toBeNull();
+    expect(app.goal(goalId)!.tree!.capstone!.state).toBe("locked");
+    expect(app.goal(goalId)!.tree!.milestones.find((m) => m.key === "c")).toMatchObject({ state: "ready", after: ["a"] });
+    expect(goal.capstoneRubric).not.toBeNull();
+    await expect(app.handle("goals.startCapstone", { goalId })).rejects.toThrow(/every milestone/);
+
+    await app.handle("goals.wrapUp", { goalId });
+    expect(app.repo.goal(goalId)).toMatchObject({ stage: "done", closedReason: "wrapped" });
+    expect(parts(app, chatId).at(-1)).toMatchObject({ type: "notice", text: "Wrapped up here: 2 of 3 milestones reached." });
+    expect(app.goal(goalId)!.outcome!.tree!.closedReason).toBe("wrapped");
+    await app.handle("goals.keepGoing", { goalId });
+    expect(app.repo.goal(goalId)).toMatchObject({ stage: "paused", closedReason: null, closedAt: null });
+  });
+
+  it("reaches a milestone only in writing here: an \"I know this\" elsewhere on the same claim doesn't, and a branch never rests on another milestone", async () => {
+    const { app, provider } = setup();
+    // The learner said "I know this" on the same idea in another goal: a milestone that reuses it still has to be shown.
+    const same = app.repo.insertClaim({ name: "Alpha", statement: "Alpha holds as stated.", jobId: null });
+    app.repo.insertEvidence({ claimId: same.id, type: "self_reported", confidence: null, chatId: null, goalId: null, note: "I know this", jobId: null });
+    let goalId = "";
+    provider.scripts.push(async ({ call }) => {
+      const beta = claimOf(app, goalId, "b");
+      await expect(
+        call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: current(app, goalId) }, { key: "b", existingId: beta }], edges: [{ premise: "b", claim: "m" }] }),
+      ).rejects.toThrow(/another milestone/);
+      await call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: current(app, goalId) }, { key: "p", name: "P", statement: "P holds here." }], edges: [{ premise: "p", claim: "m" }] });
+      return "";
+    }, async () => "");
+    goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta")])).goalId;
+    const chatId = app.repo.goal(goalId)!.chatId;
+    await idle(app, chatId);
+    expect(current(app, goalId)).toBe(same.id);
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === same.id)!.owned).toBe(false);
+    app.engine.skipMeasure(goalId);
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    // Skipping finds nothing reached: it teaches.
+    expect(app.repo.goal(goalId)!.stage).toBe("teach");
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === same.id)!.reachedAt).toBeNull();
+    // Even a milestone reusing a claim gets new premises from this goal (it's its own branch's root), not set aside.
+    app.repo.insertEvidence({ claimId: ids2(app, chatId).P!, type: "checked_correct", confidence: 5, chatId, goalId, cardKind: "check", written: true, note: null, jobId: null });
+    for (let i = 0; i < 3; i++) wrong(app, goalId, same.id);
+    app.repo.updateGoal(goalId, { checkDue: same.id });
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "check", question: "Use Alpha now.", claimIds: [same.id], rubric: rubric3("Alpha") });
+      return "";
+    });
+    app.engine["enqueue"](chatId, { type: "continue" });
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call, say }) => {
+      const res = await call("grade", { cardId: lastCard(app, chatId).id, rubric: allMet(lastCard(app, chatId), false) });
+      expect(res).toContain("propose_premise");
+      await call("propose_premise", { claimId: same.id, name: "Under", statement: "What Alpha rests on holds." });
+      await say("Underneath Alpha there is one more idea; here it is, built up step by step.");
+      await call("ask", { kind: "check", question: "Does the part under it hold?", claimIds: [ids2(app, chatId).Under!] });
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(4, "An attempt."));
+    await idle(app, chatId);
+    expect(app.repo.parkedSet(goalId, null).has(same.id)).toBe(false);
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === same.id)!.reachedAt).toBeNull();
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === ids2(app, chatId).Under)).toMatchObject({ branch: same.id, owned: true });
+  });
+
+  it("tests the final task's tradeoff again each time: met before doesn't carry over", async () => {
+    const { app, provider } = setup();
+    const { goalId, chatId } = await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta")]);
+    reach(app, goalId, "a", "b");
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    await idle(app, chatId);
+    const cap = app.repo.goal(goalId)!.capstoneClaimId!;
+    const task = (tradeoff?: string): Script => async ({ call }) => {
+      await call("ask", { kind: "check", question: "Build the whole thing.", claimIds: [cap], ...(tradeoff ? { tradeoff } : {}) });
+      return "";
+    };
+    const repair: Script = async ({ say }) => {
+      await say("Here is what was missing, repaired step by step from your answer.");
+      return "";
+    };
+    provider.scripts.push(task("Alpha against Beta"));
+    await app.handle("goals.startCapstone", { goalId });
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call }) => {
+      await call("grade", { cardId: lastCard(app, chatId).id, rubric: [{ id: "m:a", met: true }, { id: "m:b", met: false }, { id: "tradeoff", met: true }] });
+      return "";
+    }, repair, task());
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(4, "First try."));
+    await idle(app, chatId);
+    // Beta now, but the tradeoff missed this time: not reached.
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chatId).id, rubric: [{ id: "m:b", met: true }, { id: "tradeoff", met: false }] });
+      expect(res).toContain("Still missing: Alpha against Beta");
+      return "";
+    }, repair, task());
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(4, "Second try."));
+    await idle(app, chatId);
+    expect(app.repo.goal(goalId)!.stage).not.toBe("done");
+    expect(app.repo.goal(goalId)!.capstoneRubric!.find((r) => r.id === "tradeoff")!.met).toBe(false);
+    expect(lastCard(app, chatId).rubric!.map((r) => r.id)).toEqual(["tradeoff"]);
+  });
+
+  it("adds milestones from every request (each against the outline as it then stands) and brings a dropped one back by its key", async () => {
+    const { app, provider } = setup();
+    const { goalId, chatId } = await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta")]);
+    reach(app, goalId, "a");
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    await idle(app, chatId);
+    await app.handle("goals.milestone", { goalId, key: "b", action: "drop" });
+    provider.scripts.push(
+      async ({ call, input }) => {
+        expect(input.prompt).toContain("b: Beta [dropped");
+        await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma")] });
+        return "";
+      },
+      async ({ call, input }) => {
+        // The second request sees the first one's addition.
+        expect(input.prompt).toContain("c: Gamma");
+        await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma"), { ...milestone("d", "Delta"), statement: "Alpha holds as stated." }] })).rejects.toThrow(/say the same thing/);
+        await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma"), milestone("b", "Beta")] });
+        return "";
+      },
+    );
+    await app.handle("goals.addMilestones", { goalId, text: "gamma" });
+    await app.handle("goals.addMilestones", { goalId, text: "beta again" });
+    await idle(app, chatId);
+    const ms = app.goal(goalId)!.tree!.milestones;
+    expect(ms.map((m) => `${m.key}:${m.state}`)).toEqual(["a:reached", "b:ready", "c:ready"]);
+    expect(app.repo.parkedSet(goalId, null).has(claimOf(app, goalId, "b"))).toBe(false);
+    expect(app.repo.listChats().find((c) => c.id === chatId)!.milestones).toEqual({ reached: 1, kept: 3, states: ["reached", "open", "open"] });
+  });
+
+  it("won't switch or try again past an open question, and a stuck mark goes with a grade the learner overruled", async () => {
+    const { app, provider } = setup();
+    let goalId = "";
+    provider.scripts.push(expand(app, () => goalId, ["X"]));
+    goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta")])).goalId;
+    const chatId = app.repo.goal(goalId)!.chatId;
+    await idle(app, chatId);
+    const x = ids2(app, chatId).X!;
+    app.engine.skipMeasure(goalId);
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    provider.scripts.push(async ({ call }) => {
+      await call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: current(app, goalId) }, { key: "x", existingId: x }], edges: [{ premise: "x", claim: "m" }] });
+      return "";
+    });
+    await app.handle("goals.milestone", { goalId, key: "b", action: "start" });
+    await idle(app, chatId);
+    app.engine.skipMeasure(goalId);
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    for (let i = 0; i < 2; i++) wrong(app, goalId, x);
+    provider.scripts.push(async ({ call, say }) => {
+      await say("Here is X, built up from what you hold, one step at a time.");
+      await call("ask", { kind: "check", question: "Use X here.", claimIds: [x] });
+      return "";
+    });
+    app.engine["enqueue"](chatId, { type: "continue" });
+    await idle(app, chatId);
+    // Alpha was stuck earlier: Try again can't jump past Beta's open question.
+    app.repo.setMilestone(goalId, claimOf(app, goalId, "a"), { stuck: true });
+    await expect(app.handle("goals.milestone", { goalId, key: "a", action: "retry" })).rejects.toThrow(/open question/);
+    // A stuck milestone waiting on another can't be tried again until that one is reached.
+    app.repo.setMilestone(goalId, claimOf(app, goalId, "b"), { stuck: true });
+    const outline = app.repo.goal(goalId)!.outline!;
+    app.repo.updateGoal(goalId, { outline: { ...outline, milestones: outline.milestones.map((m) => (m.key === "b" ? { ...m, after: ["a"] } : m)) } });
+    expect(app.goal(goalId)!.tree!.milestones.find((m) => m.key === "b")!.state).toBe("waiting");
+    await expect(app.handle("goals.milestone", { goalId, key: "b", action: "retry" })).rejects.toThrow(/comes after others/);
+    app.repo.setMilestone(goalId, claimOf(app, goalId, "b"), { stuck: false });
+    app.repo.updateGoal(goalId, { outline });
+    // The last miss on X would make Beta stuck, but the learner says "I know this" on X while it's graded: their word wins.
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chatId).id, verdict: "wrong" });
+      expect(res).toContain("pauses here");
+      await app.handle("goals.planAction", { goalId, claimId: x, action: "know" });
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(4, "No."));
+    await idle(app, chatId);
+    expect(app.repo.goalClaims(goalId).find((r) => r.claimId === current(app, goalId))!.stuck).toBe(false);
+  });
+
+  it("keeps each milestone to itself: graph links from milestones aren't premises, clicks count only where they were asked, hidden statements stay hidden in every branch", async () => {
+    const { app, provider } = setup();
+    let goalId = "";
+    // Alpha's branch: P under it.
+    provider.scripts.push(expand(app, () => goalId, ["P"]));
+    goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta")])).goalId;
+    const chatId = app.repo.goal(goalId)!.chatId;
+    await idle(app, chatId);
+    const p = ids2(app, chatId).P!;
+    const alpha = claimOf(app, goalId, "a");
+    const beta = claimOf(app, goalId, "b");
+    // The map already links Beta under Alpha (from elsewhere): order only, never a premise here.
+    app.repo.insertEdge(beta, alpha, null);
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    // Beta borrows P; a right click on P in Beta's questions places it for Beta only.
+    provider.scripts.push(async ({ call }) => {
+      await call("add_draft_tree", { targets: ["m"], claims: [{ key: "m", existingId: current(app, goalId) }, { key: "p", existingId: p }], edges: [{ premise: "p", claim: "m" }] });
+      await call("ask", { kind: "measure", question: "Which?", choices: ["This", "That", "Neither"], claimIds: [p], modelSolution: "This" });
+      return "";
+    });
+    await app.handle("goals.milestone", { goalId, key: "b", action: "start" });
+    await idle(app, chatId);
+    // While Beta measures, P's statement is hidden in Alpha's branch too.
+    const tree = app.goal(goalId)!.tree!;
+    expect(tree.branches.a!.find((i) => i.id === p)!.statement).toBe("");
+    expect(tree.branches.b!.find((i) => i.id === p)!.statement).toBe("");
+    provider.scripts.push(async ({ call }) => {
+      await call("grade", { cardId: lastCard(app, chatId).id, verdict: "correct" });
+      await call("ask", { kind: "probe", question: "Use Beta here.", claimIds: [beta], modelSolution: "x", rubric: rubric3("Beta") });
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { ...answer(5), choice: "This", text: "" });
+    await idle(app, chatId);
+    const ofA = deriveGoal(app.repo, goalId, null, undefined, { milestoneId: alpha })!;
+    const ofB = deriveGoal(app.repo, goalId, null, undefined, { milestoneId: beta })!;
+    expect(ofA.ids).not.toContain(beta);
+    expect(ofA.states.find((s) => s.claimId === p)!.placed).toBe(false);
+    expect(ofB.states.find((s) => s.claimId === p)!.placed).toBe(true);
+    expect(app.goal(goalId)!.tree!.branches.a!.find((i) => i.id === p)!.state).toBe("ready");
+  });
+
+  it("lets a written pass reach a milestone the learner had said they knew elsewhere, and refuses plan changes while measuring or once closed", async () => {
+    const { app, provider } = setup();
+    const same = app.repo.insertClaim({ name: "Alpha", statement: "Alpha holds as stated.", jobId: null });
+    app.repo.insertEvidence({ claimId: same.id, type: "self_reported", confidence: null, chatId: null, goalId: null, note: "I know this", jobId: null });
+    let goalId = "";
+    provider.scripts.push(expand(app, () => goalId, ["P"]), async ({ call }) => {
+      await call("ask", { kind: "measure", question: "Which?", choices: ["This", "That", "Neither"], claimIds: [ids2(app, app.repo.goal(goalId)!.chatId).P!], modelSolution: "This" });
+      return "";
+    });
+    goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha")])).goalId;
+    const chatId = app.repo.goal(goalId)!.chatId;
+    await idle(app, chatId);
+    expect(current(app, goalId)).toBe(same.id);
+    await expect(app.handle("goals.planAction", { goalId, claimId: ids2(app, chatId).P!, action: "know" })).rejects.toThrow(/Finish or skip the questions/);
+    provider.scripts.push(async ({ call }) => {
+      await call("grade", { cardId: lastCard(app, chatId).id, verdict: "correct" });
+      await call("ask", { kind: "probe", question: "Use Alpha here.", claimIds: [same.id], modelSolution: "x", rubric: rubric3("Alpha") });
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { ...answer(5), choice: "This", text: "" });
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call }) => {
+      await call("grade", { cardId: lastCard(app, chatId).id, rubric: allMet(lastCard(app, chatId)) });
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(4, "Written out in full."));
+    await idle(app, chatId);
+    expect(lastCard(app, chatId).verdict).toBe("correct");
+    // One milestone, no final task: reached is done.
+    expect(app.repo.goal(goalId)).toMatchObject({ stage: "done", closedReason: "reached" });
+    await expect(app.handle("goals.planAction", { goalId, claimId: ids2(app, chatId).P!, action: "park" })).rejects.toThrow(/closed/);
+  });
+
+  it("on Try again keeps what the learner set aside, brings a dropped milestone back into what came after it, and keeps a check due across a switch", async () => {
+    const { app, provider } = setup();
+    let goalId = "";
+    provider.scripts.push(expand(app, () => goalId, ["Q", "R"]));
+    goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta"), milestone("c", "Gamma", ["b"])])).goalId;
+    const chatId = app.repo.goal(goalId)!.chatId;
+    await idle(app, chatId);
+    app.engine.skipMeasure(goalId);
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    const alpha = claimOf(app, goalId, "a");
+    const { Q: q, R: r } = ids2(app, chatId);
+    // The learner set Q aside; the rules set R aside in this attempt; then Alpha got stuck.
+    await app.handle("goals.planAction", { goalId, claimId: q!, action: "park" });
+    app.repo.logGoalChange(goalId, r!, "parked", null);
+    app.repo.setMilestone(goalId, alpha, { stuck: true });
+    provider.scripts.push(async () => "");
+    await app.handle("goals.milestone", { goalId, key: "a", action: "retry" });
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    const parked = app.repo.parkedSet(goalId, null);
+    expect(parked.has(q!)).toBe(true);
+    expect(parked.has(r!)).toBe(false);
+    expect(parts(app, chatId).some((x) => x.type === "text" && x.text === "Try again: Alpha.")).toBe(true);
+    // Alpha's check is due; the learner switches to Beta and back: it's still due.
+    app.repo.updateGoal(goalId, { checkDue: alpha });
+    provider.scripts.push(async () => "");
+    await app.handle("goals.milestone", { goalId, key: "b", action: "start" });
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    expect(app.repo.goal(goalId)!.checkDue).toBeNull();
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    provider.scripts.push(async () => "");
+    await app.handle("goals.milestone", { goalId, key: "a", action: "start" });
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    expect(app.repo.goal(goalId)!.checkDue).toBe(alpha);
+    // Beta dropped (Gamma stops waiting on it), then brought back: Gamma waits on it again, as the outline says.
+    app.repo.updateGoal(goalId, { currentMilestoneId: null, checkDue: null });
+    await app.handle("goals.milestone", { goalId, key: "b", action: "drop" });
+    expect(app.goal(goalId)!.tree!.milestones.find((m) => m.key === "c")!.after).toEqual([]);
+    provider.scripts.length = 0;
+    provider.scripts.push(async ({ call }) => {
+      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma", ["b"]), milestone("b", "Beta")] });
+      return "";
+    });
+    await app.handle("goals.addMilestones", { goalId, text: "beta back" });
+    await idle(app, chatId);
+    expect(app.goal(goalId)!.tree!.milestones.find((m) => m.key === "c")).toMatchObject({ after: ["b"], state: "waiting" });
+  });
+
+  it("keeps a skill shown on the final task when more milestones regroup its criteria", async () => {
+    const { app, provider } = setup();
+    const keys = ["a", "b", "c", "d", "e", "f", "g"];
+    const { goalId, chatId } = await treeGoal(app, provider, "Learn S", keys.map((k) => milestone(k, `M${k}`)));
+    reach(app, goalId, ...keys);
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    await idle(app, chatId);
+    // Shown before Mg was added: Ma and Mb (each its own criterion then).
+    app.repo.updateGoal(goalId, { capstoneRubric: [{ id: "m:a", criterion: "Use Ma", met: true }, { id: "m:b", criterion: "Use Mb", met: true }, { id: "m:c", criterion: "Use Mc", met: false }] });
+    provider.scripts.push(async () => "");
+    await app.handle("goals.startCapstone", { goalId });
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    // Ma and Mb stay shown; only the five still to show are criteria to meet.
+    const rubric = app.repo.goal(goalId)!.capstoneRubric!;
+    expect(rubric.map((r) => `${r.id}:${r.met}`)).toEqual(["m:a:true", "m:b:true", "m:c:false", "m:d:false", "m:e:false", "m:f:false", "m:g:false"]);
+  });
+
+  it("refuses an addition whose order would loop once merged, keeps check budgets per milestone, and leaves a closed goal's plan with nothing to start", async () => {
+    const { app, provider } = setup();
+    const { goalId, chatId } = await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma")]);
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    app.repo.updateGoal(goalId, { currentMilestoneId: null });
+    await app.handle("goals.milestone", { goalId, key: "c", action: "drop" });
+    provider.scripts.length = 0;
+    provider.scripts.push(async ({ call }) => {
+      // Gamma comes back after Beta while Alpha takes it back as a prerequisite: Beta already comes after Alpha.
+      await expect(
+        call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha", ["c"]), milestone("b", "Beta", ["a"]), milestone("c", "Gamma", ["b"])] }),
+      ).rejects.toThrow(/in the plan as it stands/);
+      return "That order would loop.";
+    });
+    await app.handle("goals.addMilestones", { goalId, text: "gamma back, before alpha" });
+    await idle(app, chatId);
+    expect(app.repo.goal(goalId)!.outline!.milestones.find((m) => m.key === "c")!.dropped).toBe(true);
+    // Checks on a shared idea count for the milestone they were asked in.
+    const shared = app.repo.insertClaim({ name: "Shared", statement: "A shared idea holds.", jobId: null });
+    const [alpha, beta] = [claimOf(app, goalId, "a"), claimOf(app, goalId, "b")];
+    for (let i = 0; i < 3; i++) app.repo.insertEvidence({ claimId: shared.id, type: "checked_wrong", confidence: 5, chatId, goalId, cardKind: "check", written: true, targetId: beta, note: null, jobId: null });
+    expect(app.repo.checkAttempts(goalId, shared.id, null, beta)).toBe(3);
+    expect(app.repo.checkAttempts(goalId, shared.id, null, alpha)).toBe(0);
+    // The learner's latest word on an idea wins over a rule's earlier set-aside.
+    app.repo.logGoalChange(goalId, shared.id, "parked", null);
+    app.repo.logGoalChange(goalId, shared.id, "unparked", null, true);
+    app.repo.logGoalChange(goalId, shared.id, "parked", null, true);
+    expect(app.repo.parkedSince(goalId, null)).not.toContain(shared.id);
+    // Wrapped up: nothing waits or starts, and its milestones and final task can't be deleted while it can reopen.
+    await app.handle("goals.wrapUp", { goalId });
+    expect(app.goal(goalId)!.tree!.milestones.filter((m) => m.state !== "dropped").map((m) => `${m.key}:${m.state}:${m.waitsOn.length}`)).toEqual(["a:unreached:0", "b:unreached:0"]);
+    const capPlan = planDelete(app.repo, { claimId: app.repo.goal(goalId)!.capstoneClaimId! }, () => false);
+    expect(capPlan.plan.blocked).toMatch(/is what the goal/);
+    expect(app.goal(goalId)!.tree!.capstone!.state).toBe("unreached");
+    expect(app.repo.goal(goalId)!.outline!.startedRevision).toBe(1);
   });
 });
 

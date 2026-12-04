@@ -10,7 +10,7 @@ import {
   type GoalClaimState,
   type MeasurePick,
 } from "@lati/learning-core";
-import type { Repo } from "./repo.ts";
+import { isTreeGoal, type Repo } from "./repo.ts";
 
 /**
  * A goal's claims as Lati reasons about them, derived from evidence alone (no stored state): known (an open goal's
@@ -28,6 +28,11 @@ export interface DerivedGoal {
   evidence: Map<string, Evidence[]>;
   /** Targets given their written probe in this goal's current measuring. */
   probed: Set<string>;
+  /**
+   * A tree goal's current milestone (or the final task), when this is narrowed to it: its row's steps. `goal.measureFrom`
+   * is then the milestone's own.
+   */
+  milestone: { id: string; measureFrom: string | null; measuredAt: string | null; attemptFrom: string | null } | null;
 }
 
 /** A right answer that isn't a guess (or "I know this"). */
@@ -36,30 +41,95 @@ const passes = (e: Evidence) => isKnown([{ ...e, cardKind: null }]);
 /**
  * `jobId`: undefined = everything; null = committed only; string = committed plus that job's writes. `asOf`: only
  * evidence up to that time (for "untested when teaching started").
+ *
+ * A tree goal with a current milestone (or on its final task) is narrowed to it, so the engine's steps work on one
+ * milestone at a time: its branch, plus whatever the branch rests on from other branches, followed down to what's
+ * known (a known idea from another branch is a leaf; an unknown one comes along, with its own unknown premises). The
+ * milestone is the only target. `whole` keeps every row (the Plan tab, the done card).
  */
-export function deriveGoal(repo: Repo, goalId: string, jobId?: string | null, asOf?: string): DerivedGoal | null {
-  const goal = repo.goal(goalId);
-  if (!goal) return null;
+export function deriveGoal(
+  repo: Repo,
+  goalId: string,
+  jobId?: string | null,
+  asOf?: string,
+  /** `milestoneId`: narrow to that milestone rather than the current one (the Plan tab draws each branch). */
+  opts: { whole?: boolean; milestoneId?: string } = {},
+): DerivedGoal | null {
+  const stored = repo.goal(goalId);
+  if (!stored) return null;
+  const allRows = repo.goalClaims(goalId);
+  const tree = isTreeGoal(stored);
+  const activeId = !opts.whole && tree ? (opts.milestoneId ?? stored.currentMilestoneId) : null;
+  const activeRow = activeId ? allRows.find((r) => r.claimId === activeId) ?? null : null;
+  // A milestone counts its own questions, from when it started (or was skipped and started over).
+  const goal = activeRow ? { ...stored, measureFrom: activeRow.measureFrom } : stored;
   // Looking back, the goal as it was then: ideas added since (a proposed premise) weren't part of it.
-  const rows = repo.goalClaims(goalId).filter((r) => !asOf || r.createdAt <= asOf);
-  const ids = rows.map((r) => r.claimId);
-  const idSet = new Set(ids);
+  let rows = allRows.filter((r) => !asOf || r.createdAt <= asOf);
+  let ids = rows.map((r) => r.claimId);
+  let idSet = new Set(ids);
   // Looking back, only links made by then (another goal may have linked these ideas since).
-  const edges = repo.allEdges(jobId).filter((e) => idSet.has(e.premiseId) && idSet.has(e.claimId) && (!asOf || e.createdAt <= asOf));
+  // A tree goal's milestones follow each other in order only: a link in the graph from one (or from the final claim)
+  // is no premise here.
+  const roots = tree ? new Set(allRows.filter((r) => r.role === "target").map((r) => r.claimId)) : null;
+  let edges = repo
+    .allEdges(jobId)
+    .filter((e) => idSet.has(e.premiseId) && idSet.has(e.claimId) && (!asOf || e.createdAt <= asOf) && !roots?.has(e.premiseId));
   // Looking back (say, at when teaching started): the evidence in force then, including taps undone since.
   const all = asOf ? historyAsOf(repo, ids, asOf) : repo.evidenceFor(ids, jobId);
   const parked = repo.parkedSet(goalId, jobId, asOf);
+  if (activeRow) {
+    // The final task stands alone; a milestone takes its branch and what it rests on, down to what's known.
+    const scope = new Set<string>([activeRow.claimId]);
+    if (activeRow.claimId !== stored.capstoneClaimId) {
+      const known = (id: string) => {
+        const row = rows.find((r) => r.claimId === id);
+        if (row?.reachedAt) return true;
+        const ev = all.get(id) ?? [];
+        return row?.role === "target" ? isReached(ev.filter((e) => e.goalId === goalId && (e.cardKind === "check" || e.cardKind === "probe"))) : isKnown(ev);
+      };
+      const stack = rows.filter((r) => r.branch === activeRow.claimId).map((r) => r.claimId);
+      for (const id of stack) scope.add(id);
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        // Another branch's idea that's known (or set aside) is where the walk stops; this branch's are always followed.
+        const own = rows.find((r) => r.claimId === id)?.branch === activeRow.claimId;
+        if (!own && (known(id) || parked.has(id))) continue;
+        for (const e of edges) {
+          if (e.claimId !== id || scope.has(e.premiseId)) continue;
+          scope.add(e.premiseId);
+          stack.push(e.premiseId);
+        }
+      }
+    }
+    rows = rows.filter((r) => scope.has(r.claimId));
+    ids = rows.map((r) => r.claimId);
+    idSet = new Set(ids);
+    edges = edges.filter((e) => idSet.has(e.premiseId) && idSet.has(e.claimId));
+  }
   const from = goal.measureFrom;
   const evidence = new Map<string, Evidence[]>();
   const probed = new Set<string>();
   const states: GoalClaimState[] = rows.map((r) => {
     const id = r.claimId;
     const ev = all.get(id) ?? [];
-    const target = r.role === "target";
-    // Whether a goal was reached is settled when it closes: a finished goal's targets read as plainly known since.
-    const known = target && goal.stage !== "done" ? isReached(ev) : isKnown(ev);
-    // Clicks count only within the current measuring (a skip or a rescope starts it over).
-    const click = (e: Evidence) => isMeasureClick(e) && e.goalId === goalId && !(from !== null && e.createdAt <= from);
+    // Narrowed to a milestone, it's the only target (another milestone this branch rests on is just an idea here).
+    const target = r.role === "target" && (!activeRow || id === activeRow.claimId);
+    // Whether a goal was reached is settled when it closes: a finished goal's targets read as plainly known since. A
+    // tree goal's milestone, once reached in writing, stays reached (a later slip shows in Practice, not here).
+    // A tree goal's milestone or final task counts only what was written for it here (a probe or check, graded against
+    // its criteria): an "I know this" or a pass in another goal on the same claim doesn't reach it.
+    const known =
+      r.reachedAt && (!asOf || r.reachedAt <= asOf)
+        ? true
+        : tree && r.role === "target"
+          ? isReached(ev.filter((e) => e.goalId === goalId && (e.cardKind === "check" || e.cardKind === "probe")))
+          : r.role === "target" && goal.stage !== "done"
+            ? isReached(ev)
+            : isKnown(ev);
+    // Clicks count only within the current measuring (a skip or a rescope starts it over), and in a tree goal only
+    // for the milestone they were asked for (its own measuring, never another's).
+    const click = (e: Evidence) =>
+      isMeasureClick(e) && e.goalId === goalId && !(from !== null && e.createdAt <= from) && (!tree || !e.targetId || (!!activeRow && e.targetId === activeRow.claimId));
     const here = ev.filter((e) => isVerdict(e.type) && (isMeasureClick(e) ? click(e) : e.goalId === goalId));
     evidence.set(id, here);
     // A target already answered in writing in this measuring (its probe, or a check) gets no probe; one from before a
@@ -80,7 +150,16 @@ export function deriveGoal(repo: Repo, goalId: string, jobId?: string | null, as
       missed: !known && !!latest && !passes(latest),
     };
   });
-  return { goal, ids, targets: rows.filter((r) => r.role === "target").map((r) => r.claimId), states, edges, evidence, probed };
+  return {
+    goal,
+    ids,
+    targets: rows.filter((r) => r.role === "target" && (!activeRow || r.claimId === activeRow.claimId)).map((r) => r.claimId),
+    states,
+    edges,
+    evidence,
+    probed,
+    milestone: activeRow ? { id: activeRow.claimId, measureFrom: activeRow.measureFrom, measuredAt: activeRow.measuredAt, attemptFrom: activeRow.attemptFrom } : null,
+  };
 }
 
 export interface MeasurePlan {
@@ -94,14 +173,15 @@ export interface MeasurePlan {
   done: boolean;
 }
 
-/** This measuring's cards, oldest first. */
-export function measureCards(repo: Repo, goal: Goal): Card[] {
-  return repo.cards(goal.chatId, "measure", goal.measureFrom);
+/** This measuring's cards, oldest first (a tree goal's milestone: only its own). */
+export function measureCards(repo: Repo, goal: Goal, milestoneId: string | null = null): Card[] {
+  const cards = repo.cards(goal.chatId, "measure", goal.measureFrom);
+  return milestoneId ? cards.filter((c) => c.targetId === milestoneId) : cards;
 }
 
 /** What Measure asks next: a due target probe first, then the balanced-cut click, until the budget is spent. */
 export function measurePlan(repo: Repo, d: DerivedGoal): MeasurePlan {
-  const cards = measureCards(repo, d.goal);
+  const cards = measureCards(repo, d.goal, d.milestone?.id ?? null);
   const tally = new Map<string, { cards: number; passes: number; misses: number }>();
   // How each click went, from the evidence (which includes a running job's grade, unlike the card's verdict).
   // The k-th graded click on a claim goes with its k-th click evidence (a claim can be asked again after a later answer
@@ -153,7 +233,7 @@ export function teachingStart(repo: Repo, goal: Goal): string {
  * it): reached in writing, by "I know this", already held before the goal, set aside, or (goals closed before clicks
  * stopped counting) checked with a quick answer.
  */
-export function skillsAtClose(repo: Repo, goal: Goal): { claimId: string; area: string | null; skill: string; how: SkillHow }[] {
+export function skillsAtClose(repo: Repo, goal: Goal): { claimId: string; skill: string; how: SkillHow }[] {
   const at = repo.goalReachedAt(goal.chatId) ?? goal.updatedAt;
   const rows = repo.goalClaims(goal.id).filter((r) => r.role === "target");
   const parked = repo.parkedSet(goal.id, null, at);
@@ -170,19 +250,9 @@ export function skillsAtClose(repo: Repo, goal: Goal): { claimId: string; area: 
       const latest = verdicts.at(-1);
       how = isReached(before) && !missedSince ? "already" : latest?.type === "self_reported" ? "self" : "written";
     } else how = isKnown(ev) ? "quick" : "aside";
-    return { claimId: r.claimId, area: r.area, skill: r.canDo ?? names.get(r.claimId) ?? "", how };
+    return { claimId: r.claimId, skill: r.canDo ?? names.get(r.claimId) ?? "", how };
   });
 }
 
 /** A target that counts as reached at close (in writing, by "I know this", or already held). */
 export const reachedHow = (how: SkillHow) => how === "written" || how === "self" || how === "already";
-
-/** Areas reached by the other finished goals in `goal`'s line, with the skill that reached each. */
-export function lineReached(repo: Repo, goal: Goal): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const g of repo.goalsInLine(goal.lineId ?? goal.id)) {
-    if (g.id === goal.id || g.stage !== "done") continue;
-    for (const s of skillsAtClose(repo, g)) if (s.area && reachedHow(s.how) && !out.has(s.area)) out.set(s.area, s.skill);
-  }
-  return out;
-}

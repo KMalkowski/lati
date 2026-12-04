@@ -1,16 +1,17 @@
-import type { BurndownView, ChatView, ClaimDetail, ClaimStatus, Goal, GoalOutcome, GoalView, GraphTopicView, GraphView, PlanItem } from "@lati/contracts";
+import type { BurndownView, ChatView, ClaimDetail, ClaimStatus, Goal, GoalOutcome, GoalView, GraphTopicView, GraphView, MilestoneView, PlanItem, TreeIdea, TreeView } from "@lati/contracts";
 import { MAX_MEASURE_QUESTIONS, assignTopics, bracket, burndown, byCreated, isKnown, isMeasureClick, isVerdict, neededClaims, premisesFirst, setAsideCount } from "@lati/learning-core";
 import { nowIso } from "./db.ts";
 import type { Engine } from "./engine.ts";
-import { deriveGoal, lineReached, reachedHow, skillsAtClose, teachingStart, type DerivedGoal } from "./goal-state.ts";
-import type { Repo } from "./repo.ts";
+import { deriveGoal, measureCards, reachedHow, skillsAtClose, teachingStart, type DerivedGoal } from "./goal-state.ts";
+import { isTreeGoal, type Repo } from "./repo.ts";
 
 /** Most nodes the graph view draws at once; beyond this it shows the most connected. */
 export const GRAPH_NODE_LIMIT = 600;
 
-export function goalView(repo: Repo, goalId: string): GoalView | null {
-  // Committed rows only: a running step's writes show once it commits (a failed one leaves nothing).
-  const d = deriveGoal(repo, goalId, null);
+export function goalView(repo: Repo, goalId: string, capstoneMisses: (goal: Goal) => number = () => 0): GoalView | null {
+  // Committed rows only: a running step's writes show once it commits (a failed one leaves nothing). The whole goal;
+  // a tree goal's measuring is its current milestone's.
+  const d = deriveGoal(repo, goalId, null, undefined, { whole: true });
   if (!d) return null;
   const { goal, ids, edges, states } = d;
   const rows = repo.goalClaims(goalId);
@@ -56,35 +57,160 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
   }
   // "Still to crack" counts what setting aside took off the pile, the same way the chart's band and the notices do.
   counts.parked = setAsideCount(states, edges);
-  const line = goal.scope ? lineReached(repo, goal) : new Map<string, string>();
+  const tree = isTreeGoal(goal);
   return {
     goal,
     plan,
     counts,
-    burndown: goal.startDate ? goalBurndown(repo, goal) : null,
-    measure: goal.stage === "measure" ? measureProgress(repo, d) : null,
+    // A tree goal shows milestones reached, not a burndown.
+    burndown: goal.startDate && !tree ? goalBurndown(repo, goal) : null,
+    measure: goal.stage === "measure" ? measureProgress(repo, tree ? deriveGoal(repo, goalId, null)! : d) : null,
     practicable: countIn(repo.practicableSet(), ids),
-    outcome: goal.stage === "done" ? goalOutcome(repo, goal, line) : null,
-    reachedInLine: [...line.keys()],
+    outcome: goal.stage === "done" ? (tree ? treeOutcome(repo, d) : goalOutcome(repo, goal)) : null,
+    tree: tree ? treeView(repo, d, capstoneMisses(goal)) : null,
+  };
+}
+
+/** A finished goal: each target's skill and how it was shown (as of the close). */
+function goalOutcome(repo: Repo, goal: Goal): GoalOutcome {
+  const skills = skillsAtClose(repo, goal);
+  return {
+    allAside: skills.length > 0 && skills.every((s) => !reachedHow(s.how)),
+    skills: skills.map(({ claimId, skill, how }) => ({ claimId, skill, how })),
+  };
+}
+
+/** A finished tree goal: how it closed, each kept milestone and when it was reached in writing, and the final task. */
+function treeOutcome(repo: Repo, d: DerivedGoal): GoalOutcome {
+  const goal = d.goal;
+  const rows = new Map(repo.goalClaims(goal.id).map((r) => [r.claimId, r]));
+  const milestones = goal
+    .outline!.milestones.filter((m) => !m.dropped && m.claimId && rows.has(m.claimId))
+    .map((m) => ({ key: m.key, name: m.name, skill: m.canDo, reachedAt: rows.get(m.claimId!)!.reachedAt }));
+  const cap = goal.outline!.capstone;
+  const capRow = goal.capstoneClaimId ? rows.get(goal.capstoneClaimId) : undefined;
+  const reached = milestones.filter((m) => m.reachedAt);
+  return {
+    allAside: reached.length === 0,
+    skills: milestones.map((m) => ({ claimId: goal.outline!.milestones.find((x) => x.key === m.key)!.claimId!, skill: m.skill, how: m.reachedAt ? ("written" as const) : ("aside" as const) })),
+    tree: {
+      closedReason: goal.closedReason ?? "reached",
+      milestones,
+      capstone: cap && capRow ? { name: cap.name, skill: cap.canDo, passed: !!capRow.reachedAt } : null,
+      // Ideas learned along the way: known, and not a milestone or the final task.
+      ideas: d.states.filter((s) => s.known && !s.target).length,
+      startedAt: goal.outline!.startedAt,
+      closedAt: goal.closedAt,
+    },
   };
 }
 
 /**
- * A finished goal against its subject: each target's skill and how it was shown (as of the close), and the subject's
- * areas: in this goal, reached in an earlier goal of its line, or not yet. A goal from before areas has no areas.
+ * A started tree goal as the Plan tab draws it: each milestone's state and step, each started milestone's branch
+ * (its own ideas, plus what it rests on from other branches, down to what's known), and the final task.
  */
-function goalOutcome(repo: Repo, goal: Goal, line: Map<string, string>): GoalOutcome {
-  const skills = skillsAtClose(repo, goal);
-  const here = new Map(skills.filter((s) => s.area).map((s) => [s.area!, s.skill]));
-  const areas = (goal.scope?.areas ?? []).map((a) => {
-    const mark = here.has(a.id) ? ("here" as const) : line.has(a.id) ? ("earlier" as const) : ("open" as const);
-    return { id: a.id, name: a.name, line: a.line, mark, skill: here.get(a.id) ?? line.get(a.id) ?? null };
+export function treeView(repo: Repo, d: DerivedGoal, capstoneMisses: number): TreeView {
+  const goal = d.goal;
+  const outline = goal.outline!;
+  const rows = new Map(repo.goalClaims(goal.id).map((r) => [r.claimId, r]));
+  const claims = new Map(repo.claims(d.ids).map((c) => [c.id, c]));
+  const selfReported = repo.selfReportedSet(d.ids, null);
+  const kept = outline.milestones.filter((m) => !m.dropped && m.claimId && rows.has(m.claimId));
+  const keptKeys = new Set(kept.map((m) => m.key));
+  const reachedKeys = new Set(kept.filter((m) => rows.get(m.claimId!)!.reachedAt).map((m) => m.key));
+  // Which milestone a claim's branch is, by key (dropped ones too: a borrowed idea still says where it's from).
+  const keyOfBranch = new Map(outline.milestones.filter((m) => m.claimId).map((m) => [m.claimId!, m.key]));
+  const current = goal.currentMilestoneId;
+  const stage = goal.stage;
+  // Each branch exactly as the engine sees it when that milestone is the one being learned: its own ideas and what they
+  // rest on from other branches (down to what's known), its own clicks and its own measuring.
+  const branchOf = new Map(kept.filter((m) => rows.get(m.claimId!)!.expanded).map((m) => [m.key, deriveGoal(repo, goal.id, null, undefined, { milestoneId: m.claimId! })!]));
+  // While a milestone's questions are asked, the statements they could give away are hidden in every branch.
+  const measuringKey = stage === "measure" ? kept.find((m) => m.claimId === current)?.key : undefined;
+  const hidden = new Set(measuringKey ? (branchOf.get(measuringKey)?.ids ?? []).filter((id) => id !== current) : []);
+  const branches: Record<string, TreeIdea[]> = {};
+  const milestones: MilestoneView[] = outline.milestones.map((m, order) => {
+    const row = m.claimId ? rows.get(m.claimId) : undefined;
+    const waitsOn = m.after.filter((a) => keptKeys.has(a) && !reachedKeys.has(a));
+    const isCurrent = !!row && current === m.claimId;
+    const state: MilestoneView["state"] =
+      m.dropped || !row ? "dropped" : row.reachedAt ? "reached" : stage === "done" ? "unreached" : waitsOn.length > 0 ? "waiting" : row.stuck ? "stuck" : isCurrent ? "current" : "ready";
+    const own = row ? [...rows.values()].filter((r) => r.branch === m.claimId && r.claimId !== m.claimId) : [];
+    const bd = branchOf.get(m.key);
+    const byId = new Map((bd?.states ?? []).map((s) => [s.claimId, s]));
+    const holds = (id: string) => {
+      const s = byId.get(id);
+      return !!s && (s.known || !!s.placed);
+    };
+    if (bd && !m.dropped) {
+      branches[m.key] = bd.ids
+        .filter((id) => claims.has(id))
+        .map((id) => {
+          const s = byId.get(id)!;
+          const r = rows.get(id);
+          const premiseIds = bd.edges.filter((e) => e.claimId === id).map((e) => e.premiseId);
+          const ideaState: TreeIdea["state"] = s.known
+            ? "known"
+            : s.placed
+              ? "placed"
+              : s.parked
+                ? "aside"
+                : isCurrent && goal.currentClaimId === id
+                  ? "now"
+                  : premiseIds.every(holds)
+                    ? "ready"
+                    : "locked";
+          return {
+            id,
+            name: claims.get(id)!.name,
+            statement: hidden.has(id) ? "" : claims.get(id)!.statement,
+            state: ideaState,
+            from: r?.branch && r.branch !== m.claimId ? (keyOfBranch.get(r.branch) ?? null) : null,
+            milestone: id === m.claimId,
+            premiseIds,
+            selfReported: selfReported.has(id),
+          };
+        });
+    }
+    return {
+      key: m.key,
+      claimId: m.claimId ?? null,
+      name: m.name,
+      statement: m.statement,
+      canDo: m.canDo,
+      preview: m.preview,
+      after: m.after.filter((a) => keptKeys.has(a)),
+      // A closed goal promises no next step: nothing waits.
+      waitsOn: stage === "done" ? [] : waitsOn,
+      state,
+      step: isCurrent ? (stage === "draft" ? "expand" : stage === "measure" ? "measure" : stage === "teach" ? "teach" : null) : null,
+      ideas: own.length,
+      known: own.filter((r) => holds(r.claimId)).length,
+      reachedAt: row?.reachedAt ?? null,
+      order,
+    };
   });
-  return {
-    allAside: skills.length > 0 && skills.every((s) => !reachedHow(s.how)),
-    skills: skills.map(({ claimId, skill, how }) => ({ claimId, skill, how })),
-    areas,
-  };
+  const capRow = goal.capstoneClaimId ? rows.get(goal.capstoneClaimId) : undefined;
+  const allReached = kept.length > 0 && reachedKeys.size === kept.length;
+  const capstone =
+    outline.capstone && capRow
+      ? {
+          claimId: capRow.claimId,
+          name: outline.capstone.name,
+          canDo: outline.capstone.canDo,
+          state: capRow.reachedAt
+            ? ("reached" as const)
+            : stage === "done"
+              ? ("unreached" as const)
+              : current === capRow.claimId
+                ? ("current" as const)
+                : allReached
+                  ? ("open" as const)
+                  : ("locked" as const),
+          misses: capstoneMisses,
+        }
+      : null;
+  return { subject: outline.subject, capstone, milestones, branches, paused: stage === "paused", reached: reachedKeys.size, kept: kept.length };
 }
 
 function countIn(set: Set<string>, ids: string[]): number {
@@ -98,7 +224,8 @@ function countIn(set: Set<string>, ids: string[]): number {
  * Every click settles at least one open idea, so the bound is the open ideas, within the question budget.
  */
 function measureProgress(repo: Repo, d: DerivedGoal): { asked: number; more: number } {
-  const asked = repo.countCards(d.goal.chatId, "measure", d.goal.measureFrom);
+  // A tree goal's milestone counts only its own questions.
+  const asked = measureCards(repo, d.goal, d.milestone?.id ?? null).length;
   const open = repo.openCard(d.goal.chatId);
   const unresolved = bracket(d.states, d.edges).unresolved;
   const onCard = open?.kind === "measure" && open.answer === null ? open.claimIds.filter((id) => unresolved.has(id)).length : 0;
@@ -181,7 +308,7 @@ export function chatView(repo: Repo, engine: Engine, chatId: string): ChatView {
   return {
     chat,
     messages: repo.messages(chatId),
-    goal: chat.goalId ? goalView(repo, chat.goalId) : null,
+    goal: chat.goalId ? goalView(repo, chat.goalId, (g) => engine.capstoneMisses(g)) : null,
     job: engine.jobState(chatId),
     queued: engine.queued(chatId),
     resume: engine.resumable(chatId)?.kind ?? null,

@@ -7,3 +7,4 @@ export * from "./tools.ts";
 export * from "./jobs.ts";
 export * from "./topics.ts";
 export * from "./burndown.ts";
+export * from "./outline.ts";

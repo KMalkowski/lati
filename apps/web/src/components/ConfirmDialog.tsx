@@ -5,7 +5,16 @@ import { createPortal } from "react-dom";
  * Asks before something that can't be undone. Cancel has focus, so a stray Enter does nothing harmful; Escape or a
  * click outside cancels. While the action runs the buttons wait, and a failure is shown here instead of lost.
  */
-export function ConfirmDialog(props: { title: string; body: ReactNode; confirmLabel: string; busyLabel: string; onConfirm: () => Promise<void>; onClose: () => void }) {
+export function ConfirmDialog(props: {
+  title: string;
+  body: ReactNode;
+  confirmLabel: string;
+  busyLabel: string;
+  onConfirm: () => Promise<void>;
+  onClose: () => void;
+  /** Red for what can't be undone (the default); the accent for a step that can be taken back (say, Wrap up). */
+  tone?: "danger" | "accent";
+}) {
   const panel = useRef<HTMLDivElement>(null);
   const id = useId();
   const [busy, setBusy] = useState(false);
@@ -92,7 +101,11 @@ export function ConfirmDialog(props: { title: string; body: ReactNode; confirmLa
             type="button"
             disabled={busy}
             onClick={() => void confirm()}
-            className="rounded-lg bg-danger-solid px-3.5 py-1.5 text-[13px] font-medium text-danger-ink transition hover:opacity-90 disabled:opacity-60"
+            className={
+              props.tone === "accent"
+                ? "rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60"
+                : "rounded-lg bg-danger-solid px-3.5 py-1.5 text-[13px] font-medium text-danger-ink transition hover:opacity-90 disabled:opacity-60"
+            }
           >
             {busy ? props.busyLabel : props.confirmLabel}
           </button>

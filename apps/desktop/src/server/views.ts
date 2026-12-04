@@ -1,8 +1,8 @@
-import type { BurndownView, ChatView, ClaimDetail, ClaimStatus, Goal, GoalView, GraphTopicView, GraphView, PlanItem } from "@lati/contracts";
+import type { BurndownView, ChatView, ClaimDetail, ClaimStatus, Goal, GoalOutcome, GoalView, GraphTopicView, GraphView, PlanItem } from "@lati/contracts";
 import { MAX_MEASURE_QUESTIONS, assignTopics, bracket, burndown, byCreated, isKnown, isMeasureClick, isVerdict, neededClaims, premisesFirst, setAsideCount } from "@lati/learning-core";
 import { nowIso } from "./db.ts";
 import type { Engine } from "./engine.ts";
-import { deriveGoal, teachingStart, type DerivedGoal } from "./goal-state.ts";
+import { deriveGoal, lineReached, reachedHow, skillsAtClose, teachingStart, type DerivedGoal } from "./goal-state.ts";
 import type { Repo } from "./repo.ts";
 
 /** Most nodes the graph view draws at once; beyond this it shows the most connected. */
@@ -18,6 +18,7 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
   const selfReported = repo.selfReportedSet(ids, null);
   const claims = new Map(repo.claims(ids).map((c) => [c.id, c]));
   const roles = new Map(rows.map((r) => [r.claimId, r.role]));
+  const rowById = new Map(rows.map((r) => [r.claimId, r]));
   const byId = new Map(states.map((s) => [s.claimId, s]));
   // Known and parked as the engine and the burndown see them: an idea parked here but known (say, checked in another
   // goal) counts as known, not as still to crack; a goal's target is known only once reached in writing.
@@ -43,6 +44,7 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
         // Placed on a branch still being worked on (one whose target is settled no longer needs it).
         placed: s.placed === true && needed.has(id),
         covered: covered.has(id),
+        ...(roles.get(id) === "target" ? { area: rowById.get(id)?.area ?? null, canDo: rowById.get(id)?.canDo ?? null } : {}),
         premiseIds: edges.filter((e) => e.claimId === id).map((e) => e.premiseId),
       };
     });
@@ -54,7 +56,35 @@ export function goalView(repo: Repo, goalId: string): GoalView | null {
   }
   // "Still to crack" counts what setting aside took off the pile, the same way the chart's band and the notices do.
   counts.parked = setAsideCount(states, edges);
-  return { goal, plan, counts, burndown: goal.startDate ? goalBurndown(repo, goal) : null, measure: goal.stage === "measure" ? measureProgress(repo, d) : null, practicable: countIn(repo.practicableSet(), ids) };
+  const line = goal.scope ? lineReached(repo, goal) : new Map<string, string>();
+  return {
+    goal,
+    plan,
+    counts,
+    burndown: goal.startDate ? goalBurndown(repo, goal) : null,
+    measure: goal.stage === "measure" ? measureProgress(repo, d) : null,
+    practicable: countIn(repo.practicableSet(), ids),
+    outcome: goal.stage === "done" ? goalOutcome(repo, goal, line) : null,
+    reachedInLine: [...line.keys()],
+  };
+}
+
+/**
+ * A finished goal against its subject: each target's skill and how it was shown (as of the close), and the subject's
+ * areas: in this goal, reached in an earlier goal of its line, or not yet. A goal from before areas has no areas.
+ */
+function goalOutcome(repo: Repo, goal: Goal, line: Map<string, string>): GoalOutcome {
+  const skills = skillsAtClose(repo, goal);
+  const here = new Map(skills.filter((s) => s.area).map((s) => [s.area!, s.skill]));
+  const areas = (goal.scope?.areas ?? []).map((a) => {
+    const mark = here.has(a.id) ? ("here" as const) : line.has(a.id) ? ("earlier" as const) : ("open" as const);
+    return { id: a.id, name: a.name, line: a.line, mark, skill: here.get(a.id) ?? line.get(a.id) ?? null };
+  });
+  return {
+    allAside: skills.length > 0 && skills.every((s) => !reachedHow(s.how)),
+    skills: skills.map(({ claimId, skill, how }) => ({ claimId, skill, how })),
+    areas,
+  };
 }
 
 function countIn(set: Set<string>, ids: string[]): number {
@@ -156,6 +186,7 @@ export function chatView(repo: Repo, engine: Engine, chatId: string): ChatView {
     queued: engine.queued(chatId),
     resume: engine.resumable(chatId)?.kind ?? null,
     openCardId: engine.openCardId(chatId),
+    ended: engine.practiceEnded(chatId),
   };
 }
 
@@ -260,7 +291,7 @@ export function graphView(repo: Repo, goalId: string | null, keepId: string | nu
   const focusTopicId = goalId && goalIslands.size === 1 ? [...goalIslands][0]! : null;
 
   const goalRow = goalId ? repo.goal(goalId) : null;
-  const goal = goalRow ? { id: goalRow.id, title: goalRow.title, claims: goalIds.size } : null;
+  const goal = goalRow ? { id: goalRow.id, title: repo.chat(goalRow.chatId)?.title ?? goalRow.title, claims: goalIds.size } : null;
   return { topics: sorted, nodes, edges: shownEdges, focusTopicId, goal, totalClaims: total, truncated };
 }
 
@@ -268,7 +299,11 @@ export function graphView(repo: Repo, goalId: string | null, keepId: string | nu
 function mapStatus(repo: Repo, ids: string[]): Map<string, ClaimStatus> {
   const status = repo.status(ids, null);
   const parked = new Set<string>();
-  for (const g of repo.goalIds()) for (const id of repo.parkedSet(g)) parked.add(id);
+  // Only while the idea is still in that goal: one that left it (say, cut off by a delete) isn't its to crack.
+  for (const g of repo.goalIds()) {
+    const members = new Set(repo.goalClaims(g).map((r) => r.claimId));
+    for (const id of repo.parkedSet(g)) if (members.has(id)) parked.add(id);
+  }
   for (const id of ids) {
     const s = status.get(id);
     if (s !== "pending" && s !== "known" && parked.has(id)) status.set(id, "parked");

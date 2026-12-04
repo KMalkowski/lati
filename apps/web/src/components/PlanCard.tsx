@@ -1,5 +1,5 @@
 import type { GoalView } from "@lati/contracts";
-import { CalendarClock, PanelRight, Play, X } from "lucide-react";
+import { CalendarClock, ChevronDown, PanelRight, Play, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { daysUntil, latestGoalDay, localDay, longDay, shortDay, suggestedGoalDay } from "../lib/dates.ts";
 import { rpc, useAction } from "../lib/rpc.ts";
@@ -39,15 +39,55 @@ export function PlanCard({ view, onShowPath, scope }: { view: GoalView; onShowPa
   const days = Math.max(1, daysUntil(date) + 1);
   const perDay = Math.round((left / days) * 10) / 10;
   const start = useAction((chosen: string | null) => rpc("goals.start", { goalId: goal.id, endDate: chosen }));
+  // A mapped goal leads with what the learner will be able to do, and where teaching starts from what Measure found.
+  const skills = goal.scope ? plan.filter((p) => p.role === "target") : [];
+  const steps = plan.filter((p) => p.needed && (p.status === "unknown" || p.status === "pending") && p.role !== "target");
+  const placed = plan.filter((p) => p.placed).map((p) => p.claim.name);
+  const [showIdeas, setShowIdeas] = useState(false);
 
   return (
     <div className="rise my-4 rounded-xl border border-accent/30 bg-accent-soft/50 p-4">
       <p className="text-[11px] font-medium tracking-wide text-ink-2 uppercase">Your plan</p>
-      <p className="mt-1.5 text-[15px] font-medium text-ink">
+      {skills.length > 0 && (
+        <div className="mt-1.5">
+          <p className="text-[13px] text-ink-2">You'll be able to:</p>
+          <ul className="mt-1 space-y-0.5">
+            {skills.map((p) => (
+              <li key={p.claim.id} className="flex items-baseline gap-2 text-[14px] text-ink">
+                <span className="text-accent">•</span>
+                <span>
+                  {p.canDo ?? p.claim.name}
+                  {p.status === "known" && <span className="text-[12px] text-ink-3"> · already yours</span>}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2 text-[12.5px] text-ink-2">
+            {placed.length > 0
+              ? `Your answers placed you at ${placed.join(", ")}; ${steps[0] ? `teaching starts at ${steps[0].claim.name}` : "teaching starts right at the skills"} and builds up to these.`
+              : steps[0]
+                ? `Teaching starts from the ground up, at ${steps[0].claim.name}.`
+                : "Teaching goes straight to the skills."}
+          </p>
+        </div>
+      )}
+      <p className={skills.length > 0 ? "mt-3 text-[14px] font-medium text-ink" : "mt-1.5 text-[15px] font-medium text-ink"}>
         {left > 0 ? `${left} ${left === 1 ? "idea" : "ideas"} to learn` : counts.parked > 0 ? "Nothing left but what you set aside" : "You already hold everything here."}
         {left > 0 && counts.known > 0 && <span className="font-normal text-ink-2"> · {counts.known} already yours</span>}
         {counts.parked > 0 && <span className="font-normal text-ink-2"> · {counts.parked} set aside</span>}
+        {skills.length > 0 && left > 0 && (
+          <button type="button" onClick={() => setShowIdeas((v) => !v)} className="ml-2 inline-flex items-center gap-0.5 text-[12px] font-normal text-ink-2 hover:text-ink" aria-expanded={showIdeas}>
+            {showIdeas ? "Hide" : "Show"} them <ChevronDown size={12} className={showIdeas ? "rotate-180" : undefined} />
+          </button>
+        )}
       </p>
+      {showIdeas && (
+        <ol className="mt-1.5 list-decimal space-y-0.5 pl-5 text-[13px] text-ink-2">
+          {plan.filter((p) => p.needed && (p.status === "unknown" || p.status === "pending")).map((p) => (
+            <li key={p.claim.id}>{p.canDo ?? p.claim.name}</li>
+          ))}
+        </ol>
+      )}
       {left > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[13px] text-ink-2">
           {noDate ? (

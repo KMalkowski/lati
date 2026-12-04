@@ -1,4 +1,4 @@
-import type { Card, Evidence, Goal } from "@lati/contracts";
+import type { Card, Evidence, Goal, SkillHow } from "@lati/contracts";
 import {
   MAX_MEASURE_QUESTIONS,
   isKnown,
@@ -146,4 +146,43 @@ export function teachingStart(repo: Repo, goal: Goal): string {
   if (notice) return notice.created_at;
   // Stored as the UTC day; its last moment.
   return new Date(`${start}T23:59:59.999Z`).toISOString();
+}
+
+/**
+ * How each of a finished goal's targets was shown, as of when the goal closed (a later miss in Practice doesn't change
+ * it): reached in writing, by "I know this", already held before the goal, set aside, or (goals closed before clicks
+ * stopped counting) checked with a quick answer.
+ */
+export function skillsAtClose(repo: Repo, goal: Goal): { claimId: string; area: string | null; skill: string; how: SkillHow }[] {
+  const at = repo.goalReachedAt(goal.chatId) ?? goal.updatedAt;
+  const rows = repo.goalClaims(goal.id).filter((r) => r.role === "target");
+  const parked = repo.parkedSet(goal.id, null, at);
+  const history = historyAsOf(repo, rows.map((r) => r.claimId), at);
+  const names = new Map(repo.claims(rows.map((r) => r.claimId)).map((c) => [c.id, c.name]));
+  return rows.map((r) => {
+    const ev = history.get(r.claimId) ?? [];
+    const verdicts = ev.filter((e) => isVerdict(e.type) && !isMeasureClick(e));
+    let how: SkillHow;
+    if (parked.has(r.claimId)) how = "aside";
+    else if (isReached(ev)) {
+      const before = ev.filter((e) => e.createdAt <= goal.createdAt);
+      const missedSince = verdicts.some((e) => e.createdAt > goal.createdAt && !passes(e));
+      const latest = verdicts.at(-1);
+      how = isReached(before) && !missedSince ? "already" : latest?.type === "self_reported" ? "self" : "written";
+    } else how = isKnown(ev) ? "quick" : "aside";
+    return { claimId: r.claimId, area: r.area, skill: r.canDo ?? names.get(r.claimId) ?? "", how };
+  });
+}
+
+/** A target that counts as reached at close (in writing, by "I know this", or already held). */
+export const reachedHow = (how: SkillHow) => how === "written" || how === "self" || how === "already";
+
+/** Areas reached by the other finished goals in `goal`'s line, with the skill that reached each. */
+export function lineReached(repo: Repo, goal: Goal): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const g of repo.goalsInLine(goal.lineId ?? goal.id)) {
+    if (g.id === goal.id || g.stage !== "done") continue;
+    for (const s of skillsAtClose(repo, g)) if (s.area && reachedHow(s.how) && !out.has(s.area)) out.set(s.area, s.skill);
+  }
+  return out;
 }

@@ -73,7 +73,8 @@ export function ConfirmDialog(props: { title: string; body: ReactNode; confirmLa
         <h2 id={`${id}-title`} className="text-[14.5px] font-semibold text-ink">
           {props.title}
         </h2>
-        <div id={`${id}-body`} className="mt-2 text-[13px] leading-relaxed text-ink-2">
+        {/* A long body (say, many goals going with a topic) scrolls; the buttons stay in view. */}
+        <div id={`${id}-body`} className="mt-2 max-h-[min(55vh,420px)] overflow-y-auto text-[13px] leading-relaxed text-ink-2">
           {props.body}
         </div>
         {error && <p className="mt-3 text-[12.5px] text-danger">{error}</p>}

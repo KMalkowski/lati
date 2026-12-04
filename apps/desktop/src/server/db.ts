@@ -316,6 +316,17 @@ const MIGRATIONS: Migration[] = [
       ids.forEach((id, k) => set.run(cards[k] ? 0 : 1, id));
     }
   },
+  // 12: a goal's subject written down as areas (the learner picks the slice), the line of goals it belongs to, and the
+  // target whose check is due in its own step. Target rows carry their area and the skill they promise.
+  (db) => {
+    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
+    if (!has("goals", "scope")) db.exec("ALTER TABLE goals ADD COLUMN scope TEXT");
+    if (!has("goals", "scope_revision")) db.exec("ALTER TABLE goals ADD COLUMN scope_revision INTEGER NOT NULL DEFAULT 0");
+    if (!has("goals", "line_id")) db.exec("ALTER TABLE goals ADD COLUMN line_id TEXT");
+    if (!has("goals", "check_due")) db.exec("ALTER TABLE goals ADD COLUMN check_due TEXT");
+    if (!has("goal_claims", "area")) db.exec("ALTER TABLE goal_claims ADD COLUMN area TEXT");
+    if (!has("goal_claims", "can_do")) db.exec("ALTER TABLE goal_claims ADD COLUMN can_do TEXT");
+  },
 ];
 
 function changeLogTriggers(table: string): string {

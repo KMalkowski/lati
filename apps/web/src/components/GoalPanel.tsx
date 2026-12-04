@@ -49,12 +49,19 @@ export function GoalPanel({ view, overlay = false, onClose }: { view: GoalView; 
         <ol className="grid grid-cols-5 gap-x-2" aria-label="Progress">
           {STAGES.map((s, i) => (
             <li key={s.id} className="flex flex-col items-center gap-1.5" aria-current={i === stageIndex ? "step" : undefined}>
-              <span className={cx("h-1 w-full rounded-full", i < stageIndex ? "bg-known" : i === stageIndex ? "bg-accent" : "bg-line-strong/70")} />
+              <span className={cx("h-1 w-full rounded-full", i < stageIndex || finished ? "bg-known" : i === stageIndex ? "bg-accent" : "bg-line-strong/70")} />
               <span className={cx("truncate text-[10.5px]", i === stageIndex ? "font-medium text-ink" : "text-ink-3")}>{s.label}</span>
             </li>
           ))}
         </ol>
-        <p className="mt-3 text-[12.5px] leading-relaxed text-ink-2">{STAGE_HINT[goal.stage]}</p>
+        <p className="mt-3 text-[12.5px] leading-relaxed text-ink-2">
+          {goal.stage === "draft" && goal.scope && !goal.scope.confirmedAt ? "Pick what this goal covers: up to 3 of the subject's areas." : STAGE_HINT[goal.stage]}
+        </p>
+        {goal.scope?.confirmedAt && goal.scope.chosen.length > 0 && (
+          <p className="mt-2 text-[12px] text-ink-3">
+            {goal.scope.subject} · {goal.scope.chosen.length} of its {goal.scope.areas.length} areas in this goal
+          </p>
+        )}
         {(goal.stage === "draft" || goal.stage === "measure") && goal.endDate && (
           <p className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11.5px] text-ink-2">
             <CalendarClock size={12} className="text-ink-3" /> Aiming for {shortDay(goal.endDate)}
@@ -171,7 +178,7 @@ export function GoalPanel({ view, overlay = false, onClose }: { view: GoalView; 
   );
 }
 
-function PracticeGoal({ goalTitle, claimIds }: { goalTitle: string; claimIds: string[] }) {
+export function PracticeGoal({ goalTitle, claimIds }: { goalTitle: string; claimIds: string[] }) {
   const navigate = useNavigate();
   const go = useAction(async () => {
     const { chatId } = await rpc("chats.createPractice", { claimIds, title: goalTitle.length > 60 ? `${goalTitle.slice(0, 57)}…` : goalTitle });

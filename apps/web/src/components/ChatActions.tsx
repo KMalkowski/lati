@@ -98,7 +98,7 @@ export function useChatActions() {
 
   /** The menu for one chat. */
   const itemsFor = (chat: ChatRef, rename: () => void): MenuItem[] => [
-    { label: "Rename", icon: <Pencil size={13} />, onSelect: rename },
+    { label: "Rename", icon: <Pencil size={13} />, onSelect: () => rename() },
     { label: "Copy chat ID", icon: <Copy size={13} />, onSelect: () => copyId(chat) },
     "separator",
     { label: "Delete…", icon: <Trash2 size={13} />, danger: true, onSelect: () => askDelete([chat]) },
@@ -117,8 +117,9 @@ export function useRename(chat: { id: string; title: string }, focusAfter: () =>
   const [title, setTitle] = useState(chat.title);
   // A ref, not state: Escape (or Enter) then the box's blur must not save twice, or save a cancelled edit.
   const editing = useRef(false);
-  const start = (draft = chat.title) => {
-    setTitle(draft);
+  // Called bare from handlers: an event or a frame time passed in isn't a draft.
+  const start = (draft?: unknown) => {
+    setTitle(typeof draft === "string" ? draft : chat.title);
     editing.current = true;
     setRenaming(true);
   };

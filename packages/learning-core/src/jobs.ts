@@ -1,4 +1,4 @@
-import type { CardAnswer, CardKind, ClaimStatus, JobKind, Stage } from "@lati/contracts";
+import type { CardAnswer, CardKind, ClaimStatus, GoalScope, JobKind, ScopeArea, Stage } from "@lati/contracts";
 
 /**
  * Job instructions: the <job> user turn Lati sends the Tutor. Code steers,
@@ -64,11 +64,45 @@ function job(body: string[]): string {
   return `<job>\n${body.filter((l) => l !== "").join("\n\n")}\n</job>`;
 }
 
-export function draftJob(input: { goal: string; learnerMessage: string | null }): string {
+function formatAreas(areas: readonly ScopeArea[], mark?: (a: ScopeArea) => string): string {
+  return areas.map((a) => `- ${a.id}: ${a.name}: ${a.line}${a.aim ? ` (they want: ${a.aim})` : ""}${mark ? mark(a) : ""}`).join("\n");
+}
+
+/**
+ * Map the subject (no scope yet), or act on the learner's message while they pick areas: answer it, map again, or
+ * confirm what they picked. `finished`: a finished goal from before areas, mapped after the fact (no picking).
+ */
+export function scopeJob(input: { goal: string; scope: GoalScope | null; reached: readonly string[]; message: string | null; finished?: boolean }): string {
+  if (input.finished) {
+    return job([
+      `A goal the learner finished: ${input.goal}`,
+      "Write its subject down as areas with set_scope, so they can see what else there is to learn. Suggest none (suggested: []). Don't ask anything.",
+    ]);
+  }
+  if (!input.scope) {
+    return job([
+      `Goal, in the learner's words: ${input.goal}`,
+      input.message ? `Learner's latest message: ${input.message}` : "",
+      "Map the subject with set_scope, unless the goal first needs one clarifying question.",
+    ]);
+  }
+  const reached = new Set(input.reached);
+  return job([
+    `Goal, in the learner's words: ${input.goal}`,
+    `The areas they're picking from (subject: ${input.scope.subject}):\n${formatAreas(input.scope.areas, (a) => (reached.has(a.id) ? " [already reached in an earlier goal]" : ""))}`,
+    `Suggested: ${input.scope.suggested.join(", ") || "none"}`,
+    `Their message: ${input.message ?? ""}`,
+    "If it clearly picks areas (or says the suggestion is fine), call confirm_scope. If it asks for a different map, call set_scope again, keeping the ids of areas that stay. Otherwise just answer it in a sentence or two; the picker stays open.",
+  ]);
+}
+
+export function draftJob(input: { goal: string; learnerMessage: string | null; subject?: string; areas?: readonly ScopeArea[] }): string {
   return job([
     `Goal, in the learner's words: ${input.goal}`,
     input.learnerMessage ? `Learner's latest message: ${input.learnerMessage}` : "",
-    "Draft the claim tree for this goal and submit it with add_draft_tree, unless the goal first needs one clarifying question.",
+    input.areas && input.areas.length > 0
+      ? `The learner picked these areas of ${input.subject}:\n${formatAreas(input.areas)}\n\nBuild the claim tree for them: one target per area (each with its area id and canDo), and submit it with add_draft_tree.`
+      : "Draft the claim tree for this goal and submit it with add_draft_tree, unless the goal first needs one clarifying question.",
   ]);
 }
 
@@ -97,9 +131,21 @@ export function teachJob(input: {
   attempt: number;
   answered: AnsweredCard | null;
   note: string | null;
-  /** "probe": find out first whether they hold it, in their own words, before any teaching. */
-  mode?: "probe" | "teach";
+  /**
+   * "probe": find out first whether they hold it, in their own words, before any teaching. "check": a goal's target was
+   * just taught; ask its check, and nothing else.
+   */
+  mode?: "probe" | "teach" | "check";
+  /** The claim is one of the goal's targets: its check comes in its own step, after the lesson. */
+  target?: boolean;
 }): string {
+  if (input.mode === "check" && !input.answered) {
+    return job([
+      `Goal: ${input.goal}`,
+      `Target just taught:\n${formatClaims([input.current])}`,
+      'Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal\'s own setting that asks for what the claim holds, not a variant of the lesson\'s example. Write nothing else.',
+    ]);
+  }
   if (input.mode === "probe" && !input.answered) {
     return job([
       `Goal: ${input.goal}`,
@@ -120,10 +166,16 @@ export function teachJob(input: {
           input.answered.kind === "check" || input.answered.kind === "probe"
             ? "Grade it first."
             : input.answered.answer.dontKnow
-              ? "Explain it directly, then check."
-              : "Resolve the prediction, then explain."
+              ? input.target
+                ? "Explain it directly, then end your turn: Lati asks its check next, in its own step."
+                : "Explain it directly, then check."
+              : input.target
+                ? "Resolve the prediction and explain, then end your turn: Lati asks its check next, in its own step."
+                : "Resolve the prediction, then explain."
         }`
-      : "Start teaching this claim.",
+      : input.target
+        ? "Start teaching this claim. It's one of the goal's targets: teach it (a prediction first is fine), and end your turn without a check; Lati asks it next, in its own step."
+        : "Start teaching this claim.",
   ]);
 }
 

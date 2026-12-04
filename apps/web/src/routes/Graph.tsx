@@ -4,6 +4,7 @@ import { ArrowLeftRight, ChevronRight, Dumbbell, Network, Search, Target, X } fr
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ClaimPanel } from "../components/ClaimPanel.tsx";
 import { FILTERS, IslandMap, matchesFilter, topicColor, type MapFilter } from "../components/IslandMap.tsx";
+import { useMapMenu } from "../components/MapMenu.tsx";
 import { cx } from "../lib/format.ts";
 import { rpc, useAction, useRpc } from "../lib/rpc.ts";
 
@@ -110,6 +111,16 @@ export function GraphPage() {
     const t = topicOfClaim(claimId);
     go(claimId && focus && t && t !== focus ? { claim: claimId, topic: t } : { claim: claimId ?? undefined });
   };
+
+  const mapMenu = useMapMenu({
+    view: data,
+    onOpen: (t) => ("claimId" in t ? setSelected(t.claimId) : setFocus(t.topicId)),
+    // What's gone closes: the idea's panel, or the island you were in.
+    onDeleted: (t) => {
+      if ("claimId" in t && t.claimId === selected) go({ claim: undefined });
+      if ("topicId" in t && (t.topicId === focus || topicOfClaim(selected) === t.topicId)) go({ topic: undefined, claim: undefined });
+    },
+  });
 
   // A claim the server just added past the cap lives in another island: follow it there.
   useEffect(() => {
@@ -312,7 +323,9 @@ export function GraphPage() {
                 goalLinked={goalId !== null && data.goal?.id === goalId}
                 insetTop={toolbarH + 20 + (data.truncated ? 32 : 0)}
                 insetRight={selected ? PANEL_W + 12 : 0}
+                onMenu={mapMenu.open}
               />
+              {mapMenu.element}
               <div ref={toolbar} className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-start justify-between gap-2">
                 {/* Topic switcher: jump between islands without backing out. */}
                 <div

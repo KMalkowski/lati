@@ -19,12 +19,39 @@ export const ToolInputs = {
   get_claim: {
     claimId: z.string().min(1),
   },
+  set_scope: {
+    subject: z.string().trim().min(2).max(80).describe("The subject the learner asked about, in 2–6 words."),
+    areas: z
+      .array(
+        z.object({
+          id: z.string().regex(/^[a-z0-9-]{1,40}$/, "a short lowercase slug").describe("A short slug, kept when re-mapping."),
+          name: z.string().trim().min(1).max(60).describe("2–5 words."),
+          line: z.string().trim().min(3).max(200).describe("One sentence: what the area covers."),
+          aim: z.string().trim().min(1).max(200).optional().describe("What the learner wants from it, if they said."),
+        }),
+      )
+      .min(1)
+      .max(10),
+    suggested: z.array(z.string().min(1)).max(3).describe("Ids of up to 3 areas to suggest for this goal."),
+  },
+  confirm_scope: {
+    areaIds: z.array(z.string().min(1)).min(1).max(3).describe("The areas the learner picked, by id."),
+  },
   add_draft_tree: {
     targets: z
-      .array(z.string().min(1))
+      .array(
+        z.union([
+          z.string().min(1),
+          z.object({
+            key: z.string().min(1),
+            area: z.string().min(1).describe("The id of the chosen area this target covers."),
+            canDo: z.string().trim().min(3).max(200).describe("The target claim phrased as something the learner will be able to do."),
+          }),
+        ]),
+      )
       .min(1)
       .max(3)
-      .describe("Keys of the target claims: what the learner will hold when the goal is reached."),
+      .describe("The target claims, one per chosen area: what the learner will hold when the goal is reached."),
     claims: z
       .array(
         z.union([
@@ -54,7 +81,9 @@ export const ToolInputs = {
       .min(2)
       .max(6)
       .optional()
-      .describe("Multiple-choice options. Measure: required, three or four. Probe, and any check on a goal's target: not allowed. Elsewhere: omit for a free answer."),
+      .describe(
+        "Multiple-choice options. Measure: required, three or four. Probe, and any check on a goal's target: not allowed. Elsewhere: omit for a free answer. Lati shuffles them, so each must stand alone: never refer to a choice by letter or position, here or in modelSolution.",
+      ),
     claimIds: z.array(z.string().min(1)).min(1).max(8).describe("Every claim this question is about."),
     modelSolution: z
       .string()
@@ -87,6 +116,8 @@ export type ToolInput<N extends ToolName> = z.infer<z.ZodObject<(typeof ToolInpu
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   search_claims: "Search the learner's knowledge graph for claims with a similar meaning. Returns ids, names, statements and status.",
   get_claim: "Read one claim with its premises, dependents and evidence.",
+  set_scope: "Write the subject down as areas and suggest which this goal should cover. Lati shows the learner the areas to pick from.",
+  confirm_scope: "Confirm the areas the learner picked in their message. Lati then builds the plan for them.",
   add_draft_tree:
     "Submit the whole draft tree in one call: target claims, the claims they rest on, and premise → claim edges. Reuse existing claims with existingId.",
   ask: "Show the learner a question card. They answer in the card with their confidence (and, on choice cards, an optional reason). End your turn after calling it.",
@@ -96,6 +127,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
 };
 
 export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
+  scope: ["search_claims", "set_scope", "confirm_scope"],
   draft: ["search_claims", "get_claim", "add_draft_tree", "ask"],
   measure: ["search_claims", "get_claim", "ask", "grade"],
   teach: ["get_claim", "ask", "grade", "propose_premise"],
@@ -105,6 +137,7 @@ export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
 
 /** Which card kinds a job may create. */
 export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {
+  scope: [],
   draft: ["measure", "probe"],
   measure: ["measure", "probe"],
   teach: ["predict", "check", "probe"],

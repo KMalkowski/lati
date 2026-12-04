@@ -200,7 +200,7 @@ function ChatRow({ chat, active, actions }: { chat: ChatSummary; active: boolean
   const stages = chat.kind === "goal" && stageIndex >= 0 && (
     <div className="mt-1 flex items-center gap-[3px]" aria-label={`Stage: ${chat.stage}`}>
       {STAGES.map((s, i) => (
-        <span key={s.id} className={cx("h-[3px] flex-1 rounded-full", i < stageIndex ? "bg-known/70" : i === stageIndex ? "bg-accent" : "bg-line-strong/60")} />
+        <span key={s.id} className={cx("h-[3px] flex-1 rounded-full", i < stageIndex || chat.stage === "done" ? "bg-known/70" : i === stageIndex ? "bg-accent" : "bg-line-strong/60")} />
       ))}
     </div>
   );
@@ -238,7 +238,16 @@ function ChatRow({ chat, active, actions }: { chat: ChatSummary; active: boolean
       >
         {icon}
         <div className="min-w-0 flex-1">
-          <div className={cx("truncate text-[13px] leading-[18px]", active ? "text-ink" : "text-ink-2 group-hover:text-ink")}>{chat.title}</div>
+          <div
+            className={cx("truncate text-[13px] leading-[18px]", active ? "text-ink" : "text-ink-2 group-hover:text-ink")}
+            onDoubleClick={(e) => {
+              e.preventDefault();
+              rename.start();
+            }}
+            title="Double-click to rename"
+          >
+            {chat.title}
+          </div>
           {stages}
         </div>
         {/* Working: a spinner. A reply you haven't opened: the blue dot. Otherwise: when it last changed. The "···"

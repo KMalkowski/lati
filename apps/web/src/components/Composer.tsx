@@ -33,6 +33,10 @@ export function Composer(props: {
   }, [text, props.large]);
 
   useEffect(() => {
+    // Not from a box the learner is typing in elsewhere (say, renaming a chat in the sidebar).
+    const el = document.activeElement;
+    const typing = (el instanceof HTMLInputElement && !["checkbox", "radio", "button", "submit", "range"].includes(el.type)) || (el instanceof HTMLTextAreaElement && el !== ref.current);
+    if (typing) return;
     if (props.autoFocus) ref.current?.focus();
   }, [props.autoFocus]);
 

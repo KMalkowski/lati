@@ -6,6 +6,8 @@ import type {
   CardKind,
   Chat,
   FailureClass,
+  Goal,
+  GoalScope,
   JobKind,
   JobState,
   Message,
@@ -44,6 +46,7 @@ import {
   parseToolInput,
   planOrder,
   practiceJob,
+  scopeJob,
   teachJob,
   type AnsweredCard,
   type ClaimLine,
@@ -54,7 +57,7 @@ import {
 } from "@lati/learning-core";
 import type { ProviderAdapter, ProviderEvent, ToolResult, TurnTool } from "@lati/providers";
 import { newId, nowIso, transaction } from "./db.ts";
-import { deriveGoal, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
+import { deriveGoal, lineReached, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
 import type { Prompts } from "./prompts.ts";
 import { LoopError, type Repo } from "./repo.ts";
 
@@ -74,7 +77,11 @@ export type JobInput =
   | { type: "message"; text: string; messageId?: string; fresh?: boolean }
   | { type: "answer"; cardId: string }
   | { type: "next" }
-  | { type: "continue" };
+  | { type: "continue" }
+  /** Build the plan for the areas picked at this scope revision. */
+  | { type: "build"; revision: number }
+  /** Write a finished goal's subject down as areas (a goal from before areas). */
+  | { type: "map"; revision: number };
 
 interface ChatRuntime {
   /** `superseded`: stopped because the learner moved on (skipped measuring, changed the scope); no notice, no Retry. */
@@ -111,6 +118,17 @@ interface JobCtx {
   touchedClaims: Map<string, { kind: CardKind | null; good: boolean | null }>;
   messageId: string | null;
   parts: MessagePart[];
+  /** Scope: the map this turn wrote (saved, and shown as a card, when the job commits). */
+  pendingScope: Pick<GoalScope, "subject" | "areas" | "suggested"> | null;
+  /** Scope: the areas the learner's message picked (confirmed when the job commits). */
+  pendingConfirm: string[] | null;
+  /** Text held back instead of shown: a scope turn's (shown only if it called no tool) or a draft's notes before the tree. */
+  holdText: boolean;
+  heldText: string[];
+  /** Teach: this step only asks a target's check (it was taught in the step before). */
+  checkStep: boolean;
+  /** After commit: queue this next (say, building the plan the learner just picked). */
+  next: JobInput | null;
 }
 
 export interface EngineDeps {
@@ -160,6 +178,7 @@ export class Engine {
   resumable(chatId: string): { kind: "retry" | "continue"; input: JobInput } | null {
     const rt = this.runtimes.get(chatId);
     if (rt?.running || (rt?.queue.length ?? 0) > 0) return null;
+    if (this.practiceEnded(chatId)) return null;
     const pending = this.repo.unresolvedInput(chatId);
     if (pending) return { kind: "retry", input: pending as JobInput };
     const chat = this.repo.chat(chatId);
@@ -392,11 +411,16 @@ export class Engine {
     this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
   }
 
-  /** Before teaching: redraft with a change of scope. The old draft (and what was measured against it) goes. */
+  /**
+   * Before teaching: change the scope. The old draft (and what was measured against it) goes. A mapped goal goes back
+   * to picking its areas (same subject, nothing picked, a new card), and `text`, if any, goes to the scope step; a goal
+   * from before areas is mapped from scratch.
+   */
   rescope(goalId: string, text: string): void {
     const goal = this.repo.goal(goalId);
     if (!goal) throw new Error("Goal not found.");
     if (goal.stage !== "measure" && goal.stage !== "plan") throw new Error("The scope can change only before teaching starts.");
+    if (!goal.scope && !text.trim()) throw new Error("Say what to change.");
     this.supersede(goal.chatId);
     transaction(this.repo.db, () => {
       const open = this.repo.openCard(goal.chatId);
@@ -418,14 +442,67 @@ export class Engine {
           { type: "notice", tone: "info", text: waiting.length === 1 ? "Your waiting message wasn't sent to the tutor. Send it again if you still need it." : `${waiting.length} waiting messages weren't sent to the tutor. Send them again if you still need them.` },
         ]);
       }
-      const message = this.repo.insertMessage(goal.chatId, "user", [{ type: "text", text: `Change of scope: ${text}` }]);
-      // A fresh tutor session when the redraft starts (a side question finishing first can't hand it the old one).
-      const jobId = this.enqueue(goal.chatId, { type: "message", text: `Change of scope: ${text}`, messageId: message.id, fresh: true });
-      this.repo.setMessageJob(message.id, jobId);
+      this.repo.updateGoal(goal.id, { checkDue: null });
+      if (goal.scope) {
+        // Back to the picker: same subject and areas, nothing picked, a new card at a new revision.
+        const revision = goal.scopeRevision + 1;
+        const { subject, areas, suggested } = goal.scope;
+        this.repo.updateGoal(goal.id, { scope: { subject, areas, suggested, chosen: [], confirmedAt: null }, scopeRevision: revision });
+        this.repo.insertMessage(goal.chatId, "tutor", [{ type: "scope", revision, subject, areas, suggested }]);
+        this.repo.setProviderSession(goal.chatId, null);
+      }
+      if (text.trim()) {
+        const message = this.repo.insertMessage(goal.chatId, "user", [{ type: "text", text: `Change of scope: ${text}` }]);
+        // A fresh tutor session when the redraft starts (a side question finishing first can't hand it the old one).
+        const jobId = this.enqueue(goal.chatId, { type: "message", text: `Change of scope: ${text}`, messageId: message.id, fresh: true });
+        this.repo.setMessageJob(message.id, jobId);
+      }
     });
     this.deps.emit({ type: "graph.changed" });
     this.deps.emit({ type: "chats.changed" });
     this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
+  }
+
+  /**
+   * Ideas were deleted from the map (`touched`: chats whose waiting card went with them). Every open goal checks its
+   * step: a card or a claim being taught that left the path (say, its only link to the target was deleted) goes, and
+   * the step moves on. A practice session whose problem went gets the next one.
+   */
+  ideasDeleted(touched: readonly string[]): void {
+    for (const chat of this.repo.listChats()) {
+      if (this.rt(chat.id).running || this.queued(chat.id) > 0) continue;
+      if (chat.kind === "practice") {
+        // Only today's session on those ideas carries on; older ones just lost the dead card, quietly (no tutor
+        // turn, no notice, and they keep their place in the sidebar).
+        if (this.practiceEnded(chat.id)) {
+          this.repo.retireFailedJobs(chat.id, "practice");
+          continue;
+        }
+        const focus = this.repo.chat(chat.id)?.focus ?? null;
+        const midnight = new Date();
+        midnight.setHours(0, 0, 0, 0);
+        if (this.repo.practiceChatSince(midnight.toISOString(), focus)?.id !== chat.id) continue;
+        if (touched.includes(chat.id) && !this.openCard(chat.id) && this.practiceClaims(chat.id).length > 0) this.enqueue(chat.id, { type: "next" });
+        continue;
+      }
+      const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
+      if (!goal || (goal.stage !== "measure" && goal.stage !== "teach")) continue;
+      let moved = touched.includes(chat.id);
+      const open = this.repo.openCard(chat.id);
+      if (open && this.isStaleCard(chat.id, open)) {
+        this.repo.removeCard(chat.id, open.id);
+        moved = true;
+      }
+      const current = goal.currentClaimId;
+      if (goal.stage === "teach" && current && !this.isProbeStep(goal.id, current, null)) {
+        const { states, edges } = this.goalState(goal.id, null);
+        if (!planOrder(states, edges).includes(current)) {
+          this.repo.updateGoal(goal.id, { currentClaimId: null });
+          moved = true;
+        }
+      }
+      if (moved && !this.openCard(chat.id)) this.enqueue(chat.id, { type: "continue" });
+    }
   }
 
   /**
@@ -436,6 +513,8 @@ export class Engine {
   claimRetired(chatId: string, claimId: string): void {
     const open = this.repo.openCard(chatId);
     const goalId = this.repo.chat(chatId)?.goalId;
+    // A target set aside or marked known has no check due any more.
+    if (goalId && this.repo.goal(goalId)?.checkDue === claimId) this.repo.updateGoal(goalId, { checkDue: null });
     const current = goalId ? this.repo.goal(goalId)?.currentClaimId : null;
     // Marking an idea known or setting it aside can take others off the path too (its premises, or everything
     // if it was the last target): whatever is being taught now must still be on the path.
@@ -507,6 +586,8 @@ export class Engine {
   }
 
   nextProblem(chatId: string): void {
+    // Its ideas were deleted: there's no next problem to ask for.
+    if (this.practiceEnded(chatId)) return;
     this.repo.insertMessage(chatId, "user", [{ type: "text", text: "Next problem." }]);
     this.deps.emit({ type: "chat.changed", chatId });
     this.enqueue(chatId, { type: "next" });
@@ -701,16 +782,25 @@ export class Engine {
       return "practice";
     }
     const stage = this.stageOf(chat);
+    const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
     switch (stage) {
-      case "draft":
-        return input.type === "start" || input.type === "message" || input.type === "continue" ? "draft" : null;
+      case "draft": {
+        // (a) Not mapped yet: the subject is written down first. (b) Areas waiting to be picked: a message goes to the
+        // scope step (it may pick, re-map or just ask). (c) Picked: the plan is built; a message meanwhile is a side
+        // question.
+        if (!goal?.scope) return input.type === "start" || input.type === "message" || input.type === "continue" ? "scope" : null;
+        if (!goal.scope.confirmedAt) return input.type === "message" ? "scope" : null;
+        if (input.type === "message") return "chat";
+        return input.type === "build" || input.type === "continue" ? "draft" : null;
+      }
       case "measure":
         return input.type === "message" ? "chat" : "measure";
       case "teach":
         return input.type === "message" ? "chat" : "teach";
       case "plan":
-      case "done":
         return input.type === "message" ? "chat" : null;
+      case "done":
+        return input.type === "message" ? "chat" : input.type === "map" ? "scope" : null;
       default:
         return null;
     }
@@ -723,6 +813,9 @@ export class Engine {
     const skip = () => this.repo.updateJob(jobId, { status: "done" });
     const kind = this.jobKindFor(chat, input);
     if (!kind) return skip();
+    // A step for a scope that has since changed (re-mapped, or reopened to pick again) is moot.
+    if ((input.type === "build" || input.type === "map") && chat.goalId && this.repo.goal(chat.goalId)?.scopeRevision !== input.revision) return skip();
+    if (input.type === "map" && chat.goalId && this.repo.goal(chat.goalId)?.scope) return skip();
 
     let answered: Card | null = null;
     if (input.type === "answer") {
@@ -776,12 +869,25 @@ export class Engine {
       touchedClaims: new Map(),
       messageId: null,
       parts: [],
+      pendingScope: null,
+      pendingConfirm: null,
+      // A scope turn's text shows only if it called no tool (an answer or a question); a draft's notes before the tree never.
+      holdText: kind === "scope" || kind === "draft",
+      heldText: [],
+      checkStep: false,
+      next: null,
     };
 
     if (kind === "teach" && chat.goalId) {
       const step = this.currentTeachStep(chat.goalId, answered);
       ctx.currentClaimId = step?.claimId ?? null;
       ctx.stepKind = step?.kind ?? "teach";
+      // A target taught in the step before: this step only asks its check (its text is dropped).
+      const due = this.repo.goal(chat.goalId)?.checkDue ?? null;
+      if (!answered && due && due === ctx.currentClaimId && ctx.stepKind === "teach") {
+        ctx.checkStep = true;
+        ctx.holdText = true;
+      }
     }
 
     let failure: { class: FailureClass; message: string } | null = null;
@@ -804,6 +910,10 @@ export class Engine {
       }
     } catch (error) {
       failure = { class: "unknown", message: error instanceof Error ? error.message : String(error) };
+    }
+    // A scope turn that wrote no map and picked nothing answered the learner (or asked them something): show it.
+    if (!failure && kind === "scope" && !ctx.pendingScope && !ctx.pendingConfirm) {
+      for (const text of ctx.heldText) this.appendPart(ctx, { type: "text", text });
     }
 
     const running = rt.running;
@@ -849,6 +959,7 @@ export class Engine {
           () => this.checkBeforeCommit(ctx),
         );
         if (ctx.continueAfter) this.enqueue(chatId, { type: "continue" });
+        if (ctx.next) this.enqueue(chatId, ctx.next);
       } catch (error) {
         const message = error instanceof Error ? error.message : `Couldn't save this step: ${String(error)}`;
         discard("failed", message, { type: "notice", tone: "warning", text: message });
@@ -864,6 +975,17 @@ export class Engine {
    * without asking the agent for a job it can't complete.
    */
   private finishIfNoWork(chat: Chat, kind: JobKind): boolean {
+    // A practice session with nothing to ask gets no tutor turn: its ideas were deleted (the chat says so), or none
+    // is practicable right now (say, an "I know this" was undone).
+    if (kind === "practice" && this.practiceEnded(chat.id)) {
+      this.repo.retireFailedJobs(chat.id, "practice");
+      return true;
+    }
+    if (kind === "practice" && this.practiceClaims(chat.id).length === 0) {
+      const text = "Nothing here to practice right now: an idea comes to Practice once you've learned it.";
+      if (!this.repo.messages(chat.id).some((m) => m.parts.some((p) => p.type === "notice" && p.text === text))) this.notice(chat.id, "info", text);
+      return true;
+    }
     if (!chat.goalId || (kind !== "measure" && kind !== "teach")) return false;
     const { states, edges } = this.goalState(chat.goalId, null);
     if (kind === "measure" && this.plan(chat.goalId, null).done) {
@@ -879,6 +1001,15 @@ export class Engine {
       return true;
     }
     return false;
+  }
+
+  /**
+   * A practice session limited to ideas that have all been deleted from the map: it's over. The chat shows that from
+   * this flag (no message, so an old session keeps its place in the sidebar); there's no next problem and no Retry.
+   */
+  practiceEnded(chatId: string): boolean {
+    const chat = this.repo.chat(chatId);
+    return chat?.kind === "practice" && !!chat.focus && chat.focus.length > 0 && chat.focus.every((id) => !this.repo.claim(id));
   }
 
   private notice(chatId: string, tone: "info" | "progress" | "warning", text: string, action?: "show-plan"): void {
@@ -905,8 +1036,10 @@ export class Engine {
       if (stage === "draft" || stage === "measure" || stage === "teach") return ["core", stage];
       return ["core"];
     }
-    // Drafting ends by asking the first "Where you are" question, so it follows Measure's rules too.
+    // Drafting ends by asking the first "Where you are" question, so it follows Measure's rules too. Mapping the
+    // subject is the first part of drafting.
     if (kind === "draft") return ["core", "draft", "measure"];
+    if (kind === "scope") return ["core", "draft"];
     return ["core", kind as PromptId];
   }
 
@@ -915,25 +1048,27 @@ export class Engine {
     const answeredNeedsGrade = ctx.answered && ctx.answered.kind !== "predict" && ctx.kind !== "practice";
     if (answeredNeedsGrade && !ctx.called.has("grade")) missing.push("grade");
     switch (ctx.kind) {
-      case "draft": {
-        // Asking the first measure question in the same turn saves a turn, but isn't required: without it, Measure
-        // picks up after the commit (a follow-up could fail the job and lose a good draft).
-        if (ctx.draftSubmitted) break;
-        // A clarifying question in plain text is allowed instead of the tree.
-        const lastText = ctx.parts.toReversed().find((p) => p.type === "text");
-        if (!(lastText?.type === "text" && lastText.text.trim().endsWith("?"))) missing.push("add_draft_tree");
+      case "scope":
+        // Mapping a finished goal can't stop at a question; otherwise an answer (no tool) is a fine end.
+        if (this.repo.goal(ctx.goalId ?? "")?.stage === "done" && !ctx.pendingScope) missing.push("set_scope");
         break;
-      }
+      case "draft":
+        // Asking the first measure question in the same turn saves a turn, but isn't required: without it, Measure
+        // picks up after the commit (a follow-up could fail the job and lose a good draft). The areas were picked,
+        // so this step can't end on a question.
+        if (!ctx.draftSubmitted) missing.push("add_draft_tree");
+        break;
       case "measure":
         if (!ctx.measureComplete && !ctx.askedCard) missing.push("ask");
         break;
       case "teach":
         if (ctx.requirePropose && !ctx.called.has("propose_premise")) missing.push("propose_premise");
         // After a prediction the turn ends on a check, unless the step moved on (its claim was retired meanwhile).
-        if (ctx.answered?.kind === "predict" && ctx.askedCard && ctx.askedKind !== "check" && !ctx.goalReached && ctx.currentClaimId === ctx.answered.claimIds[0]) {
+        if (ctx.answered?.kind === "predict" && ctx.askedCard && ctx.askedKind !== "check" && !ctx.goalReached && ctx.currentClaimId === ctx.answered.claimIds[0] && !this.isTarget(ctx.goalId!, ctx.currentClaimId)) {
           missing.push("ask (a check)");
         }
-        if (!ctx.goalReached && !ctx.askedCard) missing.push("ask");
+        // A target is taught in one step and checked in the next: its lesson may end with no card.
+        if (!ctx.goalReached && !ctx.askedCard && !this.targetLessonDone(ctx)) missing.push("ask");
         break;
       case "practice":
         if (!ctx.answered && !ctx.askedCard) missing.push("ask");
@@ -1019,7 +1154,10 @@ export class Engine {
       ctx.deltaTimer = null;
       signal.removeEventListener("abort", onParentAbort);
       const superseded = this.runtimes.get(chatId)?.running?.superseded === true;
-      if (streaming.trim() && !ctx.askedCard && !superseded && this.repo.chat(chatId)) this.appendPart(ctx, { type: "text", text: streaming });
+      if (streaming.trim() && !ctx.askedCard && !superseded && this.repo.chat(chatId)) {
+        if (ctx.holdText) ctx.heldText.push(streaming);
+        else this.appendPart(ctx, { type: "text", text: streaming });
+      }
     }
   }
 
@@ -1035,8 +1173,12 @@ export class Engine {
         return null;
       case "text-delta": {
         s.setRetrying(false);
-        // A card is the last thing in a turn; text after it is dropped.
+        // A card is the last thing in a turn; text after it is dropped. Held text isn't streamed.
         if (ctx.askedCard) return null;
+        if (ctx.holdText) {
+          s.setStreaming(s.getStreaming() + event.text);
+          return null;
+        }
         const next = s.getStreaming() + event.text;
         s.setStreaming(next);
         const messageId = this.ensureMessage(ctx);
@@ -1058,7 +1200,9 @@ export class Engine {
         if (ctx.deltaTimer) clearTimeout(ctx.deltaTimer);
         ctx.deltaTimer = null;
         ctx.lastDeltaAt = 0;
-        if (!ctx.askedCard) this.appendPart(ctx, { type: "text", text: event.text });
+        if (ctx.askedCard) return null;
+        if (ctx.holdText) ctx.heldText.push(event.text);
+        else this.appendPart(ctx, { type: "text", text: event.text });
         return null;
       case "tool-call":
       case "heartbeat":
@@ -1297,8 +1441,19 @@ export class Engine {
     const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
     const answered = this.toAnswered(ctx.answered);
     switch (ctx.kind) {
-      case "draft":
-        return draftJob({ goal: goal!.title, learnerMessage: input.type === "message" ? input.text : null });
+      case "scope":
+        return scopeJob({
+          goal: goal!.title,
+          scope: goal!.scope,
+          reached: goal!.scope ? this.reachedInLine(goal!) : [],
+          message: input.type === "message" ? input.text : null,
+          finished: input.type === "map",
+        });
+      case "draft": {
+        const scope = goal!.scope;
+        const areas = scope ? scope.areas.filter((a) => scope.chosen.includes(a.id)) : [];
+        return draftJob({ goal: goal!.title, learnerMessage: input.type === "message" ? input.text : null, subject: scope?.subject, areas });
+      }
       case "measure": {
         const { lines } = this.goalState(goal!.id, null);
         const skippedLast = input.type === "next";
@@ -1311,7 +1466,8 @@ export class Engine {
         const current = lines.get(currentId)!;
         const premises = (current.premiseIds ?? []).map((id) => lines.get(id)!).filter(Boolean);
         const attempt = this.repo.checkAttempts(goal!.id, currentId) + 1;
-        return teachJob({ goal: goal!.title, current, premises, attempt, answered, note: null, mode: ctx.stepKind });
+        const target = this.isTarget(goal!.id, currentId);
+        return teachJob({ goal: goal!.title, current, premises, attempt, answered, note: null, mode: ctx.checkStep ? "check" : ctx.stepKind, target });
       }
       case "practice": {
         const pools = this.practicePools(chat.id);
@@ -1360,6 +1516,10 @@ export class Engine {
         return this.toolSearch(ctx, input as ToolInput<"search_claims">);
       case "get_claim":
         return this.toolGetClaim(ctx, input as ToolInput<"get_claim">);
+      case "set_scope":
+        return this.toolSetScope(ctx, input as ToolInput<"set_scope">);
+      case "confirm_scope":
+        return this.toolConfirmScope(ctx, input as ToolInput<"confirm_scope">);
       case "add_draft_tree":
         return transaction(this.repo.db, () => this.toolDraft(ctx, input as ToolInput<"add_draft_tree">));
       case "ask":
@@ -1436,7 +1596,19 @@ export class Engine {
         seenStatements.set(n, c.key);
       }
     }
-    for (const t of input.targets) if (!keys.has(t)) throw new ToolError(`Target "${t}" isn't one of the claim keys.`);
+    // Targets, each with the chosen area it covers and the skill it promises.
+    const scope = this.repo.goal(goalId)?.scope ?? null;
+    const chosen = scope?.confirmedAt ? scope.chosen : [];
+    const targetSpecs = input.targets.map((t) => (typeof t === "string" ? { key: t, area: chosen.length === 1 ? chosen[0]! : null, canDo: null } : t));
+    for (const t of targetSpecs) if (!keys.has(t.key)) throw new ToolError(`Target "${t.key}" isn't one of the claim keys.`);
+    if (chosen.length > 0) {
+      for (const t of targetSpecs) {
+        if (!t.area) throw new ToolError(`Give target "${t.key}" its area (one of: ${chosen.join(", ")}) and canDo.`);
+        if (!chosen.includes(t.area)) throw new ToolError(`Target "${t.key}" names area "${t.area}", which wasn't picked. Picked: ${chosen.join(", ")}.`);
+      }
+      const uncovered = chosen.filter((a) => !targetSpecs.some((t) => t.area === a));
+      if (uncovered.length > 0) throw new ToolError(`No target covers these picked areas: ${uncovered.join(", ")}. Give each one a target.`);
+    }
     for (const e of input.edges) {
       if (!keys.has(e.premise)) throw new ToolError(`Edge premise "${e.premise}" isn't one of the claim keys.`);
       if (!keys.has(e.claim)) throw new ToolError(`Edge claim "${e.claim}" isn't one of the claim keys.`);
@@ -1468,7 +1640,8 @@ export class Engine {
       if (this.repo.insertEdge(idByKey.get(e.premise)!, idByKey.get(e.claim)!, ctx.jobId, null, allEdges)) linked++;
     }
     const ids = [...new Set(idByKey.values())];
-    const targets = input.targets.map((t) => idByKey.get(t)!);
+    const targets = targetSpecs.map((t) => idByKey.get(t.key)!);
+    if (new Set(targets).size !== targets.length) throw new ToolError("Two targets are the same claim. Give each area its own target.");
     const depths = depthsFromTargets(targets, ids, allEdges);
     const unreachable = input.claims.filter((c) => !depths.has(idByKey.get(c.key)!)).map((c) => c.key);
     if (unreachable.length > 0) throw new ToolError(`These claims aren't connected under any target: ${unreachable.join(", ")}. Link them or leave them out.`);
@@ -1477,7 +1650,11 @@ export class Engine {
     for (const id of ids) {
       this.repo.addGoalClaim(goalId, id, targets.includes(id) ? "target" : "draft", depths.get(id) ?? 0, ctx.jobId);
     }
+    for (const t of targetSpecs) this.repo.setTargetSkill(goalId, idByKey.get(t.key)!, t.area, t.canDo);
     ctx.draftSubmitted = true;
+    // Notes written before the tree (retries, tool errors) never reach the learner; what follows does.
+    ctx.heldText = [];
+    ctx.holdText = false;
     const { lines } = this.goalState(goalId, ctx.jobId);
     const saved = `Draft saved: ${ids.length} claims (${reused} reused), ${linked} links.`;
     if (this.plan(goalId, ctx.jobId).done) {
@@ -1534,7 +1711,14 @@ export class Engine {
         );
       }
     }
-    if (input.kind === "check" && ctx.textSinceGrade < 40) {
+    // A goal's target: taught in one step, checked in its own next step (so the check can't mirror the lesson).
+    if (ctx.checkStep && input.kind !== "check") {
+      throw new ToolError(`This step only asks the target's check: kind "check" on ["${ctx.currentClaimId}"], no choices.`);
+    }
+    if (ctx.kind === "teach" && !ctx.checkStep && input.kind === "check" && ctx.goalId && ctx.currentClaimId && this.isTarget(ctx.goalId, ctx.currentClaimId)) {
+      throw new ToolError("This is one of the goal's targets: end your turn after teaching (or repairing) it, with no card. Lati asks its check next, in its own step.");
+    }
+    if (input.kind === "check" && ctx.textSinceGrade < 40 && !ctx.checkStep) {
       throw new ToolError("Teach before you check: write the explanation (or the repair) for the learner first, then ask the check.");
     }
     if (input.kind === "problem" && this.openCard(ctx.chat.id)) throw new ToolError("A problem is still open. Grade it before posing another.");
@@ -1589,7 +1773,8 @@ export class Engine {
       kind: input.kind,
       claimIds: input.claimIds,
       question: input.question,
-      choices: input.choices ?? null,
+      // Shuffled here: a model tends to put the right choice first.
+      choices: input.choices ? shuffle(input.choices) : null,
       answer: null,
       verdict: null,
       feedback: null,
@@ -1721,7 +1906,9 @@ export class Engine {
       case "advance":
         return this.nextClaimInstruction(ctx, "Held.");
       case "recheck":
-        return `Not held yet (check ${decision.attempt - 1} of ${MAX_RECHECKS + 1} before Lati asks for a missing premise). Repair what their reasoning shows, then ask a new check in a different form.`;
+        return `Not held yet (check ${decision.attempt - 1} of ${MAX_RECHECKS + 1} before Lati asks for a missing premise). Repair what their reasoning shows, then ${
+          this.isTarget(goalId, currentId) ? "end your turn with no card: Lati asks a new check next, in its own step." : "ask a new check in a different form."
+        }`;
       case "propose_premise":
         ctx.requirePropose = true;
         return "Still not held after repairs. Call propose_premise with the missing idea underneath that best explains the difficulty.";
@@ -1748,7 +1935,9 @@ export class Engine {
     ctx.textSinceGrade = 0;
     return next.kind === "probe"
       ? `${lead} Next, probe this claim in writing before any teaching: one fresh case that needs it (ask, kind "probe", no choices, with a modelSolution).\n${formatClaims([lines.get(next.claimId)!])}`
-      : `${lead} Next claim:\n${formatClaims([lines.get(next.claimId)!])}\nStart teaching it.`;
+      : `${lead} Next claim:\n${formatClaims([lines.get(next.claimId)!])}\nStart teaching it.${
+          this.isTarget(goalId, next.claimId) ? " It's one of the goal's targets: teach it, then end your turn with no card; Lati asks its check next, in its own step." : ""
+        }`;
   }
 
   private toolPropose(ctx: JobCtx, input: ToolInput<"propose_premise">): string {
@@ -1779,6 +1968,147 @@ export class Engine {
     return `Added. Teach it now, then Lati returns to the original claim:\n${formatClaims([{ id: claim.id, name: claim.name, statement: claim.statement, status: "unknown" }])}`;
   }
 
+  // ─── Scope: the subject's areas, and the slice the learner picks ──────
+
+  private toolSetScope(ctx: JobCtx, input: ToolInput<"set_scope">): string {
+    const goal = this.repo.goal(ctx.goalId!)!;
+    if (ctx.pendingConfirm) throw new ToolError("You already confirmed the learner's pick this turn. End your turn.");
+    const ids = input.areas.map((a) => a.id);
+    if (new Set(ids).size !== ids.length) throw new ToolError("Each area needs its own id.");
+    const suggested = [...new Set(input.suggested)];
+    const unknown = suggested.filter((id) => !ids.includes(id));
+    if (unknown.length > 0) throw new ToolError(`Suggested ids aren't areas: ${unknown.join(", ")}.`);
+    const finished = goal.stage === "done";
+    ctx.pendingScope = { subject: input.subject, areas: input.areas, suggested: finished ? [] : suggested };
+    return finished ? "Saved. End your turn." : "Saved. Lati shows the learner the areas to pick from. End your turn; write nothing more.";
+  }
+
+  private toolConfirmScope(ctx: JobCtx, input: ToolInput<"confirm_scope">): string {
+    const goal = this.repo.goal(ctx.goalId!)!;
+    if (ctx.pendingScope) throw new ToolError("You just wrote a new map: let the learner pick from it first.");
+    if (!goal.scope || goal.scope.confirmedAt || goal.stage !== "draft") throw new ToolError("There's nothing to confirm now.");
+    const ids = [...new Set(input.areaIds)];
+    const bad = ids.filter((id) => !goal.scope!.areas.some((a) => a.id === id));
+    if (bad.length > 0) throw new ToolError(`These aren't area ids: ${bad.join(", ")}.`);
+    ctx.pendingConfirm = ids;
+    return "Confirmed: Lati builds the plan for these next. End your turn; write nothing more.";
+  }
+
+  /** A scope turn's map or pick, saved with the job (an aborted turn changes nothing). */
+  private commitScope(ctx: JobCtx, goal: Goal): void {
+    if (ctx.pendingScope) {
+      const map = ctx.pendingScope;
+      const revision = goal.scopeRevision + 1;
+      const finished = goal.stage === "done";
+      // A re-map that changes the subject or drops one of its areas is a different subject: it leaves its line.
+      const sameSubject = !goal.scope || (goal.scope.subject === map.subject && goal.scope.areas.every((a) => map.areas.some((b) => b.id === a.id)));
+      this.repo.updateGoal(goal.id, {
+        scope: { ...map, chosen: [], confirmedAt: finished ? nowIso() : null },
+        scopeRevision: revision,
+        ...(sameSubject ? {} : { lineId: null }),
+      });
+      if (finished) return;
+      // One area, suggested: nothing to choose, so it's confirmed now, with no card.
+      if (map.areas.length === 1 && map.suggested.includes(map.areas[0]!.id)) {
+        ctx.next = this.confirmScopeCore(goal.id, revision, [map.areas[0]!.id], true);
+        return;
+      }
+      this.repo.insertMessage(ctx.chat.id, "tutor", [{ type: "scope", revision, subject: map.subject, areas: map.areas, suggested: map.suggested }]);
+    } else if (ctx.pendingConfirm) {
+      ctx.next = this.confirmScopeCore(goal.id, goal.scopeRevision, ctx.pendingConfirm, true);
+    }
+  }
+
+  /**
+   * Picks the slice: refuses a pick for a goal already building (or past drafting), a stale card, a busy chat (unless
+   * the pick comes from the scope step itself) or a bad set of areas; a repeat of the same pick is fine. Returns the
+   * build step to queue (none for a repeat).
+   */
+  private confirmScopeCore(goalId: string, revision: number, areaIds: readonly string[], fromJob: boolean): JobInput | null {
+    const goal = this.repo.goal(goalId);
+    const scope = goal?.scope;
+    if (!goal || !scope) throw new Error("This goal has no areas to pick from.");
+    const ids = [...new Set(areaIds)];
+    const same = scope.chosen.length === ids.length && ids.every((id) => scope.chosen.includes(id));
+    if (scope.confirmedAt && revision === goal.scopeRevision && same) return null;
+    if (scope.confirmedAt || goal.stage !== "draft") throw new Error("Already building your plan.");
+    if (revision !== goal.scopeRevision) throw new Error("The areas changed; pick again.");
+    const rt = this.runtimes.get(goal.chatId);
+    if (!fromJob && (rt?.running || (rt?.queue.length ?? 0) > 0)) throw new Error("Wait for the tutor to finish, then pick.");
+    if (ids.length < 1 || ids.length > 3 || ids.length !== areaIds.length || ids.some((id) => !scope.areas.some((a) => a.id === id))) {
+      throw new Error("Pick one to three of the areas.");
+    }
+    this.repo.updateGoal(goalId, { scope: { ...scope, chosen: ids, confirmedAt: nowIso() } });
+    this.repo.retireFailedJobs(goal.chatId, "scope");
+    return { type: "build", revision };
+  }
+
+  /** The learner picked areas on the card. */
+  confirmScope(goalId: string, revision: number, areaIds: readonly string[]): void {
+    const goal = this.repo.goal(goalId);
+    if (!goal) throw new Error("Goal not found.");
+    transaction(this.repo.db, () => {
+      const next = this.confirmScopeCore(goalId, revision, areaIds, false);
+      if (!next) return;
+      const names = goal.scope!.areas.filter((a) => areaIds.includes(a.id)).map((a) => a.name);
+      this.repo.insertMessage(goal.chatId, "user", [{ type: "text", text: `This goal: ${names.join(", ")}.` }]);
+      this.enqueue(goal.chatId, next);
+    });
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
+  }
+
+  /** Areas reached by the other finished goals in this goal's line. */
+  private reachedInLine(goal: Goal): string[] {
+    return [...lineReached(this.repo, goal).keys()];
+  }
+
+  /** A finished goal's next area, as a new goal in the same line, waiting on its area card (no mapping step). */
+  nextInLine(goalId: string, areaId: string): string {
+    const src = this.repo.goal(goalId);
+    if (!src?.scope) throw new Error("This goal has no areas.");
+    const area = src.scope.areas.find((a) => a.id === areaId);
+    if (!area) throw new Error("That area isn't part of this subject.");
+    const { subject } = src.scope;
+    const chat = transaction(this.repo.db, () => {
+      const created = this.repo.insertChat("goal", `${subject}: ${area.name}`.slice(0, 200));
+      const text = `${subject}: ${area.name} — ${area.line}`;
+      const goal = this.repo.insertGoal(created.id, text);
+      this.repo.setChatGoal(created.id, goal.id);
+      const areas = src.scope!.areas.map(({ aim: _aim, ...a }) => a);
+      this.repo.updateGoal(goal.id, { scope: { subject, areas, suggested: [areaId], chosen: [], confirmedAt: null }, scopeRevision: 1, lineId: src.lineId ?? src.id });
+      this.repo.insertMessage(created.id, "user", [{ type: "text", text }]);
+      this.repo.insertMessage(created.id, "tutor", [{ type: "scope", revision: 1, subject, areas, suggested: [areaId] }]);
+      return created;
+    });
+    this.deps.emit({ type: "chats.changed" });
+    return chat.id;
+  }
+
+  /** A finished goal from before areas: write its subject down, so the done card can show the rest of it. */
+  mapSubject(goalId: string): void {
+    const goal = this.repo.goal(goalId);
+    if (!goal) throw new Error("Goal not found.");
+    if (goal.stage !== "done" || goal.scope) throw new Error("This goal's subject is already mapped.");
+    const rt = this.runtimes.get(goal.chatId);
+    if (rt?.running || (rt?.queue.length ?? 0) > 0) throw new Error("Wait for the tutor to finish.");
+    this.enqueue(goal.chatId, { type: "map", revision: goal.scopeRevision });
+  }
+
+  /** A goal's target whose lesson this step wrote (no card): its check comes next, in its own step. */
+  private targetLessonDone(ctx: JobCtx): boolean {
+    return (
+      ctx.kind === "teach" &&
+      !ctx.checkStep &&
+      ctx.stepKind === "teach" &&
+      !!ctx.goalId &&
+      !!ctx.currentClaimId &&
+      !ctx.requirePropose &&
+      ctx.textSinceGrade >= 40 &&
+      this.isTarget(ctx.goalId, ctx.currentClaimId)
+    );
+  }
+
   // ─── After commit ──────────────────────────────────────────────────────
 
   private afterCommit(ctx: JobCtx): void {
@@ -1804,6 +2134,15 @@ export class Engine {
 
     if (!ctx.goalId) return;
     const goal = this.repo.goal(ctx.goalId)!;
+    if (ctx.kind === "scope") {
+      this.commitScope(ctx, goal);
+      return;
+    }
+    if (ctx.kind === "teach" && ctx.currentClaimId && this.isTarget(goal.id, ctx.currentClaimId)) {
+      // Its check was asked: nothing due any more. Its lesson ended with no card: the check comes next, on its own.
+      if (ctx.askedKind === "check") this.repo.updateGoal(goal.id, { checkDue: null });
+      else if (this.targetLessonDone(ctx) && !this.openCard(ctx.chat.id)) this.repo.updateGoal(goal.id, { checkDue: ctx.currentClaimId });
+    }
     if (ctx.kind === "draft" && ctx.draftSubmitted) {
       this.repo.updateGoal(goal.id, { stage: "measure" });
       // Nothing to ask (say every part is known already, and no target probe is due): straight to the plan.
@@ -1832,3 +2171,13 @@ export class Engine {
 }
 
 export class ToolError extends Error {}
+
+/** A copy in random order (Fisher–Yates). */
+function shuffle<T>(items: readonly T[]): T[] {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out;
+}

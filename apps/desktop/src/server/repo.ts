@@ -12,6 +12,7 @@ import {
   type EvidenceType,
   type Goal,
   type GoalClaimRole,
+  type GoalScope,
   type JobKind,
   type JobStatus,
   type Message,
@@ -32,6 +33,8 @@ const str = (v: unknown): string => v as string;
 export const UNTITLED_SESSION = "LearnHarness session";
 export const UNTITLED_NOTES = "Imported notes";
 const UNTITLED_SESSIONS = new Set([UNTITLED_SESSION, UNTITLED_NOTES]);
+/** An imported session's topic key: sessions with the same title are one topic; untitled ones stay apart. */
+const sessionKey = (r: Row) => (UNTITLED_SESSIONS.has(str(r.label)) ? `s:${str(r.label)}#${str(r.ref)}` : `s:${str(r.label)}`);
 const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 
 function toClaim(r: Row): Claim {
@@ -72,6 +75,10 @@ function toGoal(r: Row): Goal {
     endDate: strOrNull(r.end_date),
     noDate: Number(r.no_date ?? 0) === 1,
     measureFrom: strOrNull(r.measure_from),
+    scope: r.scope == null ? null : (JSON.parse(str(r.scope)) as GoalScope),
+    scopeRevision: Number(r.scope_revision ?? 0),
+    lineId: strOrNull(r.line_id),
+    checkDue: strOrNull(r.check_due),
     createdAt: str(r.created_at),
     updatedAt: str(r.updated_at),
   };
@@ -128,6 +135,9 @@ export interface GoalClaimRow {
   depth: number;
   pending: boolean;
   createdAt: string;
+  /** Target rows: the area covered and the skill promised. */
+  area: string | null;
+  canDo: string | null;
 }
 
 export class Repo {
@@ -450,16 +460,15 @@ export class Repo {
     topics: { key: string; name: string; kind: "goal" | "session"; createdAt: string }[];
     memberships: { claimId: string; topicKey: string; at: string }[];
   } {
-    const goals = this.db.prepare("SELECT id, title, created_at FROM goals").all() as Row[];
+    // A goal's topic is named as its chat is (renamed by the learner), not by the request the tutor works from.
+    const goals = this.db.prepare("SELECT g.id, coalesce(c.title, g.title) AS title, g.created_at FROM goals g LEFT JOIN chats c ON c.id = g.chat_id").all() as Row[];
     const goalRows = this.db.prepare("SELECT goal_id, claim_id, created_at FROM goal_claims").all() as Row[];
     const sessionRows = this.db
       .prepare("SELECT claim_id, ref, label, created_at FROM claim_sources WHERE kind IN ('lh_session', 'lh_notes')")
       .all() as Row[];
-    // Sessions with the same title are one topic. Untitled ones (the importer's fallback labels) stay apart.
-    const keyOf = (r: Row) => (UNTITLED_SESSIONS.has(str(r.label)) ? `s:${str(r.label)}#${str(r.ref)}` : `s:${str(r.label)}`);
     const sessions = new Map<string, { name: string; at: string }>();
     for (const r of sessionRows) {
-      const k = keyOf(r);
+      const k = sessionKey(r);
       const cur = sessions.get(k);
       if (!cur || str(r.created_at) < cur.at) sessions.set(k, { name: str(r.label), at: str(r.created_at) });
     }
@@ -470,9 +479,21 @@ export class Repo {
       ],
       memberships: [
         ...goalRows.map((r) => ({ claimId: str(r.claim_id), topicKey: `g:${str(r.goal_id)}`, at: str(r.created_at) })),
-        ...sessionRows.map((r) => ({ claimId: str(r.claim_id), topicKey: keyOf(r), at: str(r.created_at) })),
+        ...sessionRows.map((r) => ({ claimId: str(r.claim_id), topicKey: sessionKey(r), at: str(r.created_at) })),
       ],
     };
+  }
+
+  /** A kept idea leaves a deleted imported topic: its source rows for that session go, so it moves to its other topic. */
+  detachSession(claimId: string, topicKey: string): void {
+    const rows = this.db.prepare("SELECT id, ref, label FROM claim_sources WHERE claim_id = ? AND kind IN ('lh_session', 'lh_notes')").all(claimId) as Row[];
+    const del = this.db.prepare("DELETE FROM claim_sources WHERE id = ?");
+    for (const r of rows) if (sessionKey(r) === topicKey) del.run(str(r.id));
+  }
+
+  /** The goals of one line (made from one another), oldest first. */
+  goalsInLine(lineId: string): Goal[] {
+    return (this.db.prepare("SELECT * FROM goals WHERE coalesce(line_id, id) = ? ORDER BY created_at").all(lineId) as Row[]).map(toGoal);
   }
 
   goalIds(): string[] {
@@ -622,19 +643,23 @@ export class Repo {
     });
   }
 
-  updateGoal(id: string, patch: Partial<Pick<Goal, "stage" | "currentClaimId" | "startDate" | "endDate" | "title">>): void {
+  updateGoal(id: string, patch: Partial<Pick<Goal, "stage" | "currentClaimId" | "startDate" | "endDate" | "title" | "scope" | "scopeRevision" | "lineId" | "checkDue">>): void {
     const cols: string[] = [];
-    const vals: (string | null)[] = [];
+    const vals: (string | number | null)[] = [];
     const map: Record<string, string> = {
       stage: "stage",
       currentClaimId: "current_claim_id",
       startDate: "start_date",
       endDate: "end_date",
       title: "title",
+      scope: "scope",
+      scopeRevision: "scope_revision",
+      lineId: "line_id",
+      checkDue: "check_due",
     };
     for (const [k, v] of Object.entries(patch)) {
       cols.push(`${map[k]} = ?`);
-      vals.push((v as string | null) ?? null);
+      vals.push(k === "scope" ? (v == null ? null : JSON.stringify(v)) : ((v as string | number | null) ?? null));
     }
     if (cols.length === 0) return;
     this.db.prepare(`UPDATE goals SET ${cols.join(", ")}, updated_at = ? WHERE id = ?`).run(...vals, nowIso(), id);
@@ -650,7 +675,14 @@ export class Repo {
       depth: Number(r.depth),
       pending: r.job_id !== null,
       createdAt: str(r.created_at),
+      area: strOrNull(r.area),
+      canDo: strOrNull(r.can_do),
     }));
+  }
+
+  /** A target's area and the skill it promises. */
+  setTargetSkill(goalId: string, claimId: string, area: string | null, canDo: string | null): void {
+    this.db.prepare("UPDATE goal_claims SET area = ?, can_do = ? WHERE goal_id = ? AND claim_id = ?").run(area, canDo, goalId, claimId);
   }
 
   addGoalClaim(goalId: string, claimId: string, role: GoalClaimRole, depth: number, jobId: string | null, proposedFor: string | null = null): boolean {
@@ -1118,6 +1150,7 @@ export class LoopError extends Error {
     readonly premiseId: string,
     readonly claimId: string,
   ) {
-    super(`Linking ${premiseId} → ${claimId} would create a loop: ${claimId} already rests on ${premiseId}.`);
+    // The premise already rests on the claim (directly or through others), so this link would close a circle.
+    super(`Linking ${premiseId} → ${claimId} would create a loop: ${premiseId} already rests on ${claimId}. Leave this link out; keep both ideas.`);
   }
 }

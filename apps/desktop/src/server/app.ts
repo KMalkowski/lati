@@ -17,6 +17,7 @@ import { Engine } from "./engine.ts";
 import { importLearnHarness } from "./import-learnharness.ts";
 import { Prompts } from "./prompts.ts";
 import { Repo } from "./repo.ts";
+import { planDelete, runDelete } from "./graph-delete.ts";
 import { chatView, claimDetail, goalView, graphView, topicClaimIds } from "./views.ts";
 
 export const DEFAULT_SETTINGS: Settings = { tutorModel: "claude-sonnet-5-5", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false };
@@ -127,6 +128,8 @@ export class LatiApp {
   private async dispatch(method: RpcMethod, input: unknown): Promise<unknown> {
     const repo = this.repo;
     const engine = this.engine;
+    // The tutor working, or with work queued, anywhere: a delete in the map waits.
+    const busy = (chatId: string) => Boolean(engine.jobState(chatId)) || engine.queued(chatId) > 0;
     switch (method) {
       case "app.bootstrap":
         return {
@@ -207,14 +210,7 @@ export class LatiApp {
           }
         });
         for (const id of ids) engine.forget(id);
-        // The chats are gone; a tutor folder that won't go is only clutter, and must not make the delete look failed.
-        const sessions = path.resolve(this.dataDir, "sessions");
-        await Promise.all(
-          ids.map(async (id) => {
-            const dir = path.resolve(sessions, id);
-            if (path.dirname(dir) === sessions) await rm(dir, { recursive: true, force: true }).catch((e: unknown) => console.warn(`Couldn't remove ${dir}:`, e));
-          }),
-        );
+        await this.removeSessions(ids);
         this.emit({ type: "chats.changed" });
         this.emit({ type: "graph.changed" });
         return { ok: true };
@@ -266,6 +262,18 @@ export class LatiApp {
         engine.rescope(goalId, text);
         return { ok: true };
       }
+      case "goals.confirmScope": {
+        const { goalId, revision, areaIds } = input as RpcInput<"goals.confirmScope">;
+        engine.confirmScope(goalId, revision, areaIds);
+        return { ok: true };
+      }
+      case "goals.nextInLine": {
+        const { goalId, areaId } = input as RpcInput<"goals.nextInLine">;
+        return { chatId: engine.nextInLine(goalId, areaId) };
+      }
+      case "goals.mapSubject":
+        engine.mapSubject((input as RpcInput<"goals.mapSubject">).goalId);
+        return { ok: true };
       case "goals.start": {
         const { goalId, endDate } = input as RpcInput<"goals.start">;
         checkEndDate(endDate);
@@ -276,6 +284,24 @@ export class LatiApp {
         return graphView(repo, (input as RpcInput<"graph.get">).goalId, (input as RpcInput<"graph.get">).claimId ?? null);
       case "graph.claim":
         return claimDetail(repo, (input as RpcInput<"graph.claim">).claimId);
+      case "graph.planDelete":
+        return planDelete(repo, input as RpcInput<"graph.planDelete">, busy).plan;
+      case "graph.delete": {
+        const { token, ...target } = input as RpcInput<"graph.delete">;
+        const work = planDelete(repo, target, busy);
+        if (work.plan.blocked) throw new Error(work.plan.blocked);
+        if (work.plan.token !== token) throw new Error("This changed since you looked. Look again before deleting.");
+        const touched = transaction(repo.db, () => runDelete(repo, work));
+        const gone = work.plan.chats.map((c) => c.id);
+        for (const id of gone) engine.forget(id);
+        // Goals that stay move on at once, before anything is awaited (a message sent meanwhile would skip them).
+        engine.ideasDeleted(touched);
+        await this.removeSessions(gone);
+        this.emit({ type: "chats.changed" });
+        this.emit({ type: "graph.changed" });
+        for (const chat of repo.listChats()) this.emit({ type: "chat.changed", chatId: chat.id });
+        return { ok: true };
+      }
       case "graph.search":
       {
         const { query, limit = 20, exclude = [] } = input as RpcInput<"graph.search">;
@@ -336,6 +362,17 @@ export class LatiApp {
         return { ok: true };
       }
     }
+  }
+
+  /** The deleted chats' tutor folders. One that won't go is only clutter, and must not make the delete look failed. */
+  private async removeSessions(chatIds: readonly string[]): Promise<void> {
+    const sessions = path.resolve(this.dataDir, "sessions");
+    await Promise.all(
+      chatIds.map(async (id) => {
+        const dir = path.resolve(sessions, id);
+        if (path.dirname(dir) === sessions) await rm(dir, { recursive: true, force: true }).catch((e: unknown) => console.warn(`Couldn't remove ${dir}:`, e));
+      }),
+    );
   }
 
   /** Whole graph and history as one JSON file (backup before sync exists). */

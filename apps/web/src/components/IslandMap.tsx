@@ -180,9 +180,16 @@ export interface IslandMapProps {
   insetRight?: number;
   /** Opened from a goal's plan: light that goal's claims and ring its targets. */
   goalLinked?: boolean;
+  /** A right-click on an idea or an island, at that point on screen. */
+  onMenu?: (target: MapMenuTarget, x: number, y: number) => void;
 }
 
-export function IslandMap({ view, focus, selected, query, filter, crossLinks, onFocus, onSelect, onCrossLinks, insetTop = 56, insetRight = 0, goalLinked = false }: IslandMapProps) {
+export type MapMenuTarget = { claimId: string } | { topicId: string };
+
+export function IslandMap({ view, focus, selected, query, filter, crossLinks, onFocus, onSelect, onCrossLinks, insetTop = 56, insetRight = 0, goalLinked = false, onMenu }: IslandMapProps) {
+  const menuRef = useRef(onMenu);
+  menuRef.current = onMenu;
+  const onMenuStable = useCallback((target: MapMenuTarget, x: number, y: number) => menuRef.current?.(target, x, y), []);
   const box = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [cam, setCam] = useState<Camera>({ x: 0, y: 0, k: 1 });
@@ -829,6 +836,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
               topic={topicById.get(i.topicId)!}
               color={color(i.topicId)}
               recede={(focus !== null && focus !== i.topicId) || (focus === null && goalIslands !== null && !goalIslands.has(i.topicId))}
+              onMenu={onMenuStable}
               onOpen={() => {
                 if (wasDrag()) return;
                 if (focus === i.topicId) onBackground();
@@ -852,6 +860,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
             onHover={(id, x, y) => setHover(id ? { id, x, y } : null)}
             onKeyFocus={onKeyFocusStable}
             onPick={onPickStable}
+            onMenu={onMenuStable}
           />
         </g>
         {/* A pill that had to step off its bridge keeps a short leader back to it. */}
@@ -916,6 +925,10 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
             <button
               type="button"
               onClick={() => onFocus(focus === i.topicId ? null : i.topicId)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onMenuStable({ topicId: i.topicId }, e.clientX, e.clientY);
+              }}
               className="group inline-flex max-w-[300px] items-center gap-2 rounded-md bg-canvas/80 px-2 py-0.5 text-[13.5px] font-semibold tracking-tight text-ink backdrop-blur-[2px] hover:bg-raised"
               title={t.subtopics.length ? `Includes ${t.subtopics.join(", ")}` : undefined}
             >
@@ -1124,7 +1137,26 @@ function Legend() {
 
 // ─── SVG layers (memoised: they don't move with the camera) ──────────────
 
-const IslandShape = memo(function IslandShape({ island: i, topic, color, recede, onOpen }: { island: Island; topic: GraphTopicView; color: string; recede: boolean; onOpen: () => void }) {
+const IslandShape = memo(function IslandShape({
+  island: i,
+  topic,
+  color,
+  recede,
+  onOpen,
+  onMenu,
+}: {
+  island: Island;
+  topic: GraphTopicView;
+  color: string;
+  recede: boolean;
+  onOpen: () => void;
+  onMenu: (target: MapMenuTarget, x: number, y: number) => void;
+}) {
+  const menu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onMenu({ topicId: i.topicId }, e.clientX, e.clientY);
+  };
   // Known and current, then due (which Practice will bring back), as shares of the topic.
   const dueKnown = topic.dueKnown;
   const known = topic.claims ? (topic.known - dueKnown) / topic.claims : 0;
@@ -1132,7 +1164,7 @@ const IslandShape = memo(function IslandShape({ island: i, topic, color, recede,
   const Icon = iconFor(topic.name);
   return (
     <g style={{ opacity: recede ? 0.28 : 1, transition: "opacity 300ms" }}>
-      <circle cx={i.x} cy={i.y} r={i.r} fill="url(#island-wash)" className="cursor-pointer" onClick={(e) => (e.stopPropagation(), onOpen())} />
+      <circle cx={i.x} cy={i.y} r={i.r} fill="url(#island-wash)" className="cursor-pointer" onClick={(e) => (e.stopPropagation(), onOpen())} onContextMenu={menu} />
       {i.rings.map((r, d) => (
         <circle key={d} cx={i.x} cy={i.y} r={r} vectorEffect="non-scaling-stroke" style={{ fill: "none", stroke: "var(--color-line-strong)", strokeWidth: 1, strokeDasharray: "2 5" }} className="pointer-events-none" />
       ))}
@@ -1150,7 +1182,7 @@ const IslandShape = memo(function IslandShape({ island: i, topic, color, recede,
         ))}
       </g>
       <circle cx={i.x} cy={i.y} r={i.coreR * 2.2} style={{ fill: `url(#halo-${cssId(topic.id)})`, opacity: 0.5 }} className="pointer-events-none" />
-      <circle cx={i.x} cy={i.y} r={i.coreR} vectorEffect="non-scaling-stroke" style={{ fill: "var(--color-raised)", stroke: color, strokeWidth: 1.5 }} className="cursor-pointer" onClick={(e) => (e.stopPropagation(), onOpen())} />
+      <circle cx={i.x} cy={i.y} r={i.coreR} vectorEffect="non-scaling-stroke" style={{ fill: "var(--color-raised)", stroke: color, strokeWidth: 1.5 }} className="cursor-pointer" onClick={(e) => (e.stopPropagation(), onOpen())} onContextMenu={menu} />
       <Icon x={i.x - 12} y={i.y - 12} width={24} height={24} strokeWidth={1.6} style={{ color }} className="pointer-events-none" />
     </g>
   );
@@ -1288,10 +1320,11 @@ interface NodesProps {
   onHover: (id: string | null, x: number, y: number) => void;
   onKeyFocus: (id: string) => void;
   onPick: (id: string) => void;
+  onMenu: (target: MapMenuTarget, x: number, y: number) => void;
 }
 
 const Nodes = memo(
-  function Nodes({ layout, nodes, color, selected, lit, focus, path, goalLinked, onHover, onKeyFocus, onPick }: NodesProps) {
+  function Nodes({ layout, nodes, color, selected, lit, focus, path, goalLinked, onHover, onKeyFocus, onPick, onMenu }: NodesProps) {
     return (
       <g>
         {[...layout.nodes.values()].map((p) => {
@@ -1319,6 +1352,11 @@ const Nodes = memo(
               onClick={(e) => {
                 e.stopPropagation();
                 onPick(p.id);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onMenu({ claimId: p.id }, e.clientX, e.clientY);
               }}
               onPointerEnter={(e) => {
                 const rect = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect();

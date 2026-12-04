@@ -1,4 +1,4 @@
-import type { Card, CardAnswer, ChatView, Message, MessagePart, ServerEvent } from "@lati/contracts";
+import type { Card, CardAnswer, ChatView, GoalView, Message, MessagePart, ServerEvent } from "@lati/contracts";
 import { useParams } from "@tanstack/react-router";
 import { AlertTriangle, Info, MoreHorizontal, PanelRight, RotateCw, Sparkles } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -8,7 +8,9 @@ import { anchorBelow, Menu, type MenuAnchor } from "../components/Menu.tsx";
 import { Composer } from "../components/Composer.tsx";
 import { burndownStatus } from "../components/Burndown.tsx";
 import { GoalPanel } from "../components/GoalPanel.tsx";
+import { DoneCard } from "../components/DoneCard.tsx";
 import { PlanCard } from "../components/PlanCard.tsx";
+import { ScopeCard } from "../components/ScopeCard.tsx";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { shortDay } from "../lib/dates.ts";
@@ -119,7 +121,9 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
         ? "Answer in the card above, or ask a side question…"
         : goal?.goal.stage === "plan"
           ? "Ask about the plan…"
-          : "Message your tutor…";
+          : goal?.goal.stage === "draft" && goal.goal.scope && !goal.goal.scope.confirmedAt
+            ? "Or say what to change… (\"just typography\", \"add accessibility\")"
+            : "Message your tutor…";
 
   return (
     <div className="relative flex h-full min-h-0">
@@ -133,7 +137,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
               />
             </form>
           ) : (
-            <h1 className="no-drag min-w-0 truncate text-[13.5px] font-medium text-ink" onDoubleClick={rename.start} title="Double-click to rename">
+            <h1 className="no-drag min-w-0 truncate text-[13.5px] font-medium text-ink" onDoubleClick={() => rename.start()} title="Double-click to rename">
               {chat.title}
             </h1>
           )}
@@ -192,17 +196,22 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                 lastCardId={lastCardId}
                 running={Boolean(job)}
                 onAnswer={answer}
-                onNextProblem={() => void rpc("chats.nextProblem", { chatId: chat.id })}
+                onNextProblem={view.ended ? undefined : () => void rpc("chats.nextProblem", { chatId: chat.id })}
                 onShowPlan={() => (goal?.goal.stage === "plan" ? document.querySelector("[data-plan-card]")?.scrollIntoView({ block: "center", behavior: "smooth" }) : setPanelOpen(true))}
                 measureProgress={goal?.measure ? measureLabel(goal.measure) : null}
+                goal={goal}
               />
             ))}
+            {goal?.goal.stage === "done" && goal.outcome && <DoneCard key={goal.goal.id} view={goal} />}
             {goal?.goal.stage === "plan" && (
               <div data-plan-card>
-                <PlanCard key={goal.goal.id} view={goal} onShowPath={showPanel ? undefined : () => setPanelOpen(true)} scope={<ScopeChange key={goal.goal.id} goalId={goal.goal.id} disabled={Boolean(job)} />} />
+                <PlanCard key={goal.goal.id} view={goal} onShowPath={showPanel ? undefined : () => setPanelOpen(true)} scope={<ScopeChange key={goal.goal.id} goalId={goal.goal.id} mapped={Boolean(goal.goal.scope)} disabled={Boolean(job)} />} />
               </div>
             )}
-            {goal?.goal.stage === "measure" && <MeasureActions key={goal.goal.id} goalId={goal.goal.id} asked={goal.measure?.asked ?? 0} busy={Boolean(job)} />}
+            {view.ended && (
+              <p className="mt-2 text-center text-[12.5px] text-ink-3">This session is over: its ideas were deleted from the map.</p>
+            )}
+            {goal?.goal.stage === "measure" && <MeasureActions key={goal.goal.id} goalId={goal.goal.id} asked={goal.measure?.asked ?? 0} busy={Boolean(job)} mapped={Boolean(goal.goal.scope)} />}
             {/* While the tutor works, this line stays: what it's doing and for how long, even as text streams in. */}
             {job && <Activity jobId={job.id} label={streamingVisible ? "Writing" : (job.activity ?? "Thinking")} />}
             {resume && (
@@ -247,7 +256,7 @@ function measureLabel(m: { asked: number; more: number }): string | null {
  * While measuring: skip the rest ("New to this?") or redraft with a different scope ("Not what you meant?"). Both are
  * quiet links under the transcript, so answering stays the obvious thing to do.
  */
-function MeasureActions({ goalId, asked, busy }: { goalId: string; asked: number; busy: boolean }) {
+function MeasureActions({ goalId, asked, busy, mapped }: { goalId: string; asked: number; busy: boolean; mapped: boolean }) {
   const skip = useAction(() => rpc("goals.skipMeasure", { goalId }));
   return (
     <div data-measure-actions className="mt-3 mb-2 scroll-mb-4 text-[12.5px] text-ink-3">
@@ -258,7 +267,7 @@ function MeasureActions({ goalId, asked, busy }: { goalId: string; asked: number
           {asked > 1 ? "Skip the rest and start from the basics" : "Skip the questions and start from the basics"}
         </button>
         </span>
-        <ScopeChange goalId={goalId} disabled={busy} inline />
+        <ScopeChange goalId={goalId} mapped={mapped} disabled={busy} inline />
       </div>
       {skip.error && <p className="mt-1.5 text-warn">{skip.error}</p>}
     </div>
@@ -271,10 +280,28 @@ const LINK = "text-[12.5px] text-ink-2 underline-offset-2 transition hover:text-
  * "Not what you meant? Change the scope": a small panel to say what the goal should cover instead; the goal is
  * redrafted from it (before teaching). Skipping and redrafting stop the tutor's step in flight, quietly.
  */
-function ScopeChange({ goalId, disabled = false, inline = false }: { goalId: string; disabled?: boolean; inline?: boolean }) {
+function ScopeChange({ goalId, disabled = false, inline = false, mapped = false }: { goalId: string; disabled?: boolean; inline?: boolean; mapped?: boolean }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
   const rescope = useAction((t: string) => rpc("goals.rescope", { goalId, text: t }));
+  // A mapped goal goes back to its areas to pick again; one from before areas is redrafted from what's typed.
+  if (mapped) {
+    return (
+      <span className={cx("inline-flex items-center gap-1.5 text-[12.5px] text-ink-3", !inline && "mt-3")}>
+        Not what you meant?
+        <button
+          type="button"
+          disabled={rescope.busy}
+          onClick={() => void rescope.run("")}
+          className={LINK}
+          title={disabled ? "Changing the scope stops what the tutor is doing now" : "Back to the subject's areas, to pick again"}
+        >
+          Change the scope
+        </button>
+        {rescope.error && <span className="text-warn">{rescope.error}</span>}
+      </span>
+    );
+  }
   if (!open) {
     return (
       <span className={cx("inline-flex items-center gap-1.5 text-[12.5px] text-ink-3", !inline && "mt-3")}>
@@ -374,9 +401,10 @@ function MessageRow(props: {
   lastCardId: string | null;
   running: boolean;
   onAnswer: (cardId: string) => (a: CardAnswer) => Promise<unknown>;
-  onNextProblem: () => void;
+  onNextProblem?: () => void;
   onShowPlan: () => void;
   measureProgress: string | null;
+  goal: GoalView | null;
 }) {
   const { message } = props;
   if (message.role === "user") {
@@ -411,11 +439,13 @@ function TutorPart(props: {
   lastCardId: string | null;
   running: boolean;
   onAnswer: (cardId: string) => (a: CardAnswer) => Promise<unknown>;
-  onNextProblem: () => void;
+  onNextProblem?: () => void;
   measureProgress: string | null;
+  goal: GoalView | null;
 }) {
   const { part } = props;
   if (part.type === "text") return <Markdown text={part.text} />;
+  if (part.type === "scope") return <ScopeCard part={part} goal={props.goal} />;
   if (part.type === "card") {
     const card: Card = part.card;
     return (

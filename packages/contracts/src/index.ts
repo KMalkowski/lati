@@ -72,8 +72,35 @@ export interface Goal {
   noDate: boolean;
   /** "Where you are" counts its questions from here (reset when the scope changes); null: from the start. */
   measureFrom: string | null;
+  /** The subject written down as areas, and the slice the learner picked. Null for goals from before (and before mapping). */
+  scope: GoalScope | null;
+  /** Bumped each time the subject is mapped again or the slice is reopened: older scope cards and steps are stale. */
+  scopeRevision: number;
+  /** Goals made from one another ("Make this my next goal") share a line; null: its own. */
+  lineId: string | null;
+  /** A target whose check comes next, in its own step after the lesson. */
+  checkDue: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ScopeArea {
+  /** A short slug, stable across re-maps in a line. */
+  id: string;
+  name: string;
+  /** One sentence: what the area covers. */
+  line: string;
+  /** What the learner wants from it, if they said ("responsive type, not print"). */
+  aim?: string;
+}
+
+export interface GoalScope {
+  subject: string;
+  areas: ScopeArea[];
+  suggested: string[];
+  /** The areas this goal covers, once picked. */
+  chosen: string[];
+  confirmedAt: string | null;
 }
 
 export const GoalClaimRole = z.enum(["target", "draft", "remediation"]);
@@ -140,7 +167,9 @@ export interface Card {
 export type MessagePart =
   | { type: "text"; text: string }
   | { type: "card"; card: Card }
-  | { type: "notice"; tone: "info" | "progress" | "warning"; text: string; action?: "show-plan" };
+  | { type: "notice"; tone: "info" | "progress" | "warning"; text: string; action?: "show-plan" }
+  /** The subject's areas to pick from: interactive only while `revision` is the goal's and nothing is picked yet. */
+  | { type: "scope"; revision: number; subject: string; areas: ScopeArea[]; suggested: string[] };
 
 export interface Message {
   id: string;
@@ -152,7 +181,7 @@ export interface Message {
 
 // ─── Jobs ─────────────────────────────────────────────────────────────────
 
-export const JobKind = z.enum(["draft", "measure", "teach", "practice", "chat"]);
+export const JobKind = z.enum(["scope", "draft", "measure", "teach", "practice", "chat"]);
 export type JobKind = z.infer<typeof JobKind>;
 
 export const JobStatus = z.enum(["queued", "running", "done", "failed", "cancelled"]);
@@ -195,6 +224,9 @@ export interface PlanItem {
   placed?: boolean;
   /** Under a placed idea only: not on the plan. */
   covered?: boolean;
+  /** A target: the area it covers and the skill it promises. */
+  area?: string | null;
+  canDo?: string | null;
   /** Ids of plan items this one rests on. */
   premiseIds: string[];
 }
@@ -259,6 +291,21 @@ export interface GoalView {
   measure: { asked: number; more: number } | null;
   /** Of the goal's ideas, how many Practice can pose problems on. */
   practicable: number;
+  /** A finished goal: what it showed, against the subject's areas. */
+  outcome: GoalOutcome | null;
+  /** Areas already reached by earlier goals in this goal's line (for the scope card's ✓). */
+  reachedInLine: string[];
+}
+
+/** How a goal's target was shown, as of when the goal closed. */
+export type SkillHow = "written" | "self" | "already" | "aside" | "quick";
+
+export interface GoalOutcome {
+  /** "reached", or every target set aside. */
+  allAside: boolean;
+  skills: { claimId: string; skill: string; how: SkillHow }[];
+  /** The subject's areas: in this goal, reached in an earlier goal of the line, or not yet. */
+  areas: { id: string; name: string; line: string; mark: "here" | "earlier" | "open"; skill: string | null }[];
 }
 
 export interface ChatView {
@@ -271,6 +318,8 @@ export interface ChatView {
   resume: "retry" | "continue" | null;
   /** The card the learner may answer now, decided by the server's rules. */
   openCardId: string | null;
+  /** A practice session whose ideas were all deleted from the map: it's over (no next problem, no Retry). */
+  ended: boolean;
 }
 
 export interface ChatSummary {
@@ -451,10 +500,20 @@ export const RpcInputs = {
   /** Skip the remaining "Where you are" questions: what's unmeasured counts as to learn. */
   "goals.skipMeasure": z.object({ goalId: Id }),
   /** Before teaching: redraft the goal with a change of scope, in the learner's words. */
-  "goals.rescope": z.object({ goalId: Id, text: z.string().trim().min(1).max(4_000) }),
+  /** Empty text: just reopen the area picker (a mapped goal). */
+  "goals.rescope": z.object({ goalId: Id, text: z.string().trim().max(4_000) }),
+  "goals.confirmScope": z.object({ goalId: Id, revision: z.number().int().min(0), areaIds: z.array(z.string().min(1).max(60)).min(1).max(3) }),
+  /** A finished goal's next area, as a new goal in the same line. */
+  "goals.nextInLine": z.object({ goalId: Id, areaId: z.string().min(1).max(60) }),
+  /** A finished goal from before areas: write its subject down. */
+  "goals.mapSubject": z.object({ goalId: Id }),
   "goals.setEndDate": z.object({ goalId: Id, endDate: z.string().date().nullable() }),
   "graph.get": z.object({ goalId: Id.nullable(), claimId: Id.nullable().optional() }),
   "graph.claim": z.object({ claimId: Id }),
+  /** What deleting an idea or a whole topic (an island of the map) would take with it; nothing changes yet. */
+  "graph.planDelete": z.union([z.object({ claimId: Id }), z.object({ topicId: z.string().min(1).max(500) })]),
+  /** `token`: the plan's, so nothing is deleted that the dialog didn't show (the graph may change in between). */
+  "graph.delete": z.union([z.object({ claimId: Id, token: z.string().max(200) }), z.object({ topicId: z.string().min(1).max(500), token: z.string().max(200) })]),
   "graph.search": z.object({
     query: z.string().max(500),
     limit: z.number().int().min(1).max(200).optional(),
@@ -514,10 +573,15 @@ export interface RpcOutputs {
   "goals.start": { ok: true };
   "goals.skipMeasure": { ok: true };
   "goals.rescope": { ok: true };
+  "goals.confirmScope": { ok: true };
+  "goals.nextInLine": { chatId: string };
+  "goals.mapSubject": { ok: true };
   "goals.setEndDate": { ok: true };
   "graph.get": GraphView;
   "graph.claim": ClaimDetail;
   "graph.search": Claim[];
+  "graph.planDelete": DeletePlan;
+  "graph.delete": { ok: true };
   "import.learnHarness": ImportResult | null;
   "prompts.list": PromptView[];
   "prompts.save": PromptView;
@@ -525,6 +589,30 @@ export interface RpcOutputs {
   "settings.save": Settings;
   "data.export": { path: string } | null;
   "app.copyText": { ok: true };
+}
+
+/** What a delete in the knowledge map takes with it. */
+export interface DeletePlan {
+  /** The ideas deleted, with their links and progress. */
+  claimIds: string[];
+  /** The first few of their names, to show. */
+  names: string[];
+  /** Ideas on the island that stay, because another topic uses them too. */
+  kept: number;
+  /** Ideas that stay and lose a link to what's deleted (either way round). */
+  dependents: number;
+  /** Ideas in open goals that only led to the deleted idea: they leave those goals' plans (not the graph). */
+  orphans: number;
+  /** The open goals they leave. */
+  orphanGoals: string[];
+  /** Goal chats deleted along with the topic; `open`: not finished yet. */
+  chats: { id: string; title: string; open: boolean }[];
+  /** Goals that carry on without the deleted ideas; `lostTarget`: a finished goal loses what it was for. */
+  goals: { id: string; title: string; lostTarget: boolean }[];
+  /** Why it can't be deleted right now, or null. */
+  blocked: string | null;
+  /** Names exactly this plan; the delete is refused if what it would take has changed since. */
+  token: string;
 }
 
 export type RpcResult<M extends RpcMethod> =

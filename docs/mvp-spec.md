@@ -93,7 +93,9 @@ These are coding agents with file and shell access, so each one is boxed in:
 
 ## Learning loop
 
-1. **Draft:** the Tutor turns the goal into target claims plus a tree of the claims they rest on, at most 4 levels deep. It reuses existing claims where it can.
+1. **Draft**, in two steps.
+   - **Map:** the Tutor writes the subject down as areas (4–10 for a broad subject), each with one line, and suggests up to 3 (`set_scope`). The learner picks up to 3 on the area card, or says what to change in chat ("just typography" picks; "add accessibility" maps again). A subject with one area is picked at once, with no card. Each new map or reopened pick bumps the goal's scope revision; older cards and steps go stale.
+   - **Build:** for the picked areas only, the Tutor turns the goal into target claims (one per area, each with its area and the skill it promises, `canDo`) plus a tree of the claims they rest on, at most 4 levels deep. It reuses existing claims where the slice needs them. Its notes before the tree never show.
    - The whole tree goes in **one** batched tool call (`add_draft_tree`).
    - Duplicate candidates are decided in **one** batch.
 2. **Measure ("Where you are"):** a binary search for the learner's edge (the floor they reason from, the ceiling where their reasoning runs out). Code picks every question; the Tutor writes it.
@@ -101,13 +103,13 @@ These are coding agents with file and shell access, so each one is boxed in:
    - A right click **places** the claim: what's under it is covered (not asked, not taught). A miss (or a guess) marks what rests on it as past the edge, and the search narrows below it.
    - As soon as a target has a direct part placed (and none missed), it gets one **written probe**: a fresh case answered in the learner's own words. A pass reaches the target and settles its branch; a miss lets the search carry on. Probes don't count towards the question budget.
    - Measure ends when nothing is open and no probe is due, or after six clicks (what's still open is **untested**, and is taught). If every target was reached in writing, the goal is done right there.
-   - Skip ("New to this") and a change of scope start the measuring over: earlier clicks stop counting.
-3. **Plan:** code sorts the unknown claims so premises come first and shows the path.
+   - Skip ("New to this") and a change of scope start the measuring over: earlier clicks stop counting. A change of scope reopens the area card (same subject, nothing picked).
+3. **Plan:** code sorts the unknown claims so premises come first and shows the path. The plan card leads with the skills ("You'll be able to") and where teaching starts from what Measure placed.
    - **Reorder:** only claims that don't depend on each other can swap places.
    - **"I know this":** records `self_reported` evidence. The claim still enters Practice, which tests it later.
    - **Remove:** parks the claim for this goal.
    - Plan ends when the user clicks Start.
-4. **Teach:** one Teach item per claim, in plan order, one target's branch at a time, from just above the floor: predict → explanation → check. The Check card asks for confidence. Any check on a target is answered in writing.
+4. **Teach:** one Teach item per claim, in plan order, one target's branch at a time, from just above the floor: predict → explanation → check. The Check card asks for confidence. Any check on a target is answered in writing, and comes in its own step after the lesson (a fresh, realistic task, never a variant of the lesson's example).
    - An untested claim opens with a written probe instead (a pass makes it known), but only when its target's probe in Measure showed competence: beginners and anyone who skipped are always taught.
    - **Right, and not a guess (confidence 3+):** the claim becomes known.
    - **Wrong, or right but a guess (confidence 1–2):** the Tutor addresses the misconception and asks a new check. This happens at most twice.
@@ -116,6 +118,7 @@ These are coding agents with file and shell access, so each one is boxed in:
      - Proposed premises can't propose their own, and they stay within the depth limit.
      - If the claim is already at the depth limit, or the cap is reached, it is parked.
    - **The goal is done** when every target claim is known or parked. Parked claims are listed as "still to crack".
+   - **The done card** says, per skill, how it was shown as of the close (in writing, "I know this", already yours, still to crack), and lists the subject's areas: in this goal, reached in an earlier goal of its line, or not yet, each one click from becoming the next goal. A finished goal from before areas can map its subject on request.
 5. **Practice:** fresh problems that mix due claims from all goals, topped up with ideas from the knowledge graph not practiced yet (taught somewhere, such as an imported LearnHarness graph, or known). Practice needs a graph, not a goal.
    - Each problem names the claims it tests.
    - Grading records a result and the user's confidence for each claim.
@@ -168,6 +171,7 @@ A full zoomable, interactive graph.
 
 - Default view is the current goal's part of the graph, with zoom out to everything.
 - Clicking a node opens its claim page: premises, dependents, evidence, visuals and sessions.
+- Right-clicking an idea or a topic opens or deletes it. The dialog says what goes with it (links, progress, goal chats, ideas only that topic uses) and refuses an open goal's own target; nothing is deleted while the tutor works.
 - Built with touch in mind, so it carries over to iOS later.
 
 ## Practice scheduling (simple)

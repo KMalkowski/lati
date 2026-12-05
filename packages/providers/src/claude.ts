@@ -12,6 +12,9 @@ const execFileAsync = promisify(execFile);
 /** Lati's MCP server name; tools appear to the model as mcp__lati__<name>. */
 export const MCP_SERVER = "lati";
 
+/** The start of the activity shown while Claude is held at its usage limit. */
+export const USAGE_LIMIT = "Claude usage limit reached.";
+
 /**
  * Built-in Claude Code tools the Tutor may use. Everything else (Bash, Edit,
  * Write, Read, Glob, Grep, Task, …) is left out of the base set and also
@@ -298,12 +301,19 @@ export class ClaudeAdapter {
         }
         return out;
       }
+      case "user": {
+        // A tool's result went back to Claude: it's thinking again, so the tool's label (say "Writing a question")
+        // doesn't linger while the next request runs.
+        if (message.parent_tool_use_id) return [];
+        const content = message.message.content;
+        return Array.isArray(content) && content.some((block) => block.type === "tool_result") ? [{ type: "activity", label: "Thinking" }] : [];
+      }
       case "rate_limit_event":
         if (message.rate_limit_info.status === "rejected") {
           const reset = message.rate_limit_info.resetsAt
             ? ` It resets at ${new Date(message.rate_limit_info.resetsAt * 1000).toLocaleTimeString()}.`
             : "";
-          return [{ type: "activity", label: `Claude usage limit reached.${reset}` }];
+          return [{ type: "activity", label: `${USAGE_LIMIT}${reset}` }];
         }
         return [];
       case "result":

@@ -61,7 +61,7 @@ import {
   type ToolName,
   setAsideCount,
 } from "@lati/learning-core";
-import { ProviderFailure, type ProviderEvent, type ProviderService, type ToolResult, type TurnTool } from "@lati/providers";
+import { ProviderFailure, USAGE_LIMIT, type ProviderEvent, type ProviderService, type ToolResult, type TurnTool } from "@lati/providers";
 import { Cause, Effect, Exit, Fiber, Option, Schedule, Stream } from "effect";
 import { newId, nowIso, transaction } from "./db.ts";
 import { deriveGoal, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
@@ -73,6 +73,9 @@ export const MAX_BRANCH_IDEAS = 25;
 
 /** Error marker on queued jobs that Stop dropped before they ran. */
 export const NOT_SENT = "not sent";
+
+/** The activity line once a turn's card is shown and it only has to end. */
+export const FINISHING = "Finishing up";
 
 /** No provider events for this long interrupts the turn (spec: stall watchdog). */
 export const STALL_MS = 3 * 60 * 1000;
@@ -171,6 +174,8 @@ interface JobCtx {
   heldText: string[];
   /** Teach: this step only asks a target's check (it was taught in the step before). */
   checkStep: boolean;
+  /** Teach: the claim whose check wasn't held in this job. Its repair goes straight to a new check, with no prediction. */
+  repairOf: string | null;
 }
 
 export interface EngineDeps {
@@ -1074,6 +1079,7 @@ export class Engine {
       holdText: kind === "scope" || kind === "draft",
       heldText: [],
       checkStep: false,
+      repairOf: null,
     };
 
     if (kind === "teach" && chat.goalId) {
@@ -1133,6 +1139,13 @@ export class Engine {
     const jobId = ctx.jobId;
     const kind = ctx.kind;
     let failure: string | null = null;
+    // The step's work is done: its card is shown and nothing else is owed (a card ends the turn; text after it is
+    // dropped). Kept, grade and card alike, if only the turn's ending failed or was stopped; the next step starts a
+    // fresh session, since this one stopped mid-turn.
+    let salvaged = false;
+    const finished = ctx.askedCard && this.missingTools(ctx).length === 0;
+    // A defect is a bug in Lati: never kept.
+    const isDefect = Exit.isFailure(exit) && !Exit.hasInterrupts(exit) && Option.isNone(Exit.findErrorOption(exit));
     const running = rt.running;
     rt.running = null;
     const stopped = running?.stopping ?? null;
@@ -1146,6 +1159,19 @@ export class Engine {
         const defect = Cause.squash(exit.cause);
         failure = (defect instanceof Error ? defect.message : String(defect)) || "This step failed. Retry it.";
       }
+      // The provider failed after the step's work was done: say the API went quiet on the request that only ends the
+      // turn. The step is kept (below).
+      if (!isDefect && !stopped && finished) {
+        console.warn("[lati] the tutor's turn failed after its card was shown; keeping the step", failure);
+        failure = null;
+        salvaged = true;
+      }
+    }
+    // Stopped (or Lati quit) while the turn was only ending: kept too, so Stop on a hung "Finishing up" loses nothing.
+    // Stop wins over an error the provider sent meanwhile.
+    if (stopped === "stopped" && finished && !isDefect) {
+      failure = null;
+      salvaged = true;
     }
     if (!this.repo.chat(chatId)) {
       this.repo.discardJob(jobId, "cancelled", null);
@@ -1192,7 +1218,7 @@ export class Engine {
         }
       }
       this.retiring.delete(jobId);
-    } else if (stopped === "stopped") {
+    } else if (stopped === "stopped" && !salvaged) {
       discard("cancelled", null, {
         type: "notice",
         tone: "info",
@@ -1204,15 +1230,20 @@ export class Engine {
       try {
         this.repo.commitJob(
           jobId,
-          () => this.afterCommit(ctx),
+          () => {
+            // Only a turn that broke off leaves its session mid-turn (one that ended as Stop came keeps it).
+            if (salvaged && !Exit.isSuccess(exit)) this.repo.setProviderSession(chatId, null);
+            this.afterCommit(ctx);
+          },
           () => this.checkBeforeCommit(ctx),
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : `Couldn't save this step: ${String(error)}`;
         discard("failed", asErrorText(message), { type: "notice", tone: "warning", text: message });
       }
-      // Saved: what follows (the next step queued) can't undo it.
-      if (this.repo.jobStatus(jobId) === "done" && ctx.continueAfter) this.enqueue(chatId, { type: "continue" });
+      // Saved: what follows (the next step queued) can't undo it. A step kept on Stop queues nothing (say its card was
+      // set aside meanwhile): the learner stopped, and Continue is there for them.
+      if (this.repo.jobStatus(jobId) === "done" && ctx.continueAfter && stopped !== "stopped") this.enqueue(chatId, { type: "continue" });
     }
     this.deps.emit({ type: "graph.changed" });
     this.deps.emit({ type: "chats.changed" });
@@ -1385,7 +1416,8 @@ export class Engine {
       // A fresh session (first turn, lost session, or after a discarded job) gets a recap of the chat.
       yield* run(session, session ? prompt : this.withRecap(ctx, prompt)).pipe(
         Effect.catchIf(
-          (failure) => failure.sessionLost === true,
+          // Not once the step's work is done (its card shown, nothing owed): it's kept as it stands, not run again.
+          (failure) => failure.sessionLost === true && !(ctx.askedCard && this.missingTools(ctx).length === 0),
           () =>
             Effect.suspend(() => {
               // Stopped meanwhile: no fresh session is opened.
@@ -1460,7 +1492,9 @@ export class Engine {
       case "heartbeat":
         return;
       case "activity":
-        this.setActivity(chatId, event.label);
+        // The card is shown and the turn only has to end: it stays "Finishing up" (a tool's label can arrive after its
+        // result), unless Claude reports its usage limit. Retries show through their own event.
+        this.setActivity(chatId, ctx.askedCard && !event.label.startsWith(USAGE_LIMIT) ? FINISHING : event.label);
         return;
       case "retry":
         s.retryingSince ??= Date.now();
@@ -1990,6 +2024,14 @@ export class Engine {
         );
       }
     }
+    // A repair goes straight to the next check (a prediction would skip it); a target's ends the turn with no card.
+    if (input.kind === "predict" && ctx.repairOf !== null && ctx.repairOf === ctx.currentClaimId) {
+      throw new ToolError(
+        `This is a repair, so no prediction. Write the repair in your reply (your thinking isn't shown to the learner), then ${
+          ctx.goalId && this.isTarget(ctx.goalId, ctx.currentClaimId) ? "end your turn with no card: Lati asks a new check next, in its own step." : "ask a new check."
+        }`,
+      );
+    }
     // A goal's target: taught in one step, checked in its own next step (so the check can't mirror the lesson).
     if (ctx.checkStep && input.kind !== "check") {
       throw new ToolError(`This step only asks the target's check: kind "check" on ["${ctx.currentClaimId}"], no choices.`);
@@ -1998,7 +2040,7 @@ export class Engine {
       throw new ToolError("This is one of the goal's targets: end your turn after teaching (or repairing) it, with no card. Lati asks its check next, in its own step.");
     }
     if (input.kind === "check" && ctx.textSinceGrade < 40 && !ctx.checkStep) {
-      throw new ToolError("Teach before you check: write the explanation (or the repair) for the learner first, then ask the check.");
+      throw new ToolError("Teach before you check: write the explanation (or the repair) in your reply first (your thinking isn't shown to the learner), then ask the check.");
     }
     if (input.kind === "problem" && this.openCard(ctx.chat.id)) throw new ToolError("A problem is still open. Grade it before posing another.");
     // A goal's target is settled only in the learner's own words.
@@ -2067,6 +2109,7 @@ export class Engine {
     this.appendPart(ctx, { type: "card", card });
     ctx.askedCard = true;
     ctx.askedKind = input.kind;
+    this.setActivity(ctx.chat.id, FINISHING);
     return "Card shown. End your turn now; write nothing more.";
   }
 
@@ -2181,6 +2224,7 @@ export class Engine {
     // The final task: never a premise, never set aside. What wasn't met is repaired, then a fresh task follows.
     if (tree && currentId === goal.capstoneClaimId && !this.goalState(goalId, ctx.jobId).states.find((x) => x.claimId === currentId)?.known) {
       const failed = (ctx.capstoneRubric ?? []).filter((r) => !r.met).map((r) => r.criterion);
+      ctx.repairOf = currentId;
       return `Not every criterion is met yet. Still missing: ${failed.join("; ") || "(see your grade)"}. Repair exactly those skills now, briefly and building on their answer, then end your turn with no card: Lati sets a fresh task on them next, in its own step.`;
     }
     const since = tree ? (this.milestoneRow(goalId, tree)?.attemptFrom ?? null) : null;
@@ -2221,7 +2265,8 @@ export class Engine {
       case "advance":
         return this.nextClaimInstruction(ctx, "Held.");
       case "recheck":
-        return `Not held yet (check ${decision.attempt - 1} of ${MAX_RECHECKS + 1} before Lati asks for a missing premise). Repair what their reasoning shows, then ${
+        ctx.repairOf = currentId;
+        return `Not held yet (check ${decision.attempt - 1} of ${MAX_RECHECKS + 1} before Lati asks for a missing premise). Repair what their reasoning shows, in your reply (your thinking isn't shown to the learner), then ${
           this.isTarget(goalId, currentId) ? "end your turn with no card: Lati asks a new check next, in its own step." : "ask a new check in a different form."
         }`;
       case "propose_premise":

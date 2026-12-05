@@ -307,7 +307,8 @@ export function chatView(repo: Repo, engine: Engine, chatId: string): ChatView {
   if (!chat) throw new Error("Chat not found.");
   return {
     chat,
-    messages: repo.messages(chatId),
+    // A step the learner moved on from leaves nothing visible (even if deleting its text failed).
+    messages: repo.visibleMessages(chatId),
     goal: chat.goalId ? goalView(repo, chat.goalId, (g) => engine.capstoneMisses(g)) : null,
     job: engine.jobState(chatId),
     queued: engine.queued(chatId),

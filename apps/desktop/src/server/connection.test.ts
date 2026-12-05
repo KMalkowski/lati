@@ -2,15 +2,19 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ProviderStatus } from "@lati/contracts";
-import type { ConnectionOptions, ProviderAdapter, ProviderEvent, TurnInput } from "@lati/providers";
+import type { ConnectionOptions, ProviderService } from "@lati/providers";
+import { Effect, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 import { LatiApp } from "./app.ts";
 
 /** Reports whichever route the settings ask for, and records what it was given. */
-class RouteProvider implements ProviderAdapter {
+class RouteProvider implements ProviderService {
   readonly id = "claude" as const;
   lastConnection: ConnectionOptions | undefined;
-  async detect(_env: Record<string, string | undefined>, connection?: ConnectionOptions): Promise<ProviderStatus> {
+  detect(_env: Record<string, string | undefined>, connection?: ConnectionOptions): Effect.Effect<ProviderStatus> {
+    return Effect.sync(() => this.status(connection));
+  }
+  private status(connection?: ConnectionOptions): ProviderStatus {
     this.lastConnection = connection;
     const viaProxy = connection?.mode !== "account" && connection?.proxy !== null && connection?.proxy !== undefined;
     return {
@@ -25,7 +29,9 @@ class RouteProvider implements ProviderAdapter {
       proxyUrl: viaProxy ? connection!.proxy!.url : null,
     };
   }
-  async *runTurn(_input: TurnInput): AsyncIterable<ProviderEvent> {}
+  runTurn() {
+    return Stream.empty;
+  }
 }
 
 // Stand-in for the Keychain: reversible, but never the plain token.
@@ -54,7 +60,7 @@ describe("Claude connection settings", () => {
     const { app, provider } = setup();
     await app.handle("settings.save", { claudeProxyUrl: "https://proxy.example:8443/", claudeProxyToken: "sk-secret" });
     expect(provider.lastConnection).toEqual({ mode: "auto", proxy: { url: "https://proxy.example:8443/", token: "sk-secret" } });
-    const env = await (app as unknown as { turnEnv(): Promise<Record<string, string | undefined>> }).turnEnv();
+    const env = await Effect.runPromise((app as unknown as { turnEnv(): Effect.Effect<Record<string, string | undefined>> }).turnEnv());
     expect(env.ANTHROPIC_BASE_URL).toBe("https://proxy.example:8443");
     expect(env.ANTHROPIC_AUTH_TOKEN).toBe("sk-secret");
   });
@@ -62,7 +68,7 @@ describe("Claude connection settings", () => {
   it("uses no proxy env on the account route, and forgets a removed token", async () => {
     const { app } = setup();
     await app.handle("settings.save", { claudeProxyUrl: "https://proxy.example:8443", claudeProxyToken: "sk-secret", claudeConnection: "account" });
-    const env = await (app as unknown as { turnEnv(): Promise<Record<string, string | undefined>> }).turnEnv();
+    const env = await Effect.runPromise((app as unknown as { turnEnv(): Effect.Effect<Record<string, string | undefined>> }).turnEnv());
     expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
     const after = (await app.handle("settings.save", { claudeProxyToken: null })) as { claudeProxyTokenSet: boolean };
     expect(after.claudeProxyTokenSet).toBe(false);

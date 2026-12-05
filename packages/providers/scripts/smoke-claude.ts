@@ -1,17 +1,18 @@
-// Manual smoke test: node packages/providers/scripts/smoke-claude.ts
+// Manual smoke test: node --experimental-transform-types packages/providers/scripts/smoke-claude.ts
 // Runs one real turn through the user's Claude Code with one Lati tool.
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Effect, Stream } from "effect";
 import { z } from "zod";
 import { ClaudeAdapter } from "../src/claude.ts";
 
 const adapter = new ClaudeAdapter();
 const env = { ...process.env };
-console.log(await adapter.detect(env));
+console.log(await Effect.runPromise(adapter.detect(env)));
 let called = false;
 const cwd = mkdtempSync(path.join(tmpdir(), "lati-smoke-"));
-for await (const event of adapter.runTurn({
+const turn = adapter.runTurn({
   cwd,
   resumeSessionId: null,
   systemPrompt: "You are a test agent. Follow instructions exactly.",
@@ -28,9 +29,12 @@ for await (const event of adapter.runTurn({
       },
     },
   ],
-  signal: new AbortController().signal,
   env,
-})) {
-  if (event.type !== "text-delta") console.log(event);
-}
+});
+await Effect.runPromise(
+  turn.pipe(
+    Stream.runForEach((event) => Effect.sync(() => event.type !== "text-delta" && console.log(event))),
+    Effect.catch((failure) => Effect.sync(() => console.log("failed:", failure))),
+  ),
+);
 console.log("tool called with 42:", called);

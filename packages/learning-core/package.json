@@ -4,5 +4,5 @@
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "scripts": { "typecheck": "tsc -p ." },
-  "dependencies": { "@lati/contracts": "workspace:*", "zod": "^4.6.7" }
+  "dependencies": { "@lati/contracts": "workspace:*", "effect": "4.2.0", "zod": "^4.6.7" }
 }

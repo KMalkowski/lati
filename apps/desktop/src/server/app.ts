@@ -11,9 +11,10 @@ import {
   type Settings,
 } from "@lati/contracts";
 import { firstSchedule } from "@lati/learning-core";
-import type { ProviderAdapter } from "@lati/providers";
+import { Provider, type ProviderService } from "@lati/providers";
+import { Context, Effect, Layer, Option, Schedule, type Scope, Schema } from "effect";
 import { openDb, transaction } from "./db.ts";
-import { Engine } from "./engine.ts";
+import { Engine, type Timing } from "./engine.ts";
 import { importLearnHarness } from "./import-learnharness.ts";
 import { Prompts } from "./prompts.ts";
 import { isTreeGoal, Repo } from "./repo.ts";
@@ -47,6 +48,39 @@ function checkEndDate(endDate: string | null): void {
   if (new Date(`${endDate}T00:00:00`) > ceiling) throw new Error("Pick a date within the next three years.");
 }
 
+export interface LatiOptions {
+  dataDir: string;
+  /** The user's environment; resolves once the login-shell PATH is known. */
+  env: Promise<Record<string, string | undefined>>;
+  host: AppHost;
+  emit: (event: ServerEvent) => void;
+}
+
+/**
+ * The local server as a service, for the Electron main process: built once with its runtime (opening the database,
+ * recovering interrupted work, detecting the provider) and closed with it (stopping turns, closing the database).
+ */
+export class Lati extends Context.Service<Lati, LatiApp>()("lati/desktop/Lati") {
+  static layer(options: LatiOptions): Layer.Layer<Lati, never, Provider> {
+    return Layer.effect(
+      Lati,
+      Effect.gen(function* () {
+        const provider = yield* Provider;
+        const server = yield* Effect.acquireRelease(
+          Effect.sync(() => new LatiApp(options.dataDir, provider, options.env, options.host, options.emit)),
+          (opened) => opened.close(),
+        );
+        yield* server.boot();
+        return Lati.of(server);
+      }),
+    );
+  }
+}
+
+/** A renderer call that couldn't be made (unknown method, bad input, Lati closing): the message is for the user. */
+export class RpcError extends Schema.TaggedError<RpcError>()("RpcError", { message: Schema.String }) {}
+
+
 /** The local server: one per app. The Electron main process wires it to IPC. */
 export class LatiApp {
   readonly repo: Repo;
@@ -56,10 +90,12 @@ export class LatiApp {
 
   constructor(
     readonly dataDir: string,
-    private readonly provider: ProviderAdapter,
+    private readonly provider: ProviderService,
     private readonly env: Promise<Record<string, string | undefined>>,
     private readonly host: AppHost,
     private readonly emit: (event: ServerEvent) => void,
+    /** Tests shorten the turn watchdogs. */
+    options: { timing?: Partial<Timing> } = {},
   ) {
     mkdirSync(dataDir, { recursive: true });
     this.repo = new Repo(openDb(path.join(dataDir, "lati.db")));
@@ -72,15 +108,49 @@ export class LatiApp {
       emit,
       env: () => this.turnEnv(),
       settings: () => this.settings(),
+      ...(options.timing ? { timing: options.timing } : {}),
     });
   }
 
-  /** Recover before the renderer can start new jobs; provider detection runs in the background. */
+  /** Recover before the renderer can start new jobs; provider detection runs in the background. (Tests and scripts.) */
   start(): void {
+    this.recoverAll();
+    Effect.runFork(this.detectProviders());
+  }
+
+  /** As `start`, with detection tied to the caller's scope (the app's runtime): closing it stops a detection still running. */
+  boot(): Effect.Effect<void, never, Scope.Scope> {
+    return Effect.sync(() => this.recoverAll()).pipe(Effect.andThen(Effect.forkScoped(this.detectProviders())), Effect.asVoid);
+  }
+
+  private recoverAll(): void {
     this.engine.recover();
     this.repo.discardOrphanedPending();
-    void this.refreshProviders();
   }
+
+  /**
+   * On quit: refuses new calls, stops running turns (they record themselves as stopped) and waits for calls still
+   * running (an import, say). Closes the database only once nothing can still use it; if something is still running
+   * when the wait runs out, the database is left open (SQLite is safe that way) rather than pulled from under it.
+   */
+  close(): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      this.closing = true;
+      const drained = yield* Effect.promise(() => this.engine.shutdown());
+      const quiet = yield* Effect.sync(() => this.inflight === 0).pipe(
+        Effect.repeat({ until: (done) => done, schedule: Schedule.spaced("25 millis") }),
+        Effect.timeoutOption("2 seconds"),
+      );
+      this.engine.close();
+      if (drained && Option.isSome(quiet)) this.repo.db.close();
+      else console.warn("[lati] work still running at quit: leaving the database open");
+    });
+  }
+
+  /** Set by close(): new calls are refused. */
+  private closing = false;
+  /** Renderer calls running now. */
+  private inflight = 0;
 
   settings(): Settings {
     const raw = this.repo.settings(DEFAULT_SETTINGS) as Settings & Record<string, unknown>;
@@ -92,37 +162,66 @@ export class LatiApp {
     };
   }
 
-  /** The configured proxy, token decrypted, or null. */
-  private async proxy(): Promise<{ url: string; token: string } | null> {
+  /** The configured proxy, token decrypted, or null (also when the Keychain refuses: another user, a moved database). */
+  private proxyEffect(): Effect.Effect<{ url: string; token: string } | null> {
     const raw = this.repo.settings(DEFAULT_SETTINGS) as Settings & Record<string, unknown>;
     const cipher = raw[PROXY_TOKEN_KEY];
-    if (!raw.claudeProxyUrl || typeof cipher !== "string" || !this.host.secrets) return null;
-    try {
-      return { url: raw.claudeProxyUrl, token: await this.host.secrets.decrypt(cipher) };
-    } catch {
-      return null; // the Keychain refused (another user, or a moved database)
-    }
+    const secrets = this.host.secrets;
+    const url = raw.claudeProxyUrl;
+    if (!url || typeof cipher !== "string" || !secrets) return Effect.succeed(null);
+    return Effect.tryPromise(() => secrets.decrypt(cipher)).pipe(
+      Effect.map((token) => ({ url, token })),
+      Effect.orElseSucceed(() => null),
+    );
   }
 
   /** The environment a turn runs with: the shell's (keys stripped), plus the proxy when that's the route. */
-  private async turnEnv(): Promise<Record<string, string | undefined>> {
-    const env = await this.env;
-    const proxy = this.providers[0]?.via === "proxy" ? await this.proxy() : null;
-    return proxy ? { ...env, ANTHROPIC_BASE_URL: proxy.url.replace(/\/+$/, ""), ANTHROPIC_AUTH_TOKEN: proxy.token } : env;
+  private turnEnv(): Effect.Effect<Record<string, string | undefined>> {
+    return Effect.gen({ self: this }, function* () {
+      const env = yield* Effect.promise(() => this.env);
+      const proxy = this.providers[0]?.via === "proxy" ? yield* this.proxyEffect() : null;
+      return proxy ? { ...env, ANTHROPIC_BASE_URL: proxy.url.replace(/\/+$/, ""), ANTHROPIC_AUTH_TOKEN: proxy.token } : env;
+    });
   }
 
-  async refreshProviders(): Promise<ProviderStatus[]> {
-    const settings = this.settings();
-    this.providers = [await this.provider.detect(await this.env, { mode: settings.claudeConnection, proxy: await this.proxy() })];
-    this.emit({ type: "providers.changed" });
-    return this.providers;
+  refreshProviders(): Promise<ProviderStatus[]> {
+    return Effect.runPromise(this.detectProviders());
   }
 
-  async handle<M extends RpcMethod>(method: M, raw: unknown): Promise<RpcOutputs[M]> {
-    const schema = RpcInputs[method];
-    if (!schema) throw new Error(`Unknown method ${String(method)}`);
-    const input = schema.parse(raw) as RpcInput<M>;
-    return (await this.dispatch(method, input)) as RpcOutputs[M];
+  /** Detects the provider by the route the settings ask for, and tells the renderer. */
+  private detectProviders(): Effect.Effect<ProviderStatus[]> {
+    return Effect.gen({ self: this }, function* () {
+      const settings = this.settings();
+      const env = yield* Effect.promise(() => this.env);
+      const proxy = yield* this.proxyEffect();
+      const status = yield* this.provider.detect(env, { mode: settings.claudeConnection, proxy });
+      this.providers = [status];
+      this.emit({ type: "providers.changed" });
+      return this.providers;
+    });
+  }
+
+  /**
+   * One call from the renderer: its input checked against the method's schema, then run. Rejects with an `RpcError`
+   * for a call that can't be made (unknown method, bad input), or with what the handler threw (its message is for
+   * the user, its stack for the log). Refused once Lati is closing.
+   */
+  handle<M extends RpcMethod>(method: M, raw: unknown): Promise<RpcOutputs[M]> {
+    const call = Effect.gen({ self: this }, function* () {
+      if (this.closing) return yield* new RpcError({ message: "Lati is closing." });
+      // Only the methods themselves: not names an object inherits (`constructor`, `toString`).
+      const schema = Object.hasOwn(RpcInputs, method) ? RpcInputs[method] : undefined;
+      if (!schema) return yield* new RpcError({ message: `Unknown method ${String(method)}` });
+      const parsed = schema.safeParse(raw);
+      if (!parsed.success) return yield* new RpcError({ message: parsed.error.issues.map((i) => i.message).join("; ") || "Invalid input." });
+      this.inflight++;
+      // What a handler throws rejects the call as it is (message for the user, stack for the log).
+      return yield* Effect.promise(() => this.dispatch(method, parsed.data as RpcInput<M>)).pipe(
+        Effect.map((output) => output as RpcOutputs[M]),
+        Effect.ensuring(Effect.sync(() => this.inflight--)),
+      );
+    });
+    return Effect.runPromise(call);
   }
 
   private async dispatch(method: RpcMethod, input: unknown): Promise<unknown> {
@@ -340,7 +439,7 @@ export class LatiApp {
           );
           if (!dir) return null;
         }
-        const result = await importLearnHarness(repo, dir);
+        const result = await Effect.runPromise(importLearnHarness(repo, dir));
         this.emit({ type: "graph.changed" });
         return result;
       }

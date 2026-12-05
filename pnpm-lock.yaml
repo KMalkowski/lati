@@ -212,6 +212,9 @@ importers:
       '@lati/providers':
         specifier: workspace:*
         version: link:../../packages/providers
+      effect:
+        specifier: 4.2.0
+        version: 4.2.0
       ulid:
         specifier: ^3.0.2
         version: 3.0.2
@@ -289,6 +292,9 @@ importers:
       '@lati/contracts':
         specifier: workspace:*
         version: link:../contracts
+      effect:
+        specifier: 4.2.0
+        version: 4.2.0
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -301,6 +307,9 @@ importers:
       '@lati/contracts':
         specifier: workspace:*
         version: link:../contracts
+      effect:
+        specifier: 4.2.0
+        version: 4.2.0
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -1208,6 +1217,9 @@ packages:
 
   ee-first@1.1.1:
     resolution: {integrity: sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow==}
+
+  effect@4.2.0:
+    resolution: {integrity: sha512-F5lnrhVrAME4UWzeguo4Wi7PEKzWB9hLWa23FU1ZN5j3mY0EgJkLw0Oi+7Xu06IS+ek6Lyhop1lT3mN0+f6yvQ==}
 
   electron@45.5.0:
     resolution: {integrity: sha512-rBQ0Czu1Qrtrs6Fygq7Qtfcgkhpt79SylMkaFb1AhtXItdxh0Wq3ERQoPfBYECYf+FxptAiXKCZ7p+H/39CWIA==}
@@ -2467,6 +2479,8 @@ snapshots:
       gopd: 1.2.0
 
   ee-first@1.1.1: {}
+
+  effect@4.2.0: {}
 
   electron@45.5.0:
     dependencies:

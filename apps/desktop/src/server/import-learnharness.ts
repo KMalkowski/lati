@@ -1,9 +1,15 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { ImportResult } from "@lati/contracts";
+import { Effect, Option, Schema } from "effect";
 import { normalizeStatement, parseLhGraph } from "@lati/learning-core";
 import { transaction } from "./db.ts";
 import { BusyEdgeError, LoopError, UNTITLED_NOTES, UNTITLED_SESSION, type Repo } from "./repo.ts";
+
+/** The import couldn't run: no graph where pointed, a ledger that won't read, or a format newer than Lati reads. */
+export class LhImportError extends Schema.TaggedError<LhImportError>()("LhImportError", { message: Schema.String }) {}
+
+const exists = (file: string) => Effect.promise(() => stat(file).then(() => true, () => false));
 
 /**
  * Imports a LearnHarness data folder into the graph. Accepts the data folder
@@ -11,57 +17,53 @@ import { BusyEdgeError, LoopError, UNTITLED_NOTES, UNTITLED_SESSION, type Repo }
  * is safe: claims are matched by their LearnHarness id (origin "lh:<id>").
  * Only graph ledgers and chat titles are read — never auth.json or keys.
  */
-export async function resolveLhDataDir(input: string): Promise<string> {
-  const candidates = [input, path.join(input, "data"), path.dirname(input)];
-  for (const dir of candidates) {
-    try {
-      await stat(path.join(dir, "graph", "nodes.jsonl"));
-      return dir;
-    } catch {
-      // try the next one
-    }
+export const resolveLhDataDir = Effect.fn("resolveLhDataDir")(function* (input: string) {
+  for (const dir of [input, path.join(input, "data"), path.dirname(input)]) {
+    if (yield* exists(path.join(dir, "graph", "nodes.jsonl"))) return dir;
   }
-  throw new Error(`No LearnHarness graph found in ${input}. Pick the "data" folder inside LearnHarness's app data.`);
-}
+  return yield* new LhImportError({ message: `No LearnHarness graph found in ${input}. Pick the "data" folder inside LearnHarness's app data.` });
+});
 
-/** Missing file → null. Any other read error is real and stops the import. */
-async function readOptional(file: string): Promise<string | null> {
-  try {
-    return await readFile(file, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw new Error(`Couldn't read ${path.basename(file)}: ${(error as Error).message}`, { cause: error });
-  }
-}
+/** A ledger's text. Any read error is real and stops the import. */
+const readLedger = (file: string) =>
+  Effect.tryPromise({
+    try: () => readFile(file, "utf8"),
+    catch: (error) => error as NodeJS.ErrnoException,
+  });
+const readFailed = (file: string) => (error: NodeJS.ErrnoException) => new LhImportError({ message: `Couldn't read ${path.basename(file)}: ${error.message}` });
+/** A ledger that must be there. */
+const readRequired = (file: string) => readLedger(file).pipe(Effect.mapError(readFailed(file)));
+/** A ledger that may be missing (null). */
+const readOptional = (file: string) =>
+  readLedger(file).pipe(Effect.catch((error) => (error.code === "ENOENT" ? Effect.succeed(null) : Effect.fail(readFailed(file)(error)))));
 
-async function readChatTitles(chatsDir: string): Promise<Record<string, string>> {
+/** Chat titles, for provenance labels. A chat file that won't read or parse only costs its label. */
+const ChatRecord = Schema.fromJsonString(Schema.Struct({ id: Schema.optional(Schema.Unknown), title: Schema.optional(Schema.Unknown) }));
+const isString = Schema.is(Schema.String);
+const readChatTitles = Effect.fnUntraced(function* (chatsDir: string) {
   const titles: Record<string, string> = {};
-  let files: string[];
-  try {
-    files = (await readdir(chatsDir)).filter((f) => f.endsWith(".json"));
-  } catch {
-    return titles;
-  }
+  const files = yield* Effect.promise(() => readdir(chatsDir).then((all) => all.filter((f) => f.endsWith(".json")), () => [] as string[]));
   for (const f of files) {
-    try {
-      const record = JSON.parse(await readFile(path.join(chatsDir, f), "utf8")) as { id?: unknown; title?: unknown };
-      const id = typeof record.id === "string" ? record.id : f.replace(/\.json$/, "");
-      if (typeof record.title === "string" && record.title.trim()) titles[id] = record.title.trim();
-    } catch {
-      // a chat file we can't read only costs us a label
-    }
+    const text = yield* Effect.promise(() => readFile(path.join(chatsDir, f), "utf8").then((t) => t, () => null));
+    const record = text === null ? Option.none() : Schema.decodeUnknownOption(ChatRecord)(text);
+    if (Option.isNone(record)) continue;
+    // An id that isn't a string falls back to the file name; a title that isn't one is no label.
+    const id = isString(record.value.id) ? record.value.id : f.replace(/\.json$/, "");
+    if (isString(record.value.title) && record.value.title.trim()) titles[id] = record.value.title.trim();
   }
   return titles;
-}
+});
 
-export async function importLearnHarness(repo: Repo, input: string): Promise<ImportResult> {
-  const dataDir = await resolveLhDataDir(input);
+export const importLearnHarness = Effect.fn("importLearnHarness")(function* (repo: Repo, input: string) {
+  const dataDir = yield* resolveLhDataDir(input);
   const graphDir = path.join(dataDir, "graph");
-  const bundle = parseLhGraph({
-    nodesJsonl: await readFile(path.join(graphDir, "nodes.jsonl"), "utf8"),
-    chainsJsonl: await readOptional(path.join(graphDir, "chains.jsonl")),
-    formatJson: await readOptional(path.join(graphDir, "format.json")),
-    chatTitles: await readChatTitles(path.join(dataDir, "chats")),
+  const nodesJsonl = yield* readRequired(path.join(graphDir, "nodes.jsonl"));
+  const chainsJsonl = yield* readOptional(path.join(graphDir, "chains.jsonl"));
+  const formatJson = yield* readOptional(path.join(graphDir, "format.json"));
+  const chatTitles = yield* readChatTitles(path.join(dataDir, "chats"));
+  const bundle = yield* Effect.try({
+    try: () => parseLhGraph({ nodesJsonl, chainsJsonl, formatJson, chatTitles }),
+    catch: (error) => new LhImportError({ message: error instanceof Error ? error.message : String(error) }),
   });
 
   const result: ImportResult = { claims: 0, mergedClaims: 0, edges: 0, skippedEdges: 0, sessions: 0, warnings: [...bundle.warnings] };
@@ -128,4 +130,4 @@ export async function importLearnHarness(repo: Repo, input: string): Promise<Imp
     repo.recordImport("learnharness", dataDir, result);
   });
   return result;
-}
+});

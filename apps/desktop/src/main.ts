@@ -2,8 +2,9 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeTheme, safeStorage, session, shell } from "electron";
 import { IPC_EVENT, IPC_INVOKE, type RpcMethod, type ServerEvent } from "@lati/contracts";
-import { ClaudeAdapter } from "@lati/providers";
-import { LatiApp } from "./server/app.ts";
+import { ClaudeProvider } from "@lati/providers";
+import { Effect, Layer, ManagedRuntime } from "effect";
+import { Lati, type LatiApp, RpcError } from "./server/app.ts";
 import { loadShellEnv } from "./server/shell-env.ts";
 
 const DEV_URL = app.isPackaged ? undefined : process.env.LATI_DEV_URL;
@@ -175,38 +176,42 @@ if (isPrimary) app.whenReady().then(async () => {
   buildMenu();
 
   // Read the login-shell PATH in the background; the window doesn't wait for it.
-  const env = loadShellEnv(process.env);
+  const env = Effect.runPromise(loadShellEnv(process.env));
   const dataDir = process.env.LATI_DATA_DIR ?? path.join(app.getPath("userData"), "data");
-  lati = new LatiApp(
-    dataDir,
-    new ClaudeAdapter(),
-    env,
-    {
-      homeDir: app.getPath("home"),
-      copyText: (text) => clipboard.writeText(text),
-      // The proxy token is kept encrypted with the macOS Keychain.
-      secrets: {
-        encrypt: async (plain) => {
-          if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error("The Keychain isn't available to store the token.");
-          return (await safeStorage.encryptStringAsync(plain)).toString("base64");
+  // The server is built with its runtime (database opened, interrupted work recovered, the provider detected) and
+  // closed with it when Lati quits.
+  const runtime = ManagedRuntime.make(
+    Lati.layer({
+      dataDir,
+      env,
+      host: {
+        homeDir: app.getPath("home"),
+        copyText: (text) => clipboard.writeText(text),
+        // The proxy token is kept encrypted with the macOS Keychain.
+        secrets: {
+          encrypt: async (plain) => {
+            if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error("The Keychain isn't available to store the token.");
+            return (await safeStorage.encryptStringAsync(plain)).toString("base64");
+          },
+          decrypt: async (cipher) => (await safeStorage.decryptStringAsync(Buffer.from(cipher, "base64"))).result,
         },
-        decrypt: async (cipher) => (await safeStorage.decryptStringAsync(Buffer.from(cipher, "base64"))).result,
+        pickFolder: async (title, defaultPath) => {
+          const res = await dialog.showOpenDialog(mainWindow!, {
+            title,
+            defaultPath,
+            properties: ["openDirectory", "showHiddenFiles"],
+          });
+          return res.canceled ? null : (res.filePaths[0] ?? null);
+        },
+        pickSaveFile: async (title, defaultName) => {
+          const res = await dialog.showSaveDialog(mainWindow!, { title, defaultPath: path.join(app.getPath("documents"), defaultName) });
+          return res.canceled ? null : (res.filePath ?? null);
+        },
       },
-      pickFolder: async (title, defaultPath) => {
-        const res = await dialog.showOpenDialog(mainWindow!, {
-          title,
-          defaultPath,
-          properties: ["openDirectory", "showHiddenFiles"],
-        });
-        return res.canceled ? null : (res.filePaths[0] ?? null);
-      },
-      pickSaveFile: async (title, defaultName) => {
-        const res = await dialog.showSaveDialog(mainWindow!, { title, defaultPath: path.join(app.getPath("documents"), defaultName) });
-        return res.canceled ? null : (res.filePath ?? null);
-      },
-    },
-    emit,
+      emit,
+    }).pipe(Layer.provide(ClaudeProvider.layer)),
   );
+  lati = await runtime.runPromise(Lati.use((server) => Effect.succeed(server)));
 
   ipcMain.handle(IPC_INVOKE, async (event, method: RpcMethod, input: unknown) => {
     // Only the app document, in the main window's top frame, may call in.
@@ -218,13 +223,26 @@ if (isPrimary) app.whenReady().then(async () => {
       return { ok: true, value: await lati!.handle(method, input) };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (!(error instanceof Error && error.name === "ZodError")) console.error(`[lati] ${method} failed:`, error);
+      // A call that couldn't be made (bad input, Lati closing) is expected; anything a handler threw is logged.
+      if (!(error instanceof RpcError)) console.error(`[lati] ${method} failed:`, error);
       return { ok: false, error: message };
     }
   });
 
-  lati.start();
   mainWindow = createWindow();
+
+  // On the way out (after any running turns were stopped): stop the engine and close the database. Every quit
+  // request waits for that one cleanup, and the quit goes through once it has settled.
+  let disposing: Promise<void> | null = null;
+  let disposed = false;
+  app.on("will-quit", (event) => {
+    if (disposed) return;
+    event.preventDefault();
+    disposing ??= runtime.dispose().finally(() => {
+      disposed = true;
+      app.quit();
+    });
+  });
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) showWindow();
@@ -242,7 +260,8 @@ if (isPrimary) app.whenReady().then(async () => {
       // Still running a few seconds later means something called the quit off: carry on.
       setTimeout(() => {
         quitting = false;
-        lati?.engine.resume();
+        // Not once Lati is closing for good (the engine refuses then too).
+        if (!disposing) lati?.engine.resume();
       }, 5000).unref();
     });
   });

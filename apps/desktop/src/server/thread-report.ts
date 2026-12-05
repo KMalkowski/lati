@@ -195,7 +195,8 @@ function renderJob(j: Row, maxText: number): string {
   const lines = [`[${time(j.created_at)}] JOB ${s(j.kind)} → ${s(j.status)}, ${s(j.turns)} turns${when}, id ${s(j.id)}${j.error ? `\n    error: ${indent(s(j.error))}` : ""}`];
   if (input !== "{}") lines.push(`    input: ${clip(input, maxText)}`);
   // What the learner may have glimpsed is no longer in the chat.
-  if (j.error === "retired") lines.push("    (retired: the learner moved on, and all it wrote was taken out of the chat; the tutor transcript has it)");
+  if (j.error === "superseded") lines.push("    (superseded: the learner moved on, and all it wrote was taken out of the chat; the tutor transcript has it)");
+  else if (j.error === "retired") lines.push("    (retired: a failed, stopped or (in older data) superseded step, no longer offered for Retry)");
   else if (j.status === "failed" || j.status === "cancelled") lines.push("    (any cards it asked were taken out of the chat when it stopped; the tutor transcript has them)");
   if (versions !== "{}") lines.push(`    prompts: ${versions}`);
   return lines.join("\n");

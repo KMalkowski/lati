@@ -2,9 +2,11 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Card, ProviderStatus, ServerEvent } from "@lati/contracts";
-import type { ProviderAdapter, ProviderEvent, TurnInput } from "@lati/providers";
+import { Provider, ProviderFailure, type ProviderEvent, type ProviderService, type TurnInput } from "@lati/providers";
+import { Effect, Layer, ManagedRuntime, Stream } from "effect";
 import { describe, expect, it } from "vitest";
-import { LatiApp } from "./app.ts";
+import { Lati, LatiApp } from "./app.ts";
+import type { Timing } from "./engine.ts";
 import { nowIso } from "./db.ts";
 import { planDelete } from "./graph-delete.ts";
 import { deriveGoal } from "./goal-state.ts";
@@ -13,20 +15,45 @@ import { depthsFromTargets } from "@lati/learning-core";
 /** One scripted provider turn: may say text and call tools in order; the returned text comes last. */
 type Script = (turn: {
   input: TurnInput;
+  /** Fires when Lati interrupts the turn (Stop, quitting, moving on). */
+  signal: AbortSignal;
+  /** Streams a piece of text, as Claude does before a block completes. */
+  stream: (text: string) => Promise<void>;
+  /** Claude retrying a request, as the SDK reports it. */
+  retry: () => Promise<void>;
   call: (name: string, args: unknown) => Promise<string>;
   say: (text: string) => Promise<void>;
 }) => Promise<string>;
 
-class FakeProvider implements ProviderAdapter {
+class FakeProvider implements ProviderService {
   readonly id = "claude" as const;
   scripts: Script[] = [];
   prompts: string[] = [];
 
-  async detect(): Promise<ProviderStatus> {
-    return { id: "claude", name: "Fake", installed: true, version: "test", path: "/fake", authenticated: true, message: null };
+  detect(): Effect.Effect<ProviderStatus> {
+    return Effect.succeed({ id: "claude", name: "Fake", installed: true, version: "test", path: "/fake", authenticated: true, message: null });
   }
 
-  async *runTurn(input: TurnInput): AsyncIterable<ProviderEvent> {
+  /** The scripted turn as a stream; the script's signal fires when the stream is interrupted or ends. */
+  runTurn(input: TurnInput): Stream.Stream<ProviderEvent, ProviderFailure> {
+    return Stream.unwrap(
+      Effect.gen({ self: this }, function* () {
+        const controller = yield* Effect.acquireRelease(
+          Effect.sync(() => new AbortController()),
+          (c) => Effect.sync(() => c.abort()),
+        );
+        return Stream.fromAsyncIterable(
+          this.events(input, controller.signal),
+          (error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            return new ProviderFailure({ failure: "unknown", message, ...(/no conversation found/i.test(message) ? { sessionLost: true } : {}) });
+          },
+        );
+      }),
+    );
+  }
+
+  private async *events(input: TurnInput, signal: AbortSignal): AsyncIterable<ProviderEvent> {
     this.prompts.push(input.prompt);
     const script = this.scripts.shift();
     if (!script) throw new Error(`No script left for prompt:\n${input.prompt}`);
@@ -47,7 +74,7 @@ class FakeProvider implements ProviderAdapter {
       if (res.isError) throw new Error(res.text);
       return res.text;
     };
-    void script({ input, call, say: (text) => push({ type: "text", text }) }).then(
+    void script({ input, signal, call, say: (text) => push({ type: "text", text }), stream: (text) => push({ type: "text-delta", text }), retry: () => push({ type: "retry", attempt: 1, maxRetries: 10, message: "Retrying (1/10)" }) }).then(
       async (text) => {
         if (text) await push({ type: "text", text });
         finished = true;
@@ -76,7 +103,7 @@ class FakeProvider implements ProviderAdapter {
   }
 }
 
-function setup() {
+function setup(timing?: Partial<Timing>) {
   const dir = mkdtempSync(path.join(tmpdir(), "lati-test-"));
   const provider = new FakeProvider();
   const events: ServerEvent[] = [];
@@ -86,6 +113,7 @@ function setup() {
     Promise.resolve({}),
     { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null },
     (e) => events.push(e),
+    timing ? { timing } : {},
   );
   return { app, provider, dir, events };
 }
@@ -1034,8 +1062,8 @@ describe("engine: the learning loop", () => {
   it("shutdown stops the running turn as 'stopped' and keeps queued input for the next launch", async () => {
     const { app, provider } = setup();
     const chatId = app.engine.createFree();
-    provider.scripts.push(async ({ input }) => {
-      await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve()));
+    provider.scripts.push(async ({ signal }) => {
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
       return "";
     });
     app.engine.send(chatId, "first");
@@ -3070,6 +3098,437 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
     expect(capPlan.plan.blocked).toMatch(/is what the goal/);
     expect(app.goal(goalId)!.tree!.capstone!.state).toBe("unreached");
     expect(app.repo.goal(goalId)!.outline!.startedRevision).toBe(1);
+  });
+});
+
+describe("the runner on Effect", () => {
+  it("sends streaming text to the renderer at most every 50ms, and keeps it as the block when the turn ends mid-stream", async () => {
+    const { app, provider, events } = setup();
+    const chatId = app.engine.createFree();
+    provider.scripts.push(async ({ stream }) => {
+      for (const piece of ["Packets ", "find ", "their ", "way."]) await stream(piece);
+      await new Promise((r) => setTimeout(r, 120));
+      await stream(" Hop by hop.");
+      return "";
+    });
+    app.engine.send(chatId, "How do packets travel?");
+    await idle(app, chatId);
+    const deltas = events.filter((e): e is Extract<ServerEvent, { type: "chat.delta" }> => e.type === "chat.delta");
+    // Several pieces go in one update; the last one carries all of it.
+    expect(deltas.length).toBeGreaterThanOrEqual(1);
+    expect(deltas.length).toBeLessThan(5);
+    expect(deltas[0]!.text.startsWith("Packets find their way.")).toBe(true);
+    const parts = app.repo.messages(chatId).flatMap((m) => m.parts);
+    expect(parts.some((p) => p.type === "text" && p.text === "Packets find their way. Hop by hop.")).toBe(true);
+  });
+
+  it("builds the server as a layer: recovers on build, closes the database on dispose", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "lati-layer-"));
+    const provider = new FakeProvider();
+    const runtime = ManagedRuntime.make(
+      Lati.layer({ dataDir: dir, env: Promise.resolve({}), host: { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null }, emit: () => {} }).pipe(
+        Layer.provide(Layer.succeed(Provider, provider)),
+      ),
+    );
+    const server = await runtime.runPromise(Lati.use((s) => Effect.succeed(s)));
+    expect(server.repo.claimCount()).toBe(0);
+    await runtime.dispose();
+    expect(() => server.repo.claimCount()).toThrow();
+    // Closed: calls are refused, not run against a closed database.
+    await expect(server.handle("chats.list", {})).rejects.toThrow(/closing/);
+  });
+
+  /** The chat's last notice, and its job's status. */
+  const outcome = (app: LatiApp, chatId: string) => ({
+    notice: app.repo.messages(chatId).flatMap((m) => m.parts).filter((p) => p.type === "notice").at(-1),
+    status: (app.repo.db.prepare("SELECT status, error FROM jobs WHERE chat_id = ? ORDER BY id DESC LIMIT 1").get(chatId) as { status: string; error: string | null }),
+  });
+
+  it("stops a turn that goes quiet, closing the provider's process, and offers Retry", async () => {
+    const { app, provider } = setup({ stallMs: 80, tickMs: 10 });
+    const chatId = app.engine.createFree();
+    let closed = false;
+    provider.scripts.push(async ({ signal }) => {
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      closed = true;
+      return "";
+    });
+    app.engine.send(chatId, "Anyone there?");
+    await idle(app, chatId);
+    expect(outcome(app, chatId).notice).toMatchObject({ tone: "warning", text: expect.stringContaining("stopped responding") });
+    expect(outcome(app, chatId).status.status).toBe("failed");
+    expect(app.engine.resumable(chatId)).toMatchObject({ kind: "retry" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closed).toBe(true);
+  });
+
+  it("stops a turn that keeps retrying past the budget, and one that runs past the turn limit", async () => {
+    const budget = setup({ retryBudgetMs: 60, tickMs: 10 });
+    const one = budget.app.engine.createFree();
+    budget.provider.scripts.push(async ({ retry, signal }) => {
+      await retry();
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    });
+    budget.app.engine.send(one, "Hello?");
+    await idle(budget.app, one);
+    expect(outcome(budget.app, one).notice).toMatchObject({ text: expect.stringContaining("kept retrying") });
+
+    const limit = setup({ turnLimitMs: 120, tickMs: 10 });
+    const two = limit.app.engine.createFree();
+    limit.provider.scripts.push(async ({ stream, signal }) => {
+      // Busy all along (so never stalled), but never done.
+      while (!signal.aborted) {
+        await stream(".");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return "";
+    });
+    limit.app.engine.send(two, "Go on.");
+    await idle(limit.app, two);
+    expect(outcome(limit.app, two).notice).toMatchObject({ text: expect.stringContaining("20 minutes") });
+    expect(outcome(limit.app, two).status.status).toBe("failed");
+  });
+
+  it("runs a turn once more, from a recap, when its session is gone", async () => {
+    const { app, provider } = setup();
+    const chatId = app.engine.createFree();
+    app.repo.setProviderSession(chatId, "gone");
+    provider.scripts.push(
+      async ({ input }) => {
+        expect(input.resumeSessionId).toBe("gone");
+        throw new Error("No conversation found with session ID: gone");
+      },
+      async ({ input }) => {
+        expect(input.resumeSessionId).toBeNull();
+        return "Answered from a fresh session.";
+      },
+    );
+    app.engine.send(chatId, "Still there?");
+    await idle(app, chatId);
+    expect(outcome(app, chatId).status.status).toBe("done");
+    expect(app.repo.messages(chatId).flatMap((m) => m.parts).some((p) => p.type === "text" && p.text === "Answered from a fresh session.")).toBe(true);
+  });
+
+  it("drops a step's half-streamed text when the learner moves on, and stops a turn whose chat is deleted", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(async ({ stream, signal }) => {
+      await stream("Half of an explanation that");
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    });
+    const chatId = legacyGoal(app, "Learn T", { targets: ["t"], claims: [{ key: "t", name: "T", statement: "T holds." }, { key: "a", name: "A", statement: "A holds." }], edges: [{ premise: "a", claim: "t" }] });
+    while (provider.prompts.length === 0) await new Promise((r) => setTimeout(r, 2));
+    await new Promise((r) => setTimeout(r, 70));
+    app.engine.skipMeasure(app.repo.chat(chatId)!.goalId!);
+    await idle(app, chatId);
+    const texts = app.repo.messages(chatId).flatMap((m) => m.parts).filter((p) => p.type === "text").map((p) => (p as { text: string }).text);
+    expect(texts.some((t) => t.includes("Half of an explanation"))).toBe(false);
+
+    let closed = false;
+    const free = app.engine.createFree();
+    provider.scripts.push(async ({ signal }) => {
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      closed = true;
+      return "";
+    });
+    app.engine.send(free, "A question");
+    while (!app.engine.jobState(free)) await new Promise((r) => setTimeout(r, 2));
+    await app.handle("chats.delete", { chatIds: [free] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(closed).toBe(true);
+    expect(app.engine.jobState(free)).toBeNull();
+  });
+
+  it("lets the caller finish before a stopped step unwinds: rescope drops a waiting side question, Stop keeps its notices in order", async () => {
+    const { app, provider } = setup();
+    const hang: Script = async ({ signal }) => {
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    };
+    provider.scripts.push(hang);
+    const chatId = legacyGoal(app, "Learn T", { targets: ["t"], claims: [{ key: "t", name: "T", statement: "T holds." }, { key: "a", name: "A", statement: "A holds." }], edges: [{ premise: "a", claim: "t" }] });
+    // The measure turn is under way (Claude launched) before the learner asks and rescopes.
+    while (provider.prompts.length === 0) await new Promise((r) => setTimeout(r, 2));
+    app.engine.send(chatId, "Side question: what's a packet?");
+    provider.scripts.push(async () => "");
+    await app.handle("goals.rescope", { goalId: app.repo.chat(chatId)!.goalId!, text: "just routing" });
+    await idle(app, chatId);
+    const notices = () => app.repo.messages(chatId).flatMap((m) => m.parts).filter((p) => p.type === "notice").map((p) => (p as { text: string }).text);
+    expect(notices().some((t) => t.includes("wasn't sent"))).toBe(true);
+    expect(provider.prompts.some((p) => p.includes("what's a packet"))).toBe(false);
+
+    const free = app.engine.createFree();
+    provider.scripts.length = 0;
+    provider.scripts.push(hang);
+    app.engine.send(free, "first");
+    while (!app.engine.jobState(free)) await new Promise((r) => setTimeout(r, 2));
+    app.engine.send(free, "second");
+    app.engine.cancel(free);
+    await idle(app, free);
+    const order = app.repo.messages(free).flatMap((m) => m.parts).filter((p) => p.type === "notice").map((p) => (p as { text: string }).text);
+    expect(order[0]).toContain("wasn't sent");
+    expect(order[1]).toContain("Stopped");
+  });
+
+  it("starts the next step only after the last one's provider has closed", async () => {
+    const order: string[] = [];
+    const slow: ProviderService = {
+      id: "claude",
+      detect: () => Effect.succeed({ id: "claude", name: "Fake", installed: true, version: "test", path: "/fake", authenticated: true, message: null }),
+      runTurn: (input) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            order.push(`start ${input.prompt.includes("second") ? "second" : "first"}`);
+            yield* Effect.acquireRelease(Effect.void, () => Effect.sleep("40 millis").pipe(Effect.andThen(Effect.sync(() => order.push("closed")))));
+            return input.prompt.includes("second") ? Stream.make({ type: "text", text: "Done." } as const, { type: "done" } as const) : Stream.never;
+          }),
+        ),
+    };
+    const dir = mkdtempSync(path.join(tmpdir(), "lati-slow-"));
+    const app = new LatiApp(dir, slow, Promise.resolve({}), { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null }, () => {});
+    const chatId = app.engine.createFree();
+    app.engine.send(chatId, "first");
+    while (!app.engine.jobState(chatId)) await new Promise((r) => setTimeout(r, 2));
+    await new Promise((r) => setTimeout(r, 10));
+    app.engine.cancel(chatId);
+    app.engine.send(chatId, "second");
+    await idle(app, chatId);
+    expect(order).toEqual(["start first", "closed", "start second", "closed"]);
+  });
+
+  it("keeps a committed step when something fails after the commit, and cleans up a chat deleted with text held", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "lati-after-"));
+    const provider = new FakeProvider();
+    let throwOnce = true;
+    const app = new LatiApp(dir, provider, Promise.resolve({}), { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null }, (e) => {
+      if (e.type === "graph.changed" && throwOnce) {
+        throwOnce = false;
+        throw new Error("renderer went away");
+      }
+    });
+    const chatId = app.engine.createFree();
+    provider.scripts.push(async () => "Saved answer.");
+    app.engine.send(chatId, "Hello");
+    await idle(app, chatId);
+    const job = app.repo.db.prepare("SELECT status FROM jobs WHERE chat_id = ? ORDER BY id DESC LIMIT 1").get(chatId) as { status: string };
+    expect(job.status).toBe("done");
+    const parts = app.repo.messages(chatId).flatMap((m) => m.parts);
+    expect(parts.some((p) => p.type === "text" && p.text === "Saved answer.")).toBe(true);
+    expect(parts.some((p) => p.type === "notice" && p.text.includes("Lati hit an error"))).toBe(false);
+
+    // An outline turn holds its text; the chat is deleted mid-turn.
+    provider.scripts.push(async ({ say, signal }) => {
+      await say("Some notes before any outline.");
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    });
+    const goalChat = app.engine.createGoal("Learn S");
+    while (!app.engine.jobState(goalChat)) await new Promise((r) => setTimeout(r, 2));
+    await new Promise((r) => setTimeout(r, 20));
+    await app.handle("chats.delete", { chatIds: [goalChat] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(app.engine.jobState(goalChat)).toBeNull();
+    expect(app.engine.queued(goalChat)).toBe(0);
+    await expect(app.handle("constructor" as "chats.list", {})).rejects.toThrow(/Unknown method/);
+  });
+
+  it("keeps a stopped step stopped when a notification fails after, and never opens a fresh session once stopped", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "lati-stop-"));
+    const provider = new FakeProvider();
+    let failNext = false;
+    const app = new LatiApp(dir, provider, Promise.resolve({}), { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null }, (e) => {
+      if (failNext && e.type === "graph.changed") {
+        failNext = false;
+        throw new Error("renderer went away");
+      }
+    });
+    const chatId = app.engine.createFree();
+    provider.scripts.push(async ({ signal }) => {
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    });
+    app.engine.send(chatId, "first");
+    while (!app.engine.jobState(chatId)) await new Promise((r) => setTimeout(r, 2));
+    failNext = true;
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    const notices = app.repo.messages(chatId).flatMap((m) => m.parts).filter((p) => p.type === "notice");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ text: expect.stringContaining("Stopped") });
+    expect((app.repo.db.prepare("SELECT status FROM jobs WHERE chat_id = ?").get(chatId) as { status: string }).status).toBe("cancelled");
+
+    // A lost session reported just as the learner stops: no fresh session is opened for it.
+    app.repo.setProviderSession(chatId, "gone");
+    provider.scripts.length = 0;
+    provider.scripts.push(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      throw new Error("No conversation found with session ID: gone");
+    });
+    app.engine.send(chatId, "second");
+    while (!app.engine.jobState(chatId)) await new Promise((r) => setTimeout(r, 2));
+    const before = provider.prompts.length;
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(provider.prompts.length).toBe(before);
+  });
+
+  it("never launches Claude for a step stopped during its setup, and keeps a stopped outline turn stopped when the renderer errors", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "lati-gap-"));
+    const provider = new FakeProvider();
+    let releaseEnv!: () => void;
+    const env = new Promise<Record<string, string | undefined>>((resolve) => (releaseEnv = () => resolve({})));
+    let failChat = false;
+    const app = new LatiApp(dir, provider, env, { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null }, (e) => {
+      if (failChat && e.type === "chat.changed") {
+        failChat = false;
+        throw new Error("renderer went away");
+      }
+    });
+    const chatId = app.engine.createFree();
+    app.engine.send(chatId, "first");
+    while (!app.engine.jobState(chatId)) await new Promise((r) => setTimeout(r, 2));
+    // The environment settles in the same tick as Stop: the turn must not launch.
+    app.engine.cancel(chatId);
+    releaseEnv();
+    await idle(app, chatId);
+    expect(provider.prompts).toHaveLength(0);
+    expect(app.repo.messages(chatId).flatMap((m) => m.parts).filter((p) => p.type === "notice").at(-1)).toMatchObject({ text: expect.stringContaining("Stopped") });
+
+    // An outline turn with text held back is stopped, and the renderer errors while it's announced.
+    provider.scripts.push(async ({ say, signal }) => {
+      await say("A question back before any outline.");
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    });
+    const goalChat = app.engine.createGoal("Learn S");
+    while (provider.prompts.length === 0) await new Promise((r) => setTimeout(r, 2));
+    await new Promise((r) => setTimeout(r, 20));
+    failChat = true;
+    app.engine.cancel(goalChat);
+    await idle(app, goalChat);
+    const job = app.repo.db.prepare("SELECT status FROM jobs WHERE chat_id = ? ORDER BY id DESC LIMIT 1").get(goalChat) as { status: string };
+    expect(job.status).toBe("cancelled");
+    const notices = app.repo.messages(goalChat).flatMap((m) => m.parts).filter((p) => p.type === "notice").map((p) => (p as { text: string }).text);
+    expect(notices).toEqual([expect.stringContaining("Stopped")]);
+  });
+
+  it("retires a step the learner moved on from during its setup without launching it, even when its leftovers won't delete", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "lati-retire-"));
+    const provider = new FakeProvider();
+    let releaseEnv!: () => void;
+    const env = new Promise<Record<string, string | undefined>>((resolve) => (releaseEnv = () => resolve({})));
+    const app = new LatiApp(dir, provider, env, { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null }, () => {});
+    const chatId = legacyGoal(app, "Learn T", { targets: ["t"], claims: [{ key: "t", name: "T", statement: "T holds." }, { key: "a", name: "A", statement: "A holds." }], edges: [{ premise: "a", claim: "t" }] });
+    while (app.engine.jobState(chatId)?.kind !== "measure") await new Promise((r) => setTimeout(r, 2));
+    // Skip lands while the measure step is still setting up, and its leftovers refuse to delete once.
+    const deleteMessage = app.repo.deleteMessage.bind(app.repo);
+    let failOnce = true;
+    app.repo.deleteMessage = (id: string) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("disk full");
+      }
+      deleteMessage(id);
+    };
+    app.engine.skipMeasure(app.repo.chat(chatId)!.goalId!);
+    releaseEnv();
+    await idle(app, chatId);
+    expect(provider.prompts).toHaveLength(0);
+    const job = app.repo.db.prepare("SELECT status, error FROM jobs WHERE chat_id = ? AND kind = 'measure'").get(chatId) as { status: string; error: string };
+    expect(job).toEqual({ status: "cancelled", error: "superseded" });
+    expect(app.engine.resumable(chatId)?.kind).not.toBe("retry");
+    expect(app.repo.messages(chatId).flatMap((m) => m.parts).some((p) => p.type === "notice" && /Stopped|error/.test(p.text))).toBe(false);
+    expect(failOnce).toBe(true); // nothing to delete: the step never wrote anything
+
+    // A launched step that streamed text, skipped while its leftovers refuse to delete: still retired, never retried.
+    provider.scripts.push(async ({ stream, signal }) => {
+      await stream("Half a question about");
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    });
+    const second = legacyGoal(app, "Learn U", { targets: ["u"], claims: [{ key: "u", name: "U", statement: "U holds." }, { key: "b", name: "B", statement: "B holds." }], edges: [{ premise: "b", claim: "u" }] });
+    while (provider.prompts.length === 0) await new Promise((r) => setTimeout(r, 2));
+    await new Promise((r) => setTimeout(r, 70));
+    app.engine.skipMeasure(app.repo.chat(second)!.goalId!);
+    await idle(app, second);
+    expect(failOnce).toBe(false);
+    const retired = app.repo.db.prepare("SELECT status, error FROM jobs WHERE chat_id = ? AND kind = 'measure'").get(second) as { status: string; error: string };
+    expect(retired).toEqual({ status: "cancelled", error: "superseded" });
+    expect(app.engine.resumable(second)?.kind).not.toBe("retry");
+    // Its leftover text isn't shown (nor recapped to the next tutor).
+    const view = (await app.handle("chats.get", { chatId: second })) as { messages: { parts: { type: string; text?: string }[] }[] };
+    expect(view.messages.flatMap((m) => m.parts).some((p) => p.text?.includes("Half a question"))).toBe(false);
+  });
+
+  it("keeps a failed side question's partial answer visible when a rescope retires its Retry", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(async () => "");
+    const chatId = legacyGoal(app, "Learn T", { targets: ["t"], claims: [{ key: "t", name: "T", statement: "T holds." }, { key: "a", name: "A", statement: "A holds." }], edges: [{ premise: "a", claim: "t" }] });
+    await idle(app, chatId);
+    provider.scripts.length = 0;
+    provider.scripts.push(async ({ say }) => {
+      await say("A partial answer about packets.");
+      throw new Error("usage limit");
+    });
+    app.engine.send(chatId, "What's a packet?");
+    await idle(app, chatId);
+    provider.scripts.push(async () => "");
+    await app.handle("goals.rescope", { goalId: app.repo.chat(chatId)!.goalId!, text: "just routing" });
+    await idle(app, chatId);
+    expect((app.repo.db.prepare("SELECT error FROM jobs WHERE chat_id = ? AND kind = 'chat'").get(chatId) as { error: string }).error).toBe("retired");
+    const view = (await app.handle("chats.get", { chatId })) as { messages: { parts: { type: string; text?: string }[] }[] };
+    expect(view.messages.flatMap((m) => m.parts).some((p) => p.text === "A partial answer about packets.")).toBe(true);
+  });
+
+  it("never mistakes a provider's failure text for one of Lati's markers, and counts no card a superseded step left", async () => {
+    const { app, provider } = setup();
+    const chatId = app.engine.createFree();
+    provider.scripts.push(async ({ say }) => {
+      await say("Part of an answer.");
+      throw new Error("superseded");
+    });
+    app.engine.send(chatId, "Hello");
+    await idle(app, chatId);
+    const job = app.repo.db.prepare("SELECT status, error FROM jobs WHERE chat_id = ? ORDER BY id DESC LIMIT 1").get(chatId) as { status: string; error: string };
+    expect(job).toEqual({ status: "failed", error: "Failed: superseded" });
+    expect(app.engine.resumable(chatId)?.kind).toBe("retry");
+    expect(app.repo.visibleMessages(chatId).flatMap((m) => m.parts).some((p) => p.type === "text" && p.text === "Part of an answer.")).toBe(true);
+
+    // A question a superseded step left behind (its cleanup failed) isn't counted, say towards a measuring budget.
+    const jobId = app.repo.insertJob(chatId, "measure", {}, { type: "continue" }, "cancelled");
+    app.repo.updateJob(jobId, { error: "superseded" });
+    const card: Card = { id: "01M91000000000000000000009", kind: "measure", claimIds: [], question: "Which?", choices: ["A", "B", "C"], answer: null, verdict: null, feedback: null, modelSolution: "A" };
+    app.repo.insertMessage(chatId, "tutor", [{ type: "card", card }], jobId);
+    expect(app.repo.cards(chatId, "measure")).toHaveLength(0);
+    expect(app.repo.openCard(chatId)).toBeNull();
+  });
+
+  it("treats a provider failure with no message as a failure, never a commit", async () => {
+    const { app, provider } = setup();
+    const chatId = app.engine.createFree();
+    provider.scripts.push(async ({ say }) => {
+      await say("Something before the failure.");
+      throw new Error("");
+    });
+    app.engine.send(chatId, "Hello");
+    await idle(app, chatId);
+    const job = app.repo.db.prepare("SELECT status FROM jobs WHERE chat_id = ? ORDER BY id DESC LIMIT 1").get(chatId) as { status: string };
+    expect(job.status).toBe("failed");
+    expect(app.repo.messages(chatId).flatMap((m) => m.parts).filter((p) => p.type === "notice").at(-1)).toMatchObject({ text: "This step failed. Retry it." });
+  });
+
+  it("closes a job that broke Lati's own code as failed, freeing the chat", async () => {
+    const { app } = setup();
+    const chatId = app.engine.createFree();
+    (app.engine as unknown as { promptIdsFor: () => never }).promptIdsFor = () => {
+      throw new Error("boom");
+    };
+    app.engine.send(chatId, "Hello");
+    await idle(app, chatId);
+    expect(app.engine.jobState(chatId)).toBeNull();
+    expect(outcome(app, chatId).notice).toMatchObject({ text: expect.stringContaining("Lati hit an error") });
   });
 });
 

@@ -9,6 +9,8 @@
  * Only the format is used here; no LearnHarness code is copied.
  */
 
+import { Option, Schema } from "effect";
+
 export const SUPPORTED_LH_GRAPH_VERSION = 1;
 
 export interface LhProvenance {
@@ -38,10 +40,30 @@ export interface LhBundle {
   warnings: string[];
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
-const isString = (v: unknown): v is string => typeof v === "string";
-const isProvenance = (v: unknown): v is LhProvenance =>
-  isRecord(v) && isString(v.chatId) && isString(v.messageId);
+// The ledgers' lines, as far as Lati reads them. LearnHarness wrote them, so they're decoded, not trusted: a line that
+// isn't JSON, or lacks what a node or chain needs, is skipped (and counted); optional fields that don't fit are dropped.
+const JsonLine = Schema.fromJsonString(Schema.Unknown);
+const Provenance = Schema.Struct({ chatId: Schema.String, messageId: Schema.String });
+// Only what a node can't do without is required; the rest is read field by field, so one odd field (aliases: null, a
+// single provenance object) drops that field, never the node.
+const NodeLine = Schema.Struct({
+  id: Schema.String,
+  statement: Schema.String,
+  name: Schema.optional(Schema.Unknown),
+  aliases: Schema.optional(Schema.Unknown),
+  createdAt: Schema.optional(Schema.Unknown),
+  provenance: Schema.optional(Schema.Unknown),
+});
+const UnknownArray = Schema.Array(Schema.Unknown);
+/** The field's array items that are `item`; anything else (missing, not an array) is none. */
+const itemsOf = <A>(value: unknown, item: (v: unknown) => v is A): A[] => {
+  const array = Schema.decodeUnknownOption(UnknownArray)(value);
+  return Option.isSome(array) ? array.value.filter(item) : [];
+};
+const ChainLine = Schema.Struct({ id: Schema.optional(Schema.Unknown), premises: Schema.NonEmptyArray(Schema.String), conclusion: Schema.String });
+const FormatStamp = Schema.Struct({ version: Schema.optional(Schema.Unknown) });
+const isString = Schema.is(Schema.String);
+const isProvenance = Schema.is(Provenance);
 
 function parseLines(text: string, label: string, warnings: string[]): unknown[] {
   const out: unknown[] = [];
@@ -49,11 +71,9 @@ function parseLines(text: string, label: string, warnings: string[]): unknown[] 
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    try {
-      out.push(JSON.parse(trimmed));
-    } catch {
-      bad++;
-    }
+    const value = Schema.decodeUnknownOption(JsonLine)(trimmed);
+    if (Option.isSome(value)) out.push(value.value);
+    else bad++;
   }
   if (bad > 0) warnings.push(`${label}: skipped ${bad} unreadable line${bad === 1 ? "" : "s"}.`);
   return out;
@@ -61,12 +81,9 @@ function parseLines(text: string, label: string, warnings: string[]): unknown[] 
 
 export function checkLhFormat(formatJson: string | null): void {
   if (formatJson === null) return;
-  let version: unknown;
-  try {
-    version = (JSON.parse(formatJson) as { version?: unknown }).version;
-  } catch {
-    return; // LearnHarness itself reads a corrupt stamp as v1.
-  }
+  // LearnHarness itself reads a corrupt stamp as v1.
+  const stamp = Schema.decodeUnknownOption(Schema.fromJsonString(FormatStamp))(formatJson);
+  const version = Option.isSome(stamp) ? stamp.value.version : undefined;
   if (typeof version === "number" && version > SUPPORTED_LH_GRAPH_VERSION) {
     throw new Error(
       `This LearnHarness graph uses format version ${version}; Lati reads up to version ${SUPPORTED_LH_GRAPH_VERSION}.`,
@@ -85,18 +102,15 @@ export function parseLhGraph(input: {
 
   const merged = new Map<string, LhNode>();
   let invalidNodes = 0;
-  for (const raw of parseLines(input.nodesJsonl, "nodes.jsonl", warnings)) {
-    if (
-      !isRecord(raw) ||
-      !isString(raw.id) ||
-      !isString(raw.statement) ||
-      raw.statement.trim() === ""
-    ) {
+  for (const line of parseLines(input.nodesJsonl, "nodes.jsonl", warnings)) {
+    const decoded = Schema.decodeUnknownOption(NodeLine)(line);
+    if (Option.isNone(decoded) || decoded.value.statement.trim() === "") {
       invalidNodes++;
       continue;
     }
-    const aliases = Array.isArray(raw.aliases) ? raw.aliases.filter(isString) : [];
-    const provenance = Array.isArray(raw.provenance) ? raw.provenance.filter(isProvenance) : [];
+    const raw = decoded.value;
+    const aliases = itemsOf(raw.aliases, isString);
+    const provenance = itemsOf(raw.provenance, isProvenance);
     const existing = merged.get(raw.id);
     if (existing) {
       for (const a of aliases) if (!existing.aliases.includes(a)) existing.aliases.push(a);
@@ -122,17 +136,11 @@ export function parseLhGraph(input: {
   const seenChains = new Set<string>();
   let dangling = 0;
   if (input.chainsJsonl !== null) {
-    for (const raw of parseLines(input.chainsJsonl, "chains.jsonl", warnings)) {
-      if (
-        !isRecord(raw) ||
-        !Array.isArray(raw.premises) ||
-        raw.premises.length === 0 ||
-        !raw.premises.every(isString) ||
-        !isString(raw.conclusion)
-      ) {
-        continue;
-      }
-      const premises = [...new Set(raw.premises as string[])].toSorted();
+    for (const line of parseLines(input.chainsJsonl, "chains.jsonl", warnings)) {
+      const decoded = Schema.decodeUnknownOption(ChainLine)(line);
+      if (Option.isNone(decoded)) continue;
+      const raw = decoded.value;
+      const premises = [...new Set(raw.premises)].toSorted();
       const key = `${premises.join(",")}>${raw.conclusion}`;
       if (seenChains.has(key)) continue; // a repeated assertion of the same argument
       seenChains.add(key);

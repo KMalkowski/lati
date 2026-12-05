@@ -1,10 +1,11 @@
-import type { FailureClass, ProviderStatus } from "@lati/contracts";
+import { FailureClass, type ProviderStatus } from "@lati/contracts";
+import { Context, type Effect, Schema, type Stream } from "effect";
 import type { z } from "zod";
 
 /**
- * Provider-neutral interface, shaped after T3 Code's provider adapters.
- * One call to `runTurn` is one agent turn. Codex and ACP adapters slot in
- * behind the same interface later.
+ * Provider-neutral interface, shaped after T3 Code's provider adapters. One `runTurn` is one agent turn: a stream of
+ * events that ends when the turn does, fails with a `ProviderFailure`, and closes the agent's process when it's
+ * interrupted (Stop, a superseded step, quitting). Codex and ACP adapters slot in behind the same service later.
  */
 
 export interface ToolResult {
@@ -28,8 +29,9 @@ export interface TurnInput {
   prompt: string;
   model: string;
   tools: TurnTool[];
-  signal: AbortSignal;
   env: Record<string, string | undefined>;
+  /** Asked right before the agent is launched: false (the step was stopped meanwhile) and nothing is launched. */
+  shouldStart?: () => boolean;
 }
 
 export type ProviderEvent =
@@ -42,8 +44,15 @@ export type ProviderEvent =
   | { type: "retry"; attempt: number; maxRetries: number; message: string }
   /** Any other provider activity; keeps the stall watchdog from firing during long thinking or tool calls. */
   | { type: "heartbeat" }
-  | { type: "done" }
-  | { type: "error"; failure: FailureClass; message: string; sessionLost?: boolean };
+  | { type: "done" };
+
+/** A turn that couldn't finish, classed the way T3 Code classes failures. */
+export class ProviderFailure extends Schema.TaggedError<ProviderFailure>()("ProviderFailure", {
+  failure: Schema.Literals(FailureClass.options),
+  message: Schema.String,
+  /** A `--resume` whose session is gone: run again without it. */
+  sessionLost: Schema.optional(Schema.Boolean),
+}) {}
 
 /** How to reach the provider, from the user's settings. */
 export interface ConnectionOptions {
@@ -51,8 +60,15 @@ export interface ConnectionOptions {
   proxy: { url: string; token: string } | null;
 }
 
-export interface ProviderAdapter {
-  readonly id: ProviderStatus["id"];
-  detect(env: Record<string, string | undefined>, connection?: ConnectionOptions): Promise<ProviderStatus>;
-  runTurn(input: TurnInput): AsyncIterable<ProviderEvent>;
-}
+/** The tutor's agent. */
+export class Provider extends Context.Service<
+  Provider,
+  {
+    readonly id: ProviderStatus["id"];
+    /** Installed, signed in, and by which route. Never fails: what's wrong is in the status's message. */
+    detect(env: Record<string, string | undefined>, connection?: ConnectionOptions): Effect.Effect<ProviderStatus>;
+    runTurn(input: TurnInput): Stream.Stream<ProviderEvent, ProviderFailure>;
+  }
+>()("lati/providers/Provider") {}
+
+export type ProviderService = Provider["Service"];

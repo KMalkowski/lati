@@ -202,6 +202,17 @@ describe("LearnHarness import", () => {
 
   it("refuses a newer graph format", () => {
     expect(() => parseLhGraph({ nodesJsonl: "", chainsJsonl: null, formatJson: '{"version":2}' })).toThrow(/version 2/);
+    // An odd optional field drops that field, not the node (or the chains on it).
+    const odd = [
+      JSON.stringify({ id: "a", statement: "A holds.", aliases: null, provenance: { chatId: "c", messageId: "m" } }),
+      JSON.stringify({ id: "b", statement: "B holds.", aliases: ["Bee", 3], provenance: [{ chatId: "c", messageId: "m" }, "x"] }),
+      JSON.stringify({ id: 7, statement: "No id." }),
+      "not json",
+    ].join("\n");
+    const kept = parseLhGraph({ nodesJsonl: odd, chainsJsonl: JSON.stringify({ premises: ["a"], conclusion: "b" }), formatJson: null });
+    expect(kept.nodes.map((n) => [n.id, n.aliases, n.provenance.length])).toEqual([["a", [], 0], ["b", ["Bee"], 1]]);
+    expect(kept.chains).toHaveLength(1);
+    expect(kept.warnings).toEqual(["nodes.jsonl: skipped 1 unreadable line.", "nodes.jsonl: skipped 1 line(s) without an id and statement."]);
   });
 });
 

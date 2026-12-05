@@ -917,6 +917,18 @@ export class Repo {
     });
   }
 
+  /** The messages a chat shows (and recaps): all of them but what superseded steps left behind. */
+  visibleMessages(chatId: string): Message[] {
+    const superseded = this.supersededMessageIds(chatId);
+    return this.messages(chatId).filter((m) => !superseded.has(m.id));
+  }
+
+  /** A job's status, or null if it's gone (its chat deleted). */
+  jobStatus(jobId: string): JobStatus | null {
+    const row = this.db.prepare("SELECT status FROM jobs WHERE id = ?").get(jobId) as { status: string } | undefined;
+    return row ? (row.status as JobStatus) : null;
+  }
+
   /**
    * Failed or stopped learning steps of a given kind (or all but side questions) are no longer offered for Retry: the
    * learner moved on, or the card settled. Marked "retired", not "not sent": side questions keep their Retry, and a
@@ -925,7 +937,7 @@ export class Repo {
   retireFailedJobs(chatId: string, kind: JobKind | null = null, includeSideQuestions = false): void {
     this.db
       .prepare(
-        `UPDATE jobs SET error = 'retired' WHERE chat_id = ? AND status IN ('failed', 'cancelled') AND coalesce(error, '') <> 'not sent'
+        `UPDATE jobs SET error = 'retired' WHERE chat_id = ? AND status IN ('failed', 'cancelled') AND coalesce(error, '') NOT IN ('not sent', 'superseded')
            ${includeSideQuestions ? "" : "AND kind <> 'chat'"} ${kind ? "AND kind = ?" : ""}`,
       )
       .run(...(kind ? [chatId, kind] : [chatId]));
@@ -940,14 +952,14 @@ export class Repo {
     // Jobs Stop dropped before they ran ("not sent") are never offered again.
     const latestStep = this.db
       .prepare(
-        "SELECT status, input FROM jobs WHERE chat_id = ? AND kind <> 'chat' AND status NOT IN ('queued','running') AND coalesce(error, '') NOT IN ('not sent', 'retired') ORDER BY id DESC LIMIT 1",
+        "SELECT status, input FROM jobs WHERE chat_id = ? AND kind <> 'chat' AND status NOT IN ('queued','running') AND coalesce(error, '') NOT IN ('not sent', 'retired', 'superseded') ORDER BY id DESC LIMIT 1",
       )
       .get(chatId) as Row | undefined;
     if (latestStep && (latestStep.status === "failed" || latestStep.status === "cancelled")) return JSON.parse(str(latestStep.input));
     const answered = new Set<string>();
     const chats = this.db
       .prepare(
-        "SELECT status, input FROM jobs WHERE chat_id = ? AND kind = 'chat' AND status NOT IN ('queued','running') AND coalesce(error, '') NOT IN ('not sent', 'retired') ORDER BY id DESC LIMIT 50",
+        "SELECT status, input FROM jobs WHERE chat_id = ? AND kind = 'chat' AND status NOT IN ('queued','running') AND coalesce(error, '') NOT IN ('not sent', 'retired', 'superseded') ORDER BY id DESC LIMIT 50",
       )
       .all(chatId) as Row[];
     for (const j of chats) {
@@ -970,9 +982,10 @@ export class Repo {
   /** On startup: jobs left running by a crash are discarded; returns them so they can rerun once. */
   discardInterruptedJobs(): { jobId: string; chatId: string; input: unknown; retired: boolean }[] {
     const rows = this.db.prepare("SELECT id, chat_id, input, error FROM jobs WHERE status = 'running'").all() as Row[];
-    // A step already retired (the learner moved on) stays retired: no Retry for it after a restart.
-    for (const r of rows) this.discardJob(str(r.id), "failed", r.error === "retired" ? "retired" : "Lati quit while this was running.");
-    return rows.map((r) => ({ jobId: str(r.id), chatId: str(r.chat_id), input: JSON.parse(str(r.input)) as unknown, retired: r.error === "retired" }));
+    // A step the learner already moved on from stays that way: no Retry for it after a restart.
+    const movedOn = (r: Row) => r.error === "retired" || r.error === "superseded";
+    for (const r of rows) this.discardJob(str(r.id), "failed", movedOn(r) ? "superseded" : "Lati quit while this was running.");
+    return rows.map((r) => ({ jobId: str(r.id), chatId: str(r.chat_id), input: JSON.parse(str(r.input)) as unknown, retired: movedOn(r) }));
   }
 
   // ─── Chats & messages ──────────────────────────────────────────────────
@@ -1017,10 +1030,13 @@ export class Repo {
     return this.cards(chatId, kind, since).length;
   }
 
-  /** Cards of one kind in a chat, oldest first (after `since`, if given), including a job's pending ones. */
+  /** Cards of one kind in a chat, oldest first (after `since`, if given), including a job's pending ones; none from superseded steps. */
   cards(chatId: string, kind: Card["kind"], since: string | null = null): Card[] {
     const out: Card[] = [];
+    // A step the learner moved on from asked nothing that counts (a measuring budget, say), even if deleting it failed.
+    const superseded = this.supersededMessageIds(chatId);
     for (const m of this.messages(chatId)) {
+      if (superseded.has(m.id)) continue;
       if (since && m.createdAt <= since) continue;
       for (const p of m.parts) if (p.type === "card" && p.card.kind === kind) out.push(p.card);
     }
@@ -1128,6 +1144,17 @@ export class Repo {
     return new Set(rows.map((r) => str(r.id)));
   }
 
+  /**
+   * Tutor messages a step the learner moved on from (marked "superseded") left behind, when deleting them failed: never
+   * shown, recapped, or open. "retired" alone (a failed step no longer offered for Retry) keeps what it wrote visible.
+   */
+  supersededMessageIds(chatId: string): Set<string> {
+    const rows = this.db
+      .prepare("SELECT m.id FROM messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = ? AND m.role = 'tutor' AND j.error = 'superseded'")
+      .all(chatId) as Row[];
+    return new Set(rows.map((r) => str(r.id)));
+  }
+
   deleteJobEvidence(jobId: string, claimId: string): void {
     this.db.prepare("DELETE FROM evidence WHERE job_id = ? AND claim_id = ?").run(jobId, claimId);
   }
@@ -1201,7 +1228,10 @@ export class Repo {
 
   /** The newest card still waiting for the learner, if any. */
   openCard(chatId: string): Card | null {
+    // A step the learner moved on from (superseded) leaves no open card, even if deleting it failed.
+    const superseded = this.supersededMessageIds(chatId);
     for (const message of this.messages(chatId).toReversed()) {
+      if (superseded.has(message.id)) continue;
       for (const part of message.parts.toReversed()) {
         if (part.type !== "card") continue;
         const c = part.card;

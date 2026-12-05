@@ -5,7 +5,6 @@ import type {
   CardAnswer,
   CardKind,
   Chat,
-  FailureClass,
   Goal,
   GoalOutline,
   JobKind,
@@ -62,7 +61,8 @@ import {
   type ToolName,
   setAsideCount,
 } from "@lati/learning-core";
-import type { ProviderAdapter, ProviderEvent, ToolResult, TurnTool } from "@lati/providers";
+import { ProviderFailure, type ProviderEvent, type ProviderService, type ToolResult, type TurnTool } from "@lati/providers";
+import { Cause, Effect, Exit, Fiber, Option, Schedule, Stream } from "effect";
 import { newId, nowIso, transaction } from "./db.ts";
 import { deriveGoal, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
 import type { Prompts } from "./prompts.ts";
@@ -96,11 +96,41 @@ export type JobInput =
 type OutlineInput = ToolInput<"set_outline">;
 
 interface ChatRuntime {
-  /** `superseded`: stopped because the learner moved on (skipped measuring, changed the scope); no notice, no Retry. */
-  running: { jobId: string; abort: AbortController; state: JobState; superseded?: boolean } | null;
+  /**
+   * The job being run. `turn`: the fiber running its tutor turns, interrupted to stop it. `stopping`: why it was
+   * interrupted: Stop (or quitting, or the chat deleted), or the learner moved on (skipped measuring, changed the
+   * scope; no notice, no Retry).
+   */
+  running: { jobId: string; state: JobState; turn: Fiber.Fiber<void, ProviderFailure> | null; stopping: "stopped" | "superseded" | null } | null;
   /** Waiting inputs; each is already a "queued" row in the jobs table, so restarts keep them. */
   queue: { input: JobInput; jobId: string }[];
+  /** Runs the queue, one job at a time; null while there's nothing to run. Its fiber is set once forked. */
+  worker: { fiber: Fiber.Fiber<void> | null } | null;
 }
+
+/** A turn's live state: text still streaming, when the provider last said anything, and since when it's retrying. */
+interface TurnState {
+  streaming: string;
+  /** Streamed text the renderer hasn't been sent yet. */
+  unsent: boolean;
+  lastEventAt: number;
+  retryingSince: number | null;
+}
+
+/**
+ * Streaming text goes to the renderer at most this often (it re-renders Markdown and math on each update); what's
+ * pending when a block completes is dropped, since the block itself follows.
+ */
+const DELTA_EVERY = "50 millis";
+
+/** When the watchdogs give up on a turn, and how often they look. */
+export interface Timing {
+  stallMs: number;
+  retryBudgetMs: number;
+  turnLimitMs: number;
+  tickMs: number;
+}
+const TIMING: Timing = { stallMs: STALL_MS, retryBudgetMs: RETRY_BUDGET_MS, turnLimitMs: TURN_LIMIT_MS, tickMs: 5_000 };
 
 interface JobCtx {
   jobId: string;
@@ -125,8 +155,6 @@ interface JobCtx {
   cardUpdates: Map<string, { verdict: Card["verdict"]; feedback: string | null; rubric?: RubricItem[] }>;
   /** Characters of tutor text since the last grade: a check needs teaching (or repair) above it. */
   textSinceGrade: number;
-  lastDeltaAt: number;
-  deltaTimer: ReturnType<typeof setTimeout> | null;
   touchedClaims: Map<string, { kind: CardKind | null; good: boolean | null }>;
   messageId: string | null;
   parts: MessagePart[];
@@ -147,12 +175,14 @@ interface JobCtx {
 
 export interface EngineDeps {
   repo: Repo;
-  provider: ProviderAdapter;
+  provider: ProviderService;
   prompts: Prompts;
   sessionsDir: string;
   emit: (event: ServerEvent) => void;
   /** The user's environment; resolves once the login-shell PATH is known. */
-  env: () => Promise<Record<string, string | undefined>>;
+  env: () => Effect.Effect<Record<string, string | undefined>>;
+  /** The watchdogs' limits (tests make them short). */
+  timing?: Partial<Timing>;
   settings: () => Settings;
 }
 
@@ -170,7 +200,7 @@ export class Engine {
   private rt(chatId: string): ChatRuntime {
     let rt = this.runtimes.get(chatId);
     if (!rt) {
-      rt = { running: null, queue: [] };
+      rt = { running: null, queue: [], worker: null };
       this.runtimes.set(chatId, rt);
     }
     return rt;
@@ -658,10 +688,9 @@ export class Engine {
     rt.queue = keep;
     // A side question being answered isn't part of the step the learner moved on from: let it finish.
     if (rt.running && rt.running.state.kind !== "chat") {
-      rt.running.superseded = true;
       // Marked now, so a quit before the step unwinds still doesn't bring it back as a Retry.
-      this.repo.updateJob(rt.running.jobId, { error: "retired" });
-      rt.running.abort.abort();
+      this.repo.updateJob(rt.running.jobId, { error: "superseded" });
+      this.stopTurn(rt.running, "superseded");
     }
     // A failed learning step of the stage being left is no longer something to retry (side questions keep theirs).
     this.repo.retireFailedJobs(chatId);
@@ -673,7 +702,7 @@ export class Engine {
     // Dropped before they ran: never retried, never recapped to the tutor.
     for (const q of rt.queue) this.repo.updateJob(q.jobId, { status: "cancelled", error: NOT_SENT });
     rt.queue = [];
-    rt.running?.abort.abort();
+    if (rt.running) this.stopTurn(rt.running, "stopped");
     if (dropped > 0 && this.repo.chat(chatId)) {
       this.notice(chatId, "info", dropped === 1 ? "Your waiting message wasn't sent to the tutor. Send it again if you still need it." : `${dropped} waiting messages weren't sent to the tutor. Send them again if you still need them.`);
     }
@@ -687,17 +716,45 @@ export class Engine {
     const rt = this.runtimes.get(chatId);
     if (!rt) return;
     rt.queue = [];
-    if (rt.running) rt.running.abort.abort();
+    if (rt.running) this.stopTurn(rt.running, "stopped");
     else this.runtimes.delete(chatId);
+  }
+
+  /** This job was told to stop (or the learner moved on): its interrupt may not have landed yet. */
+  private isStopping(ctx: JobCtx): boolean {
+    const running = this.runtimes.get(ctx.chat.id)?.running;
+    return running?.jobId === ctx.jobId && running.stopping !== null;
+  }
+
+  /**
+   * Interrupts a job's turn (closing its Claude Code process). Moving on wins over a plain Stop. The interrupt runs
+   * after the caller returns (Effect would otherwise unwind the job, and start the next, inside the caller's own
+   * call), so whatever the caller does next (say, dropping waiting side questions) comes first.
+   */
+  private stopTurn(running: NonNullable<ChatRuntime["running"]>, why: "stopped" | "superseded"): void {
+    if (running.stopping !== "superseded") running.stopping = why;
+    const turn = running.turn;
+    if (turn) Effect.runFork(Effect.yieldNow.pipe(Effect.andThen(Fiber.interrupt(turn))));
   }
 
   private shuttingDown = false;
 
+  /** Jobs being retired right now (the learner moved on): if that throws, the crash path keeps them retired. */
+  private retiring = new Set<string>();
+
+  /** Set once Lati closes for good (the database goes): a called-off quit can't resume after that. */
+  private closed = false;
+
+  /** Lati is closing for good: nothing resumes after this. */
+  close(): void {
+    this.closed = true;
+  }
+
   /** If a quit was called off after shutdown(), start draining again. */
   resume(): void {
-    if (!this.shuttingDown) return;
+    if (!this.shuttingDown || this.closed) return;
     this.shuttingDown = false;
-    for (const [chatId, rt] of this.runtimes) if (!rt.running && rt.queue.length > 0) void this.drain(chatId);
+    for (const chatId of this.runtimes.keys()) this.startWorker(chatId);
   }
 
   anyRunning(): boolean {
@@ -705,14 +762,15 @@ export class Engine {
   }
 
   /**
-   * On quit: stop running turns (closing the Claude Code processes) and record
-   * them as stopped. Queued inputs stay queued; the next launch runs them.
+   * On quit: stops running turns and waits (up to `timeoutMs`) for every worker to finish the job it's on, recording it as
+   * stopped. Queued jobs stay for the next launch. True when every worker finished in time.
    */
-  async shutdown(timeoutMs = 2000): Promise<void> {
+  async shutdown(timeoutMs = 2000): Promise<boolean> {
     this.shuttingDown = true;
-    for (const rt of this.runtimes.values()) rt.running?.abort.abort();
-    const deadline = Date.now() + timeoutMs;
-    while (this.anyRunning() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+    for (const rt of this.runtimes.values()) if (rt.running) this.stopTurn(rt.running, "stopped");
+    const workers = [...this.runtimes.values()].flatMap((rt) => (rt.worker?.fiber ? [rt.worker.fiber] : []));
+    const done = await Effect.runPromise(Fiber.awaitAll(workers).pipe(Effect.timeoutOption(timeoutMs)));
+    return Option.isSome(done);
   }
 
   retry(chatId: string): void {
@@ -740,7 +798,7 @@ export class Engine {
       if (!this.repo.chat(chatId)) continue;
       this.rt(chatId).queue.push({ input: input as JobInput, jobId });
     }
-    for (const [chatId, rt] of this.runtimes) if (!rt.running && rt.queue.length > 0) void this.drain(chatId);
+    for (const chatId of this.runtimes.keys()) this.startWorker(chatId);
   }
 
   /**
@@ -784,23 +842,108 @@ export class Engine {
     const jobId = this.repo.insertJob(chatId, kind, {}, input, "queued");
     rt.queue.push({ input, jobId });
     this.deps.emit({ type: "chat.changed", chatId });
-    // Start on the next tick, outside any transaction the caller holds.
-    if (!rt.running) setTimeout(() => void this.drain(chatId), 0);
+    this.startWorker(chatId);
     return jobId;
   }
 
-  private async drain(chatId: string): Promise<void> {
-    // Deleted before its turn came: nothing to run, and nothing to bring back.
+  /**
+   * The chat's worker: runs its queue, one job at a time, until it's empty (or Lati is quitting). It starts after a
+   * yield, so outside any transaction the caller holds. Each job is taken off the queue and set up in one synchronous
+   * step, so the chat is never seen as idle in between.
+   */
+  private startWorker(chatId: string): void {
     const rt = this.runtimes.get(chatId);
-    if (!rt) return;
-    while (!rt.running && rt.queue.length > 0 && !this.shuttingDown) {
-      const { input, jobId } = rt.queue.shift()!;
-      try {
-        await this.runJob(chatId, input, jobId);
-      } catch (error) {
-        console.error("[lati] job crashed", error);
-      }
+    if (!rt || rt.worker || rt.queue.length === 0 || this.shuttingDown) return;
+    // The worker's own mark, set before it can run: a worker that ends at once (nothing to run) clears only its mark,
+    // never a newer worker's.
+    const mark: { fiber: Fiber.Fiber<void> | null } = { fiber: null };
+    rt.worker = mark;
+    const fiber = Effect.runFork(
+      Effect.gen({ self: this }, function* () {
+        while (rt.queue.length > 0 && !this.shuttingDown && this.runtimes.get(chatId) === rt) {
+          // Each job starts on a later tick: outside any transaction the caller holds, and never inside the call that
+          // ended the job before it.
+          yield* Effect.yieldNow;
+          if (rt.queue.length === 0 || this.shuttingDown || this.runtimes.get(chatId) !== rt) break;
+          const next = rt.queue.shift()!;
+          yield* Effect.suspend(() => {
+            const job = this.prepareJob(chatId, next);
+            return job ? this.runJob(chatId, job) : Effect.void;
+          }).pipe(Effect.catchCause((cause) => Effect.sync(() => this.jobCrashed(chatId, next.jobId, cause))));
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (rt.worker !== mark) return;
+            rt.worker = null;
+            // Something queued while it was finishing.
+            this.startWorker(chatId);
+          }),
+        ),
+      ),
+    );
+    mark.fiber = fiber;
+  }
+
+  /** The chat was deleted while a job ran: forget it, and its tutor's folder (it may have written there while stopping). */
+  private forgetDeleted(chatId: string): void {
+    this.runtimes.delete(chatId);
+    try {
+      rmSync(path.join(this.deps.sessionsDir, chatId), { recursive: true, force: true });
+    } catch (error) {
+      console.warn("[lati] couldn't remove a deleted chat's folder", error);
     }
+  }
+
+  /**
+   * A job that broke Lati's own code (not a provider failure): logged, closed as failed with a notice, and the chat
+   * freed, so it doesn't sit "running" until a restart.
+   */
+  private jobCrashed(chatId: string, jobId: string, cause: Cause.Cause<unknown>): void {
+    console.error("[lati] job crashed", Cause.pretty(cause));
+    const wasRetiring = this.retiring.delete(jobId);
+    const rt = this.runtimes.get(chatId);
+    if (rt?.running?.jobId === jobId) rt.running = null;
+    // Deleted meanwhile: the same cleanup as a job that ends after its chat went.
+    if (!this.repo.chat(chatId)) {
+      this.forgetDeleted(chatId);
+      return;
+    }
+    // The learner had moved on from it, and retiring it failed: it's still retired, never offered for Retry.
+    if (wasRetiring) {
+      try {
+        transaction(this.repo.db, () => {
+          this.repo.discardJob(jobId, "cancelled", "superseded");
+          this.repo.setProviderSession(chatId, null);
+        });
+      } catch (error) {
+        console.error("[lati] couldn't record a retired step", error);
+      }
+      this.deps.emit({ type: "chats.changed" });
+      this.deps.emit({ type: "chat.changed", chatId });
+      return;
+    }
+    // Already settled (committed, stopped or failed, and the error came after, say in a notification): it stands as
+    // recorded, with its own notice.
+    const status = this.repo.jobStatus(jobId);
+    if (status !== "running" && status !== "queued") {
+      this.deps.emit({ type: "graph.changed" });
+      this.deps.emit({ type: "chats.changed" });
+      this.deps.emit({ type: "chat.changed", chatId });
+      return;
+    }
+    try {
+      transaction(this.repo.db, () => {
+        this.repo.discardJob(jobId, "failed", "Lati hit an error running this step.");
+        this.stripJobCards(chatId, jobId);
+        this.repo.setProviderSession(chatId, null);
+        this.repo.insertMessage(chatId, "system", [{ type: "notice", tone: "warning", text: "Lati hit an error running this step. Retry it." }]);
+      });
+    } catch (error) {
+      console.error("[lati] couldn't record a crashed job", error);
+    }
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
   }
 
   // ─── Choosing and running a job ────────────────────────────────────────
@@ -856,11 +999,18 @@ export class Engine {
     }
   }
 
-  private async runJob(chatId: string, input: JobInput, jobId: string): Promise<void> {
+  /**
+   * Takes a queued input up: works out its job (or closes it quietly when there's nothing to run any more), and marks
+   * it running. Synchronous, so nothing can slip in between.
+   */
+  private prepareJob(chatId: string, { input, jobId }: { input: JobInput; jobId: string }): { ctx: JobCtx; input: JobInput; systemPrompt: string } | null {
     const chat = this.repo.chat(chatId);
-    if (!chat) return;
+    if (!chat) return null;
     // Nothing to run for this input (any more): close its queued row quietly.
-    const skip = () => this.repo.updateJob(jobId, { status: "done" });
+    const skip = () => {
+      this.repo.updateJob(jobId, { status: "done" });
+      return null;
+    };
     const kind = this.jobKindFor(chat, input);
     if (!kind) return skip();
     // A milestone that's no longer the current one (switched, dropped) or already drafted; an outline that changed.
@@ -877,7 +1027,7 @@ export class Engine {
         this.repo.removeCard(chatId, answered.id);
         skip();
         this.enqueue(chatId, { type: "continue" });
-        return;
+        return null;
       }
     }
     // A stale Teach card left open (its claim was set aside or marked known) is retired.
@@ -891,8 +1041,7 @@ export class Engine {
     const versions = Object.fromEntries(promptIds.map((id) => [id, this.deps.prompts.version(id)]));
     this.repo.startJob(jobId, kind, versions);
     const rt = this.rt(chatId);
-    const abort = new AbortController();
-    rt.running = { jobId, abort, state: { id: jobId, chatId, kind, status: "running", activity: "Thinking", error: null } };
+    rt.running = { jobId, state: { id: jobId, chatId, kind, status: "running", activity: "Thinking", error: null }, turn: null, stopping: null };
     this.deps.emit({ type: "chats.changed" });
     this.deps.emit({ type: "chat.changed", chatId });
 
@@ -914,8 +1063,6 @@ export class Engine {
       stepKind: "teach",
       cardUpdates: new Map(),
       textSinceGrade: 0,
-      lastDeltaAt: 0,
-      deltaTimer: null,
       touchedClaims: new Map(),
       messageId: null,
       parts: [],
@@ -941,67 +1088,118 @@ export class Engine {
       }
     }
 
-    let failure: { class: FailureClass; message: string } | null = null;
-    try {
+    return { ctx, input, systemPrompt };
+  }
+
+  /**
+   * Runs a prepared job: its tutor turns (with follow-ups for a missing tool) in a fiber of their own, which Stop or
+   * moving on interrupts, then commits what the job wrote or discards it.
+   */
+  private runJob(chatId: string, job: { ctx: JobCtx; input: JobInput; systemPrompt: string }): Effect.Effect<void> {
+    const { ctx, input, systemPrompt } = job;
+    const turns = Effect.gen({ self: this }, function* () {
+      // A throw here is a defect: finishJob reports its message.
       let prompt = this.jobText(ctx, input);
       for (let turn = 1; turn <= MAX_TURNS_PER_JOB; turn++) {
-        this.repo.updateJob(jobId, { turns: turn });
-        failure = await this.runTurn(ctx, systemPrompt, prompt, abort.signal);
-        if (failure || abort.signal.aborted) break;
+        // Stopped (the interrupt lands on a later tick): no follow-up turn starts meanwhile.
+        if (this.isStopping(ctx)) return yield* Effect.interrupt;
+        this.repo.updateJob(ctx.jobId, { turns: turn });
+        yield* this.turn(ctx, systemPrompt, prompt);
         const missing = this.missingTools(ctx);
-        if (missing.length === 0) break;
+        if (missing.length === 0) return;
         if (turn === MAX_TURNS_PER_JOB) {
-          failure = {
-            class: "validation_error",
+          return yield* new ProviderFailure({
+            failure: "validation_error",
             message: `The tutor didn't finish this step (it never called ${missing.join(", ")}). Retry, or rephrase in chat.`,
-          };
-          break;
+          });
         }
         prompt = missingToolFollowUp(missing.join(" and "));
       }
-    } catch (error) {
-      failure = { class: "unknown", message: error instanceof Error ? error.message : String(error) };
-    }
-    // An outline turn that wrote no outline answered the learner (or asked them something): show it.
-    if (!failure && kind === "scope" && !ctx.pendingOutline) {
-      for (const text of ctx.heldText) this.appendPart(ctx, { type: "text", text });
-    }
+    });
+    return Effect.gen({ self: this }, function* () {
+      const running = this.rt(chatId).running!;
+      const fiber = yield* Effect.forkChild(turns);
+      running.turn = fiber;
+      // A Stop that came while the job was being set up.
+      if (running.stopping) yield* Fiber.interrupt(fiber);
+      const exit = yield* Fiber.await(fiber);
+      this.finishJob(chatId, ctx, exit);
+    });
+  }
 
+  /** After the turns: the job's writes are committed, or discarded (stopped, moved on from, or failed). */
+  private finishJob(chatId: string, ctx: JobCtx, exit: Exit.Exit<void, ProviderFailure>): void {
+    const rt = this.rt(chatId);
+    const jobId = ctx.jobId;
+    const kind = ctx.kind;
+    let failure: string | null = null;
     const running = rt.running;
     rt.running = null;
-    if (!this.repo.chat(chatId)) {
-      // The chat was deleted while this ran. Its tutor may have written to its folder while stopping.
-      this.repo.discardJob(jobId, "cancelled", null);
-      this.runtimes.delete(chatId);
-      try {
-        rmSync(path.join(this.deps.sessionsDir, chatId), { recursive: true, force: true });
-      } catch (error) {
-        console.warn("[lati] couldn't remove a deleted chat's folder", error);
+    const stopped = running?.stopping ?? null;
+    if (Exit.isFailure(exit) && Exit.hasInterrupts(exit) && !stopped) {
+      // Interrupted, but not by Stop or moving on: nothing to commit, and Retry runs it again.
+      failure = "This step was cut short. Retry it.";
+    } else if (Exit.isFailure(exit) && !Exit.hasInterrupts(exit)) {
+      const error = Exit.findErrorOption(exit);
+      if (Option.isSome(error)) failure = error.value.message || "This step failed. Retry it.";
+      else {
+        const defect = Cause.squash(exit.cause);
+        failure = (defect instanceof Error ? defect.message : String(defect)) || "This step failed. Retry it.";
       }
+    }
+    if (!this.repo.chat(chatId)) {
+      this.repo.discardJob(jobId, "cancelled", null);
+      this.forgetDeleted(chatId);
       return;
     }
-    const discard = (status: "cancelled" | "failed", message: string | null, notice: MessagePart) => {
-      this.repo.discardJob(jobId, status, message);
-      // Cards from a discarded job point at writes that no longer exist; the
-      // provider session also remembers them, so the next job starts fresh.
-      this.stripJobCards(chatId, jobId);
-      this.repo.setProviderSession(chatId, null);
-      this.repo.insertMessage(chatId, "system", [notice]);
-    };
-    // Stop/quit wins over any error the CLI sent while shutting down (watchdogs abort a separate controller).
-    if (abort.signal.aborted && running?.superseded) {
-      this.repo.discardJob(jobId, "cancelled", "retired");
-      // The learner moved on: what this step half-wrote goes too, cards and text alike.
-      for (const m of this.repo.messagesForJob(chatId, jobId)) this.repo.deleteMessage(m.id);
-      this.repo.setProviderSession(chatId, null);
-    } else if (abort.signal.aborted) {
+    // An outline turn that wrote no outline answered the learner (or asked them something): show it. Saved here, and
+    // announced with everything else at the end (a renderer error can't turn this step into a failure); dropped when
+    // the learner moved on.
+    if (failure === null && stopped !== "superseded" && kind === "scope" && !ctx.pendingOutline) {
+      for (const text of ctx.heldText) this.appendPart(ctx, { type: "text", text }, false);
+    }
+    // Each way out is one transaction: the job is fully settled, or (if it throws) still running, for jobCrashed.
+    const discard = (status: "cancelled" | "failed", message: string | null, notice: MessagePart) =>
+      transaction(this.repo.db, () => {
+        this.repo.discardJob(jobId, status, message);
+        // Cards from a discarded job point at writes that no longer exist; the
+        // provider session also remembers them, so the next job starts fresh.
+        this.stripJobCards(chatId, jobId);
+        this.repo.setProviderSession(chatId, null);
+        this.repo.insertMessage(chatId, "system", [notice]);
+      });
+    // Stop/quit wins over any error the CLI sent while shutting down (the watchdogs fail the turn, they don't stop it).
+    if (stopped === "superseded") {
+      this.retiring.add(jobId);
+      const retire = (withMessages: boolean) =>
+        transaction(this.repo.db, () => {
+          this.repo.discardJob(jobId, "cancelled", "superseded");
+          // The learner moved on: what this step half-wrote goes too, cards and text alike.
+          if (withMessages) for (const m of this.repo.messagesForJob(chatId, jobId)) this.repo.deleteMessage(m.id);
+          this.repo.setProviderSession(chatId, null);
+        });
+      try {
+        retire(true);
+      } catch (error) {
+        // Its leftovers wouldn't go: it's still retired (never offered for Retry), and they're logged.
+        console.error("[lati] couldn't remove a retired step's messages", error);
+        retire(false);
+        // Its cards point at writes that are gone: strip them if that works (its text is hidden from view and recap).
+        try {
+          this.stripJobCards(chatId, jobId);
+        } catch (stripError) {
+          console.error("[lati] couldn't strip a retired step's cards", stripError);
+        }
+      }
+      this.retiring.delete(jobId);
+    } else if (stopped === "stopped") {
       discard("cancelled", null, {
         type: "notice",
         tone: "info",
         text: this.shuttingDown ? "Stopped when Lati quit. Retry to run this step again." : "Stopped. Retry to run this step again.",
       });
-    } else if (failure) {
-      discard("failed", failure.message, { type: "notice", tone: "warning", text: failure.message });
+    } else if (failure !== null) {
+      discard("failed", asErrorText(failure), { type: "notice", tone: "warning", text: failure });
     } else {
       try {
         this.repo.commitJob(
@@ -1009,11 +1207,12 @@ export class Engine {
           () => this.afterCommit(ctx),
           () => this.checkBeforeCommit(ctx),
         );
-        if (ctx.continueAfter) this.enqueue(chatId, { type: "continue" });
       } catch (error) {
         const message = error instanceof Error ? error.message : `Couldn't save this step: ${String(error)}`;
-        discard("failed", message, { type: "notice", tone: "warning", text: message });
+        discard("failed", asErrorText(message), { type: "notice", tone: "warning", text: message });
       }
+      // Saved: what follows (the next step queued) can't undo it.
+      if (this.repo.jobStatus(jobId) === "done" && ctx.continueAfter) this.enqueue(chatId, { type: "continue" });
     }
     this.deps.emit({ type: "graph.changed" });
     this.deps.emit({ type: "chats.changed" });
@@ -1143,144 +1342,133 @@ export class Engine {
 
   // ─── One provider turn ─────────────────────────────────────────────────
 
-  private async runTurn(ctx: JobCtx, systemPrompt: string, prompt: string, signal: AbortSignal): Promise<{ class: FailureClass; message: string } | null> {
+  /**
+   * One provider turn. Its events stream in (text, activity, the session); it fails with a `ProviderFailure` from the
+   * provider, or from a watchdog: no events for STALL_MS, Claude retrying for longer than RETRY_BUDGET_MS, or the
+   * turn running past TURN_LIMIT_MS. A lost session is run once more from a recap. Stop interrupts it, which closes the
+   * provider's process.
+   */
+  private turn(ctx: JobCtx, systemPrompt: string, prompt: string): Effect.Effect<void, ProviderFailure> {
     const chatId = ctx.chat.id;
-    const cwd = path.join(this.deps.sessionsDir, chatId);
-    mkdirSync(cwd, { recursive: true });
-    const tools = this.toolsFor(ctx);
-    const turnAbort = new AbortController();
-    const onParentAbort = () => turnAbort.abort();
-    signal.addEventListener("abort", onParentAbort, { once: true });
-
-    let streaming = "";
-    let lastEventAt = Date.now();
-    let retryingSince: number | null = null;
-    let stalled = false;
-    let overBudget = false;
-    let overTime = false;
-    const startedAt = Date.now();
-    const watchdog = setInterval(() => {
-      if (Date.now() - startedAt > TURN_LIMIT_MS) {
-        overTime = true;
-        turnAbort.abort();
-      }
-      if (Date.now() - lastEventAt > STALL_MS) {
-        stalled = true;
-        turnAbort.abort();
-      }
-      if (retryingSince !== null && Date.now() - retryingSince > RETRY_BUDGET_MS) {
-        overBudget = true;
-        turnAbort.abort();
-      }
-    }, 5_000);
-
-    const env = await this.deps.env();
-    const run = async (resume: string | null, text: string): Promise<{ class: FailureClass; message: string; sessionLost?: boolean } | null> => {
-      for await (const event of this.deps.provider.runTurn({
-        cwd,
-        resumeSessionId: resume,
-        systemPrompt,
-        prompt: text,
-        model: this.deps.settings().tutorModel,
-        tools,
-        signal: turnAbort.signal,
-        env,
-      })) {
-        lastEventAt = Date.now();
-        const result = this.onProviderEvent(ctx, event, {
-          getStreaming: () => streaming,
-          setStreaming: (s) => (streaming = s),
-          setRetrying: (on) => (retryingSince = on ? (retryingSince ?? Date.now()) : null),
-        });
-        if (result) return result;
-      }
-      return null;
-    };
-
-    try {
+    const timing = { ...TIMING, ...this.deps.timing };
+    const live: TurnState = { streaming: "", unsent: false, lastEventAt: Date.now(), retryingSince: null };
+    // Everything the turn does, setup included (a hung environment or Keychain lookup is caught by the watchdog too).
+    const work = Effect.gen({ self: this }, function* () {
+      const cwd = path.join(this.deps.sessionsDir, chatId);
+      mkdirSync(cwd, { recursive: true });
+      const tools = this.toolsFor(ctx);
+      const env = yield* this.deps.env();
+      // Sends streaming text to the renderer, for as long as this turn runs.
+      const sendDelta = Effect.sync(() => {
+        if (!live.unsent || ctx.askedCard || !ctx.messageId) return;
+        live.unsent = false;
+        this.deps.emit({ type: "chat.delta", chatId, messageId: ctx.messageId, partIndex: ctx.parts.length, text: live.streaming });
+      });
+      yield* Effect.forkScoped(sendDelta.pipe(Effect.repeat(Schedule.spaced(DELTA_EVERY))));
+      // Never launches Claude for a job told to stop (setup can finish in the gap before the interrupt lands).
+      const shouldStart = () => !this.isStopping(ctx);
+      const launch = (resume: string | null, text: string) =>
+        shouldStart()
+          ? this.deps.provider.runTurn({ cwd, resumeSessionId: resume, systemPrompt, prompt: text, model: this.deps.settings().tutorModel, tools, env, shouldStart })
+          : Stream.fromEffect(Effect.interrupt);
+      const run = (resume: string | null, text: string) =>
+        launch(resume, text).pipe(
+            Stream.runForEach((event) =>
+              Effect.sync(() => {
+                live.lastEventAt = Date.now();
+                // Events that arrive between Stop and its interrupt are dropped.
+                if (!this.isStopping(ctx)) this.onProviderEvent(ctx, event, live);
+              }),
+            ),
+          );
       const session = this.repo.providerSession(chatId);
       // A fresh session (first turn, lost session, or after a discarded job) gets a recap of the chat.
-      let failure = await run(session, session ? prompt : this.withRecap(ctx, prompt));
-      if (failure?.sessionLost && !signal.aborted && !turnAbort.signal.aborted) {
-        this.repo.setProviderSession(chatId, null);
-        failure = await run(null, this.withRecap(ctx, prompt));
+      yield* run(session, session ? prompt : this.withRecap(ctx, prompt)).pipe(
+        Effect.catchIf(
+          (failure) => failure.sessionLost === true,
+          () =>
+            Effect.suspend(() => {
+              // Stopped meanwhile: no fresh session is opened.
+              if (this.isStopping(ctx)) return Effect.interrupt;
+              // The provider just answered (that the session is gone): the fresh attempt starts its own stall clock.
+              live.lastEventAt = Date.now();
+              this.repo.setProviderSession(chatId, null);
+              return run(null, this.withRecap(ctx, prompt));
+            }),
+        ),
+      );
+    });
+    const watchdog = Effect.gen(function* () {
+      while (true) {
+        yield* Effect.sleep(timing.tickMs);
+        if (Date.now() - live.lastEventAt > timing.stallMs) {
+          return yield* new ProviderFailure({ failure: "stalled", message: "The tutor stopped responding for 3 minutes. Retry, or check Claude Code." });
+        }
+        if (live.retryingSince !== null && Date.now() - live.retryingSince > timing.retryBudgetMs) {
+          return yield* new ProviderFailure({ failure: "provider_error", message: "Claude kept retrying for 10 minutes, so this step was stopped. Retry later." });
+        }
       }
-      if (overTime) return { class: "stalled", message: "This step ran for 20 minutes without finishing, so it was stopped. Retry it." };
-      if (stalled) return { class: "stalled", message: "The tutor stopped responding for 3 minutes. Retry, or check Claude Code." };
-      if (overBudget) return { class: "provider_error", message: "Claude kept retrying for 10 minutes, so this step was stopped. Retry later." };
-      if (failure) return { class: failure.class, message: failure.message };
-      return null;
-    } finally {
-      clearInterval(watchdog);
-      if (ctx.deltaTimer) clearTimeout(ctx.deltaTimer);
-      ctx.deltaTimer = null;
-      signal.removeEventListener("abort", onParentAbort);
-      const superseded = this.runtimes.get(chatId)?.running?.superseded === true;
-      if (streaming.trim() && !ctx.askedCard && !superseded && this.repo.chat(chatId)) {
-        if (ctx.holdText) ctx.heldText.push(streaming);
-        else this.appendPart(ctx, { type: "text", text: streaming });
-      }
-    }
+    });
+    return Effect.raceFirst(Effect.scoped(work), watchdog).pipe(
+      Effect.timeoutOrElse({
+        duration: timing.turnLimitMs,
+        orElse: () => Effect.fail(new ProviderFailure({ failure: "stalled", message: "This step ran for 20 minutes without finishing, so it was stopped. Retry it." })),
+      }),
+      // However the turn ended: text still streaming is kept (held, or shown), unless the learner moved on.
+      Effect.ensuring(
+        Effect.sync(() => {
+          const superseded = this.runtimes.get(chatId)?.running?.stopping === "superseded";
+          if (live.streaming.trim() && !ctx.askedCard && !superseded && this.repo.chat(chatId)) {
+            if (ctx.holdText) ctx.heldText.push(live.streaming);
+            else this.appendPart(ctx, { type: "text", text: live.streaming });
+          }
+        }),
+      ),
+    );
   }
 
-  private onProviderEvent(
-    ctx: JobCtx,
-    event: ProviderEvent,
-    s: { getStreaming: () => string; setStreaming: (v: string) => void; setRetrying: (on: boolean) => void },
-  ): { class: FailureClass; message: string; sessionLost?: boolean } | null {
+  private onProviderEvent(ctx: JobCtx, event: ProviderEvent, s: TurnState): void {
     const chatId = ctx.chat.id;
     switch (event.type) {
       case "session":
         this.repo.setProviderSession(chatId, event.sessionId);
-        return null;
+        return;
       case "text-delta": {
-        s.setRetrying(false);
+        s.retryingSince = null;
         // A card is the last thing in a turn; text after it is dropped. Held text isn't streamed.
-        if (ctx.askedCard) return null;
+        if (ctx.askedCard) return;
         if (ctx.holdText) {
-          s.setStreaming(s.getStreaming() + event.text);
-          return null;
+          s.streaming += event.text;
+          return;
         }
-        const next = s.getStreaming() + event.text;
-        s.setStreaming(next);
-        const messageId = this.ensureMessage(ctx);
+        s.streaming += event.text;
+        this.ensureMessage(ctx);
         this.setActivity(chatId, null);
-        // At most ~20 updates a second (the renderer re-renders markdown and math on each),
-        // with a trailing send so the end of the text never waits for the next block.
-        const send = () => {
-          ctx.lastDeltaAt = Date.now();
-          ctx.deltaTimer = null;
-          if (!ctx.askedCard) this.deps.emit({ type: "chat.delta", chatId, messageId, partIndex: ctx.parts.length, text: s.getStreaming() });
-        };
-        if (Date.now() - ctx.lastDeltaAt >= 50) send();
-        else ctx.deltaTimer ??= setTimeout(send, 50);
-        return null;
+        // The turn's ticker sends it (at most every DELTA_EVERY).
+        s.unsent = true;
+        return;
       }
       case "text":
-        s.setStreaming("");
-        // The block is complete: drop any pending streaming update so the activity line can show again.
-        if (ctx.deltaTimer) clearTimeout(ctx.deltaTimer);
-        ctx.deltaTimer = null;
-        ctx.lastDeltaAt = 0;
-        if (ctx.askedCard) return null;
+        s.streaming = "";
+        // The block is complete: no streaming update is pending, so the activity line can show again.
+        s.unsent = false;
+        if (ctx.askedCard) return;
         if (ctx.holdText) ctx.heldText.push(event.text);
         else this.appendPart(ctx, { type: "text", text: event.text });
-        return null;
+        return;
       case "tool-call":
       case "heartbeat":
-        return null;
+        return;
       case "activity":
         this.setActivity(chatId, event.label);
-        return null;
+        return;
       case "retry":
-        s.setRetrying(true);
+        s.retryingSince ??= Date.now();
         this.setActivity(chatId, event.message);
-        return null;
+        return;
       case "done":
-        s.setRetrying(false);
-        return null;
-      case "error":
-        return { class: event.failure, message: event.message, ...(event.sessionLost ? { sessionLost: true } : {}) };
+        s.retryingSince = null;
+        return;
     }
   }
 
@@ -1298,17 +1486,18 @@ export class Engine {
     return ctx.messageId;
   }
 
-  private appendPart(ctx: JobCtx, part: MessagePart): void {
+  /** `notify`: tell the renderer now (false: the caller announces it later). */
+  private appendPart(ctx: JobCtx, part: MessagePart, notify = true): void {
     const id = this.ensureMessage(ctx);
     ctx.parts.push(part);
     if (part.type === "text") ctx.textSinceGrade += part.text.trim().length;
     this.repo.updateMessageParts(id, ctx.parts);
-    this.deps.emit({ type: "chat.changed", chatId: ctx.chat.id });
+    if (notify) this.deps.emit({ type: "chat.changed", chatId: ctx.chat.id });
   }
 
   private withRecap(ctx: JobCtx, prompt: string): string {
     const dropped = this.repo.droppedMessageIds(ctx.chat.id);
-    const history = this.repo.messages(ctx.chat.id).filter((m) => m.id !== ctx.messageId && !dropped.has(m.id));
+    const history = this.repo.visibleMessages(ctx.chat.id).filter((m) => m.id !== ctx.messageId && !dropped.has(m.id));
     if (!history.some((m) => m.role === "tutor")) return prompt;
     return `${this.recap(history)}\n\n${prompt}`;
   }
@@ -1573,7 +1762,7 @@ export class Engine {
       handler: async (raw: unknown): Promise<ToolResult> => {
         // A call that arrives after the job ended must not write rows nobody will commit or discard.
         const live = this.runtimes.get(ctx.chat.id)?.running;
-        if (live?.jobId !== ctx.jobId || live.abort.signal.aborted) {
+        if (live?.jobId !== ctx.jobId || live.stopping !== null) {
           return { text: "Error: this step has ended. Stop here.", isError: true };
         }
         try {
@@ -2654,6 +2843,12 @@ export class Engine {
 }
 
 export class ToolError extends Error {}
+
+/** The words Lati itself writes in a job's error column to mean something (moved on from, never sent, no Retry). */
+const MARKERS = new Set(["superseded", "retired", "not sent"]);
+
+/** A failure's text, as stored: never one of the markers (a provider could fail with any text). */
+const asErrorText = (message: string) => (MARKERS.has(message.trim().toLowerCase()) ? `Failed: ${message}` : message);
 
 /** A tree goal's milestone (or final task) is held: reached in writing, never just set aside. */
 const targetHeld = (states: readonly { target: boolean; known: boolean }[]) => states.some((s) => s.target && s.known);

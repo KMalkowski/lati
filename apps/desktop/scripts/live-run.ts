@@ -2,15 +2,16 @@
 //   node apps/desktop/scripts/live-run.ts <dataDir> "<goal>" [answers…]
 // Starts a goal, then answers each open card in turn with the given answers
 // ("text|confidence|reasoning"). Prints the transcript as it goes.
-import { ClaudeAdapter } from "@lati/providers";
+import { claudeProvider } from "@lati/providers";
+import { Effect } from "effect";
 import { LatiApp } from "../src/server/app.ts";
 import { loadShellEnv } from "../src/server/shell-env.ts";
 
 const [dataDir, goal, ...answers] = process.argv.slice(2);
 if (!dataDir || !goal) throw new Error("usage: live-run.ts <dataDir> <goal> [answers…]");
-const env = await loadShellEnv(process.env);
-const app = new LatiApp(dataDir, new ClaudeAdapter(), Promise.resolve(env), { homeDir: env.HOME ?? "", pickFolder: async () => null, pickSaveFile: async () => null }, () => {});
-await app.start();
+const env = await Effect.runPromise(loadShellEnv(process.env));
+const app = new LatiApp(dataDir, claudeProvider(), Promise.resolve(env), { homeDir: env.HOME ?? "", pickFolder: async () => null, pickSaveFile: async () => null }, () => {});
+app.start();
 
 const idle = async (chatId: string) => {
   while (app.engine.jobState(chatId) || app.engine.queued(chatId) > 0) await new Promise((r) => setTimeout(r, 250));

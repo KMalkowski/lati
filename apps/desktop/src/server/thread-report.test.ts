@@ -2,14 +2,15 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ProviderAdapter } from "@lati/providers";
+import type { ProviderService } from "@lati/providers";
+import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import { LatiApp } from "./app.ts";
 import { listThreads, threadReport } from "./thread-report.ts";
 
-const idle: ProviderAdapter = {
+const idle: ProviderService = {
   id: "claude",
-  detect: async () => ({ id: "claude", name: "Fake", installed: true, version: "test", path: "/fake", authenticated: true, message: null }),
+  detect: () => Effect.succeed({ id: "claude", name: "Fake", installed: true, version: "test", path: "/fake", authenticated: true, message: null }),
   runTurn: () => {
     throw new Error("no turns in these tests");
   },

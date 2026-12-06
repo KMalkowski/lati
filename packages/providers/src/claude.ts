@@ -187,11 +187,12 @@ export class ClaudeAdapter {
               options: {
                 cwd: input.cwd,
                 model: input.model,
+                ...(input.effort ? { effort: input.effort } : {}),
                 ...(input.resumeSessionId ? { resume: input.resumeSessionId } : {}),
                 systemPrompt: input.systemPrompt,
-                tools: BUILT_IN_TOOLS,
-                allowedTools: [...BUILT_IN_TOOLS, `mcp__${MCP_SERVER}`],
-                disallowedTools: DISALLOWED_TOOLS,
+                tools: input.noWeb ? [] : BUILT_IN_TOOLS,
+                allowedTools: [...(input.noWeb ? [] : BUILT_IN_TOOLS), `mcp__${MCP_SERVER}`],
+                disallowedTools: input.noWeb ? [...DISALLOWED_TOOLS, ...BUILT_IN_TOOLS] : DISALLOWED_TOOLS,
                 permissionMode: "dontAsk",
                 // Don't load the user's CLAUDE.md, hooks or MCP servers into the tutor.
                 settingSources: [],

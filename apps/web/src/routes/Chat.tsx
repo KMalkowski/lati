@@ -494,7 +494,7 @@ function MessageRow(props: {
   return (
     <div className="my-4 space-y-3">
       {message.parts.map((p, i) => (
-        <TutorPart key={i} part={p} {...props} latest={props.tree.latest === `${message.id}:${i}`} />
+        <TutorPart key={i} part={p} {...props} chatId={message.chatId} latest={props.tree.latest === `${message.id}:${i}`} />
       ))}
       {props.streaming && <Markdown text={props.streaming} className="caret" />}
     </div>
@@ -503,6 +503,7 @@ function MessageRow(props: {
 
 function TutorPart(props: {
   part: MessagePart;
+  chatId: string;
   openCardId: string | null;
   lastCardId: string | null;
   running: boolean;
@@ -526,6 +527,7 @@ function TutorPart(props: {
     return (
       <CardView
         card={card}
+        chatId={props.chatId}
         active={card.id === props.openCardId || (card.kind === "problem" && card.id === props.lastCardId)}
         // While the tutor works (say, on a side question) the form stays, with what they've typed; only sending waits.
         locked={props.running}

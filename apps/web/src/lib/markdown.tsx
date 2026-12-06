@@ -1,10 +1,6 @@
 import DOMPurify from "dompurify";
-import { Marked } from "marked";
-import markedKatex from "marked-katex-extension";
 import { memo, useMemo } from "react";
-
-const marked = new Marked({ gfm: true, breaks: false });
-marked.use(markedKatex({ throwOnError: false, nonStandard: true }));
+import { parseMarkdown } from "./markdown-parse.ts";
 
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   // Never load remote images from tutor text (the CSP blocks them too).
@@ -16,8 +12,7 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
 });
 
 export function renderMarkdown(text: string): string {
-  const html = marked.parse(text, { async: false });
-  return DOMPurify.sanitize(html, { USE_PROFILES: { html: true, mathMl: true, svg: true } });
+  return DOMPurify.sanitize(parseMarkdown(text), { USE_PROFILES: { html: true, mathMl: true, svg: true } });
 }
 
 export const Markdown = memo(function Markdown({ text, className = "" }: { text: string; className?: string }) {

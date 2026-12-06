@@ -1,5 +1,6 @@
 import {
   CONFIDENT,
+  type AsideMessage,
   type Card,
   type Chat,
   type ChatKind,
@@ -1063,6 +1064,19 @@ export class Repo {
   /** Renames the chat only; the goal keeps the learner's own words, which every job uses. */
   renameChat(chatId: string, title: string): void {
     this.db.prepare("UPDATE chats SET title = ?, updated_at = ? WHERE id = ?").run(title, nowIso(), chatId);
+  }
+
+  // ─── Quick questions ("Ask") ──────────────────────────────────────────
+
+  insertAside(chatId: string, cardId: string, role: AsideMessage["role"], text: string): AsideMessage {
+    const message: AsideMessage = { id: newId(), role, text, createdAt: nowIso() };
+    this.db.prepare("INSERT INTO asides (id, chat_id, card_id, role, text, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(message.id, chatId, cardId, role, text, message.createdAt);
+    return message;
+  }
+
+  asides(chatId: string, cardId: string): AsideMessage[] {
+    const rows = this.db.prepare("SELECT id, role, text, created_at FROM asides WHERE chat_id = ? AND card_id = ? ORDER BY id").all(chatId, cardId) as Row[];
+    return rows.map((r) => ({ id: str(r.id), role: str(r.role) as AsideMessage["role"], text: str(r.text), createdAt: str(r.created_at) }));
   }
 
   deleteChat(chatId: string): void {

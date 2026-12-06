@@ -536,12 +536,21 @@ export type PromptId = z.infer<typeof PromptId>;
 export const TutorModel = z.enum(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
 export type TutorModel = z.infer<typeof TutorModel>;
 
+/** How hard the model thinks. "auto" sends nothing and leaves it to Claude Code's default for the model. */
+export const Effort = z.enum(["auto", "low", "medium", "high", "xhigh", "max"]);
+export type Effort = z.infer<typeof Effort>;
+
 /** How Lati reaches Claude: your Claude account login, a proxy (such as CLIProxyAPI), or account first then proxy. */
 export const ClaudeConnection = z.enum(["auto", "account", "proxy"]);
 export type ClaudeConnection = z.infer<typeof ClaudeConnection>;
 
 export const Settings = z.object({
+  /** The tutor: drafting, measuring, teaching, practice and grading. */
   tutorModel: TutorModel,
+  tutorEffort: Effort,
+  /** Quick questions about a card ("Ask"): a separate, faster chat. */
+  quickModel: TutorModel,
+  quickEffort: Effort,
   claudeConnection: ClaudeConnection,
   /** Base URL of a Claude-compatible proxy, e.g. a CLIProxyAPI server. */
   claudeProxyUrl: z.string().nullable(),
@@ -603,6 +612,9 @@ export const RpcInputs = {
   /** One chat, or a whole sidebar section ("Delete all finished"). */
   "chats.delete": z.object({ chatIds: z.array(Id).min(1).max(5_000) }),
   "chats.read": z.object({ chatId: Id }),
+  /** Quick questions about one card, in their own small chat. */
+  "asides.get": z.object({ chatId: Id, cardId: Id }),
+  "asides.send": z.object({ chatId: Id, cardId: Id, text: z.string().trim().min(1).max(4_000) }),
   "goals.planAction": z.object({
     goalId: Id,
     claimId: Id,
@@ -643,6 +655,9 @@ export const RpcInputs = {
   "prompts.reset": z.object({ id: PromptId }),
   "settings.save": z.object({
     tutorModel: TutorModel.optional(),
+    tutorEffort: Effort.optional(),
+    quickModel: TutorModel.optional(),
+    quickEffort: Effort.optional(),
     claudeConnection: ClaudeConnection.optional(),
     claudeProxyUrl: z
       .string()
@@ -686,6 +701,8 @@ export interface RpcOutputs {
   "chats.rename": { ok: true };
   "chats.delete": { ok: true };
   "chats.read": { ok: true };
+  "asides.get": AsideView;
+  "asides.send": { ok: true };
   "goals.planAction": { ok: true };
   "goals.start": { ok: true };
   "goals.skipMeasure": { ok: true };
@@ -739,12 +756,29 @@ export type RpcResult<M extends RpcMethod> =
   | { ok: true; value: RpcOutputs[M] }
   | { ok: false; error: string };
 
+/** One message in a card's quick-question chat. "error": the helper couldn't answer (shown, never sent back to it). */
+export interface AsideMessage {
+  id: string;
+  role: "user" | "helper" | "error";
+  text: string;
+  createdAt: string;
+}
+
+export interface AsideView {
+  messages: AsideMessage[];
+  /** A reply is being written; `streaming` is what's arrived so far. */
+  running: boolean;
+  streaming: string;
+}
+
 /** Push events (main → renderer). Payloads stay small; the renderer refetches. */
 export type ServerEvent =
   | { type: "chat.changed"; chatId: string }
   /** Streaming text of the block that will become part `partIndex` of the message. */
   | { type: "chat.delta"; chatId: string; messageId: string; partIndex: number; text: string }
   | { type: "chats.changed" }
+  | { type: "aside.changed"; chatId: string; cardId: string }
+  | { type: "aside.delta"; chatId: string; cardId: string; text: string }
   | { type: "graph.changed" }
   | { type: "providers.changed" };
 

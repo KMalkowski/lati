@@ -1,10 +1,12 @@
 import { mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import type {
+  AsideView,
   Card,
   CardAnswer,
   CardKind,
   Chat,
+  Effort,
   Goal,
   GoalOutline,
   JobKind,
@@ -27,8 +29,10 @@ import {
   TOOL_DESCRIPTIONS,
   TOOLS_BY_JOB,
   ToolInputs,
+  asideJob,
   chatJob,
   choiceKey,
+  HELPER_PROMPT,
   bracket,
   decideAfterCheck,
   depthsFromTargets,
@@ -55,6 +59,7 @@ import {
   teachJob,
   TRADEOFF_ID,
   type AnsweredCard,
+  type OpenCardInfo,
   type ClaimLine,
   type GoalClaimState,
   type ToolInput,
@@ -67,6 +72,17 @@ import { newId, nowIso, transaction } from "./db.ts";
 import { deriveGoal, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
 import type { Prompts } from "./prompts.ts";
 import { isTreeGoal, LoopError, type GoalClaimRow, type Repo } from "./repo.ts";
+
+/** A settings effort as the provider takes it: "auto" sends nothing (Claude Code's default for the model). */
+export function effortOf(effort: Effort): { effort?: Exclude<Effort, "auto"> } {
+  return effort === "auto" ? {} : { effort };
+}
+
+/** Longest a quick-helper answer may take. */
+const ASIDE_LIMIT = "3 minutes";
+
+/** Most quick questions kept per card (each one resends the small chat so far). */
+const MAX_ASIDE_HISTORY = 20;
 
 /** Most new ideas one milestone's branch drafts at once. */
 export const MAX_BRANCH_IDEAS = 25;
@@ -755,6 +771,124 @@ export class Engine {
     this.closed = true;
   }
 
+  // ─── Quick questions ("Ask") ─────────────────────────────────────────────
+  // A card's own small chat, answered by the quick model. It runs beside the tutor, never in its queue, and never
+  // touches the lesson: the learner's questions only travel with the card's answer.
+
+  /** Answers being written, by card: the fiber and the text so far. */
+  private asideRuns = new Map<string, { fiber: Fiber.Fiber<void>; text: string }>();
+
+  aside(chatId: string, cardId: string): AsideView {
+    const run = this.asideRuns.get(cardId);
+    return { messages: this.repo.asides(chatId, cardId), running: run !== undefined, streaming: run?.text ?? "" };
+  }
+
+  askAside(chatId: string, cardId: string, question: string): void {
+    if (this.closed || this.shuttingDown) throw new Error("Lati is closing.");
+    const chat = this.mustChat(chatId);
+    const found = this.repo.findCard(chatId, cardId);
+    if (!found) throw new Error("That card no longer exists.");
+    if (this.asideRuns.has(cardId)) throw new Error("Wait for the answer to your last question.");
+    const history = this.repo.asides(chatId, cardId);
+    if (history.filter((m) => m.role === "user").length >= MAX_ASIDE_HISTORY) throw new Error("That's a lot of questions on one card: ask the tutor in the chat instead.");
+    const { card } = found;
+    const open = card.answer === null || (card.kind === "problem" && card.verdict === null);
+    const prompt = asideJob({
+      card: this.openCardInfo(chat, card),
+      lesson: this.lessonBefore(chatId, found.message, cardId),
+      answered:
+        !open && card.answer
+          ? {
+              answer: card.answer.dontKnow ? "I don't know" : [card.answer.choice, card.answer.text, card.answer.reasoning].filter((x) => x && x.trim()).join(" · ") || "(no text)",
+              verdict: card.verdict,
+              feedback: card.feedback,
+              solution: card.modelSolution,
+            }
+          : null,
+      history: history.flatMap((m) => (m.role === "error" ? [] : [{ role: m.role, text: m.text }])),
+      question,
+    });
+    this.repo.insertAside(chatId, cardId, "user", question);
+    const changed = () => this.deps.emit({ type: "aside.changed", chatId, cardId });
+    const settings = this.deps.settings();
+    const blocks: string[] = [];
+    let current = "";
+    let unsent = false;
+    const shown = () => [...blocks, current].filter((t) => t.trim()).join("\n\n");
+    const work = Effect.gen({ self: this }, function* () {
+      const cwd = path.join(this.deps.sessionsDir, chatId);
+      mkdirSync(cwd, { recursive: true });
+      const env = yield* this.deps.env();
+      const sendDelta = Effect.sync(() => {
+        const run = this.asideRuns.get(cardId);
+        if (!unsent || !run) return;
+        unsent = false;
+        run.text = shown();
+        this.deps.emit({ type: "aside.delta", chatId, cardId, text: run.text });
+      });
+      yield* Effect.forkScoped(sendDelta.pipe(Effect.repeat(Schedule.spaced(DELTA_EVERY))));
+      yield* this.deps.provider
+        .runTurn({ cwd, resumeSessionId: null, systemPrompt: HELPER_PROMPT, prompt, model: settings.quickModel, ...effortOf(settings.quickEffort), tools: [], env, noWeb: true })
+        .pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              if (event.type === "text-delta") {
+                current += event.text;
+                unsent = true;
+              } else if (event.type === "text") {
+                blocks.push(event.text);
+                current = "";
+                unsent = true;
+              }
+            }),
+          ),
+        );
+    });
+    const program = Effect.scoped(work).pipe(
+      Effect.timeoutOrElse({ duration: ASIDE_LIMIT, orElse: () => Effect.fail(new ProviderFailure({ failure: "stalled", message: "The helper took too long to answer. Ask again." })) }),
+      Effect.exit,
+      Effect.flatMap((exit) =>
+        Effect.sync(() => {
+          this.asideRuns.delete(cardId);
+          // Interrupted: Lati is quitting, so nothing more is written.
+          if (Exit.hasInterrupts(exit)) return;
+          // The chat may have been deleted meanwhile (its asides went with it).
+          if (!this.repo.chat(chatId)) return;
+          const text = shown().trim();
+          if (Exit.isSuccess(exit) && text) this.repo.insertAside(chatId, cardId, "helper", text);
+          else if (Exit.isSuccess(exit)) this.repo.insertAside(chatId, cardId, "error", "The helper didn't answer. Ask again.");
+          else {
+            const failure = Option.getOrUndefined(Exit.findErrorOption(exit));
+            this.repo.insertAside(chatId, cardId, "error", failure?.message?.trim() || "The helper hit an error. Ask again.");
+          }
+          changed();
+        }),
+      ),
+    );
+    // Registered before it starts, so a second question can't slip in; it runs on a later tick, outside the caller.
+    const fiber = Effect.runFork(Effect.yieldNow.pipe(Effect.andThen(program)));
+    this.asideRuns.set(cardId, { fiber, text: "" });
+    changed();
+  }
+
+  /** The tutor's text that led up to a card: its own message's text before it, or the tutor message before that. */
+  private lessonBefore(chatId: string, message: Message, cardId: string): string {
+    const before: string[] = [];
+    for (const part of message.parts) {
+      if (part.type === "card" && part.card.id === cardId) break;
+      if (part.type === "text") before.push(part.text);
+    }
+    if (before.join("").trim()) return before.join("\n\n");
+    const messages = this.repo.visibleMessages(chatId);
+    const at = messages.findIndex((m) => m.id === message.id);
+    for (let i = at - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.role !== "tutor") continue;
+      return m.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n\n");
+    }
+    return "";
+  }
+
   /** If a quit was called off after shutdown(), start draining again. */
   resume(): void {
     if (!this.shuttingDown || this.closed) return;
@@ -773,7 +907,10 @@ export class Engine {
   async shutdown(timeoutMs = 2000): Promise<boolean> {
     this.shuttingDown = true;
     for (const rt of this.runtimes.values()) if (rt.running) this.stopTurn(rt.running, "stopped");
-    const workers = [...this.runtimes.values()].flatMap((rt) => (rt.worker?.fiber ? [rt.worker.fiber] : []));
+    // Quick-helper answers stop too (deferred, like a turn's interrupt: finalizers run outside this call).
+    const asides = [...this.asideRuns.values()].map((run) => run.fiber);
+    for (const fiber of asides) Effect.runFork(Effect.yieldNow.pipe(Effect.andThen(Fiber.interrupt(fiber))));
+    const workers = [...this.runtimes.values()].flatMap((rt) => (rt.worker?.fiber ? [rt.worker.fiber] : [])).concat(asides);
     const done = await Effect.runPromise(Fiber.awaitAll(workers).pipe(Effect.timeoutOption(timeoutMs)));
     return Option.isSome(done);
   }
@@ -1400,7 +1537,7 @@ export class Engine {
       const shouldStart = () => !this.isStopping(ctx);
       const launch = (resume: string | null, text: string) =>
         shouldStart()
-          ? this.deps.provider.runTurn({ cwd, resumeSessionId: resume, systemPrompt, prompt: text, model: this.deps.settings().tutorModel, tools, env, shouldStart })
+          ? this.deps.provider.runTurn({ cwd, resumeSessionId: resume, systemPrompt, prompt: text, model: this.deps.settings().tutorModel, ...effortOf(this.deps.settings().tutorEffort), tools, env, shouldStart })
           : Stream.fromEffect(Effect.interrupt);
       const run = (resume: string | null, text: string) =>
         launch(resume, text).pipe(
@@ -1718,15 +1855,35 @@ export class Engine {
     return { review, retest, fresh: fresh.filter((id) => !review.includes(id) && !retest.includes(id)), due: due.length > 0 };
   }
 
-  private toAnswered(card: Card | null): AnsweredCard | null {
+  private toAnswered(chatId: string, card: Card | null): AnsweredCard | null {
     if (!card?.answer) return null;
-    return { id: card.id, kind: card.kind, question: card.question, choices: card.choices, answer: card.answer, answerKey: card.modelSolution, ...(card.rubric ? { rubric: card.rubric } : {}) };
+    // What they asked the quick helper about this card before answering.
+    const asked = this.repo
+      .asides(chatId, card.id)
+      .filter((m) => m.role === "user")
+      .map((m) => m.text);
+    return {
+      id: card.id,
+      kind: card.kind,
+      question: card.question,
+      choices: card.choices,
+      answer: card.answer,
+      answerKey: card.modelSolution,
+      ...(card.rubric ? { rubric: card.rubric } : {}),
+      ...(asked.length > 0 ? { asked } : {}),
+    };
+  }
+
+  /** An open card, as side questions and the quick helper see it. */
+  private openCardInfo(chat: Chat, card: Card): OpenCardInfo {
+    const target = card.kind === "check" && chat.goalId !== null && this.isTarget(chat.goalId, card.claimIds[0]!);
+    return { kind: card.kind, question: card.question, choices: card.choices, target };
   }
 
   private jobText(ctx: JobCtx, input: JobInput): string {
     const chat = ctx.chat;
     const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
-    const answered = this.toAnswered(ctx.answered);
+    const answered = this.toAnswered(chat.id, ctx.answered);
     switch (ctx.kind) {
       case "scope":
         return outlineJob({
@@ -1781,7 +1938,7 @@ export class Engine {
       case "chat": {
         const open = this.openCard(chat.id);
         const stage = chat.kind === "goal" ? (goal?.stage ?? "draft") : chat.kind;
-        return chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open?.question ?? null });
+        return chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open ? this.openCardInfo(chat, open) : null });
       }
     }
   }
@@ -2038,6 +2195,9 @@ export class Engine {
     }
     if (ctx.kind === "teach" && !ctx.checkStep && input.kind === "check" && ctx.goalId && ctx.currentClaimId && this.isTarget(ctx.goalId, ctx.currentClaimId)) {
       throw new ToolError("This is one of the goal's targets: end your turn after teaching (or repairing) it, with no card. Lati asks its check next, in its own step.");
+    }
+    if (input.kind === "predict" && ctx.textSinceGrade === 0) {
+      throw new ToolError("Set up the new case in your reply first (a sentence or two; text after a card is never shown), then ask the prediction.");
     }
     if (input.kind === "check" && ctx.textSinceGrade < 40 && !ctx.checkStep) {
       throw new ToolError("Teach before you check: write the explanation (or the repair) in your reply first (your thinking isn't shown to the learner), then ask the check.");

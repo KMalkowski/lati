@@ -30,6 +30,10 @@ export interface TurnInput {
   model: string;
   tools: TurnTool[];
   env: Record<string, string | undefined>;
+  /** How hard the model thinks; unset leaves it to Claude Code's default for the model. */
+  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  /** Leave out web search and fetch (a quick answer from what's on the page). */
+  noWeb?: boolean;
   /** Asked right before the agent is launched: false (the step was stopped meanwhile) and nothing is launched. */
   shouldStart?: () => boolean;
 }

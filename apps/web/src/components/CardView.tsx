@@ -1,9 +1,12 @@
 import type { Card, CardAnswer, Confidence } from "@lati/contracts";
 import { CONFIDENCE_LEVELS, CONFIDENT, confidenceLabel, isGuess as guessed } from "@lati/contracts/confidence";
-import { Check, ChevronRight, CircleHelp, Eye, Lightbulb, PenLine, Plus, Puzzle, X } from "lucide-react";
+import { Check, ChevronRight, CircleHelp, Eye, Info, Keyboard, Lightbulb, MessageCircleQuestion, PenLine, Plus, Puzzle, X } from "lucide-react";
 import { type RefObject, useEffect, useId, useRef, useState } from "react";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
+import { unescapeNewlines } from "../lib/unescape.ts";
+import { AskDialog } from "./AskDialog.tsx";
+import { HelpPopover } from "./HelpPopover.tsx";
 
 const KIND: Record<Card["kind"], { label: string; icon: typeof Lightbulb; tone: string }> = {
   measure: { label: "Where you are", icon: CircleHelp, tone: "text-accent" },
@@ -21,6 +24,8 @@ const drafts = new Map<string, { choice: string | null; text: string; confidence
 
 export function CardView(props: {
   card: Card;
+  /** The chat the card is in: "Ask" opens its quick-question chat. */
+  chatId?: string;
   active: boolean;
   /** Measure: "Question 2 · at most 3 more", shown in the header of the open question. */
   progress?: string | null;
@@ -36,6 +41,7 @@ export function CardView(props: {
   const Icon = meta.icon;
   const isProblem = card.kind === "problem";
   const open = props.active && (card.answer === null || (isProblem && card.verdict === null));
+  const [asking, setAsking] = useState(false);
   // An open card is one focus scope: clicking anywhere on it (header, question, form) brings its keys back.
   const scopeRef = useRef<HTMLDivElement>(null);
 
@@ -52,16 +58,35 @@ export function CardView(props: {
         <Icon size={14} className={meta.tone} />
         <span className="text-[12px] font-medium tracking-wide text-ink-2 uppercase">{meta.label}</span>
         {open && props.progress && <span className="text-[12px] text-ink-2 tabular-nums">· {props.progress}</span>}
-        {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && !card.rubric && isGuess(card.answer)} unconfirmed={card.unconfirmed === true} />}
+        <div className="ml-auto flex items-center gap-1">
+          {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && !card.rubric && isGuess(card.answer)} unconfirmed={card.unconfirmed === true} />}
+          {props.chatId && (
+            <button
+              type="button"
+              onClick={() => setAsking(true)}
+              title="Something unclear? Ask a quick question about this card"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-ink-2 transition hover:bg-raised hover:text-ink"
+            >
+              <MessageCircleQuestion size={13} /> Ask
+            </button>
+          )}
+          {open && <KeysHelp card={card} />}
+        </div>
       </div>
+      {asking && props.chatId && <AskDialog chatId={props.chatId} card={card} open={open} onClose={() => setAsking(false)} />}
       <div className="px-4 pt-3 pb-4">
-        <Markdown text={card.question} />
+        <Markdown text={unescapeNewlines(card.question)} />
         {open ? (
           <>
             {isProblem && card.answer && (
               <div className="mt-3 rounded-lg bg-raised px-3 py-2 text-[12.5px] text-ink-2">
                 <span className="text-ink-3">Last attempt: </span>
-                <span className="selectable whitespace-pre-wrap">{card.answer.reveal ? "Asked for the solution" : card.answer.dontKnow ? "Asked for a hint" : card.answer.choice ?? card.answer.text}</span>
+                {/* The tutor's choice text gets its line breaks; the learner's own typing is shown exactly as typed. */}
+                {!card.answer.reveal && !card.answer.dontKnow && card.answer.choice ? (
+                  <Markdown text={unescapeNewlines(card.answer.choice)} className="!text-[12.5px] text-ink-2" />
+                ) : (
+                  <span className="selectable whitespace-pre-wrap">{card.answer.reveal ? "Asked for the solution" : card.answer.dontKnow ? "Asked for a hint" : card.answer.text}</span>
+                )}
               </div>
             )}
             <AnswerForm card={card} onAnswer={props.onAnswer} locked={props.locked ?? false} scopeRef={scopeRef} />
@@ -106,7 +131,7 @@ function VerdictBadge({ verdict, guess, unconfirmed }: { verdict: NonNullable<Ca
         ? { label: "Right · not counted yet", cls: "bg-parked-soft text-parked", icon: CircleHelp }
         : map[verdict];
   return (
-    <span className={cx("ml-auto inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium", v.cls)}>
+    <span className={cx("inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium", v.cls)}>
       <v.icon size={11} strokeWidth={2.6} />
       {v.label}
     </span>
@@ -126,7 +151,7 @@ function AnsweredView({ card }: { card: Card }) {
           <span className="text-ink-2 italic">{card.kind === "predict" ? "Skipped: explain it" : card.kind === "problem" ? "Asked for a hint" : "I don't know"}</span>
         ) : (
           <>
-            {a.choice && <Markdown text={a.choice} className="!text-[13.5px] font-medium" />}
+            {a.choice && <Markdown text={unescapeNewlines(a.choice)} className="!text-[13.5px] font-medium" />}
             {a.text && <div className="selectable whitespace-pre-wrap text-ink">{a.text}</div>}
           </>
         )}
@@ -137,7 +162,7 @@ function AnsweredView({ card }: { card: Card }) {
           </div>
         )}
       </div>
-      {card.feedback && <Markdown text={card.feedback} className="!text-[13px] text-ink-2" />}
+      {card.feedback && <Markdown text={unescapeNewlines(card.feedback)} className="!text-[13px] text-ink-2" />}
       {/* What the answer was graded on: shown only once it's graded (before, it would give the answer away). */}
       {card.verdict && card.rubric && card.rubric.length > 0 && <Rubric items={card.rubric} />}
       {card.verdict && card.modelSolution && (
@@ -147,7 +172,7 @@ function AnsweredView({ card }: { card: Card }) {
           </button>
           {showKey && (
             <div className="mt-2 rounded-lg border border-line px-3 py-2.5">
-              <Markdown text={card.modelSolution} />
+              <Markdown text={unescapeNewlines(card.modelSolution)} />
             </div>
           )}
         </div>
@@ -234,8 +259,6 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
       }
       setConfidence(null);
       setTried(false);
-      // The reason box is gone, and a removed node doesn't always fire blur.
-      setTypingHere(false);
       if (how !== "hint") drafts.delete(card.id);
     } finally {
       setBusy(false);
@@ -286,27 +309,13 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
     return () => window.removeEventListener("keydown", onKey);
   }, [card.choices, needsConfidence, scopeRef]);
 
-  // Keys that work where focus is: in a text box only ⌘↵ does; elsewhere in a choice card, letters and digits too.
-  const [typingHere, setTypingHere] = useState(false);
-  const keysHint = (
-    <span className="ml-auto text-[11.5px] text-ink-2" aria-hidden>
-      {card.choices && !typingHere ? (
-        <>
-          Keys: <Kbd>A</Kbd>–<Kbd>{String.fromCharCode(64 + card.choices.length)}</Kbd> pick
-          {needsConfidence && (
-            <>
-              {" "}· <Kbd>1</Kbd>–<Kbd>5</Kbd> how sure
-            </>
-          )}{" "}
-          · <Kbd>⌘↵</Kbd> answer
-        </>
-      ) : (
-        <>
-          <Kbd>⌘↵</Kbd> answer
-        </>
-      )}
-    </span>
-  );
+  /** "Remove reason": the reason box goes, with what was in it (hidden text is never sent), and the card's keys work again. */
+  const removeReason = () => {
+    setText("");
+    setShowWhy(false);
+    setTried(false);
+    scopeRef.current?.focus({ preventScroll: true });
+  };
 
   return (
     <div className="mt-3 space-y-3">
@@ -328,7 +337,7 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
                 {String.fromCharCode(65 + i)}
               </span>
               <span className="min-w-0">
-                <Markdown text={c} className="!text-[13.5px] !leading-snug" />
+                <Markdown text={unescapeNewlines(c)} className="!text-[13.5px] !leading-snug" />
               </span>
             </button>
           ))}
@@ -339,14 +348,20 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
           <button type="button" onClick={() => setShowWhy(true)} className="inline-flex items-center gap-1 text-[12.5px] text-ink-2 transition hover:text-ink">
             <Plus size={13} /> Add a reason
           </button>
-          {keysHint}
         </div>
       ) : (
+        <div className="relative">
         <textarea
           ref={textRef}
           value={text}
-          onFocus={() => setTypingHere(true)}
-          onBlur={() => setTypingHere(false)}
+          onKeyDown={(e) => {
+            // Esc on an empty reason box closes it.
+            if (e.key === "Escape" && card.choices && !text.trim()) {
+              e.preventDefault();
+              e.stopPropagation();
+              removeReason();
+            }
+          }}
           onChange={(e) => {
             setText(e.target.value);
             // Starting over clears the "pick how sure" nudge until they try to answer again.
@@ -366,11 +381,20 @@ function AnswerForm(props: { card: Card; onAnswer: (a: CardAnswer) => Promise<un
           }
           className={cx(
             "block w-full rounded-lg border border-line bg-canvas px-3 py-2 outline-none placeholder:text-ink-3 focus:border-line-strong",
-            card.choices ? "resize-none text-[13px] text-ink-2" : "resize-y text-[13.5px]",
+            card.choices ? "resize-none pr-24 text-[13px] text-ink-2" : "resize-y text-[13.5px]",
           )}
         />
+        {card.choices && (
+          <button
+            type="button"
+            onClick={removeReason}
+            className="absolute top-1.5 right-1.5 inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11.5px] text-ink-3 transition hover:bg-raised hover:text-ink-2"
+          >
+            <X size={11} /> Remove reason
+          </button>
+        )}
+        </div>
       )}
-      {(showWhy || !card.choices) && <div className="-mt-1.5 flex">{keysHint}</div>}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         {needsConfidence && <ConfidenceScale value={confidence} onChange={setConfidence} nudge={tried && missingConfidence} guessZone={!card.rubric} />}
         <div className="ml-auto flex items-center gap-2">
@@ -432,8 +456,15 @@ function ConfidenceScale({ value, onChange, nudge, guessZone }: { value: Confide
   }, [value]);
   return (
     <div className="flex items-center gap-2.5">
-      <span id={labelId} className="text-[12.5px] text-ink-2">
-        How sure?
+      <span className="flex items-center">
+        <span id={labelId} className="text-[12.5px] text-ink-2">
+          How sure?
+        </span>
+        <HelpPopover label="About how sure" icon={<Info size={13} />} className="size-5">
+          {guessZone
+            ? "How sure are you? 1–2 count as a guess: a right answer won't mark the idea known."
+            : "How sure are you? It's recorded with your answer; this one is graded on its criteria."}
+        </HelpPopover>
       </span>
       <div role="radiogroup" aria-labelledby={labelId} className="flex overflow-hidden rounded-lg border border-line-strong">
         {CONFIDENCE_LEVELS.map((c, i) => {
@@ -476,7 +507,7 @@ function ConfidenceScale({ value, onChange, nudge, guessZone }: { value: Confide
           );
         })}
       </div>
-      <span className="w-[10.5rem] text-[12px] leading-tight" aria-live="polite">
+      <span className={cx("text-[12px] leading-tight", (value !== null || nudge) && "w-[10.5rem]")} aria-live="polite">
         {value !== null ? (
           <>
             <span className="font-medium text-ink">{confidenceLabel(value)}</span>
@@ -488,9 +519,7 @@ function ConfidenceScale({ value, onChange, nudge, guessZone }: { value: Confide
             <span className="block font-medium text-ink">Pick how sure you are</span>
             {guessZone && <span className="block text-parked">1–2 count as a guess</span>}
           </>
-        ) : (
-          guessZone && <span className="text-parked">1–2 count as a guess</span>
-        )}
+        ) : null}
       </span>
     </div>
   );
@@ -507,6 +536,30 @@ function QuietButton(props: { children: React.ReactNode; onClick: () => void; di
     >
       {props.children}
     </button>
+  );
+}
+
+/** The keys that work on this card, behind a small keyboard icon. */
+function KeysHelp({ card }: { card: Card }) {
+  const confidence = card.kind !== "predict";
+  return (
+    <HelpPopover label="Keyboard shortcuts" icon={<Keyboard size={14} />}>
+      <div className="space-y-1">
+        {card.choices && (
+          <div>
+            <Kbd>A</Kbd>–<Kbd>{String.fromCharCode(64 + card.choices.length)}</Kbd> pick an answer
+          </div>
+        )}
+        {confidence && (
+          <div>
+            <Kbd>1</Kbd>–<Kbd>5</Kbd> how sure{card.choices ? "" : " (outside the text box)"}
+          </div>
+        )}
+        <div>
+          <Kbd>⌘↵</Kbd> {card.kind === "predict" ? "commit your guess" : card.kind === "problem" ? "submit" : "answer"}
+        </div>
+      </div>
+    </HelpPopover>
   );
 }
 

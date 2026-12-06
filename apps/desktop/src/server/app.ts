@@ -21,7 +21,15 @@ import { isTreeGoal, Repo } from "./repo.ts";
 import { planDelete, runDelete } from "./graph-delete.ts";
 import { chatView, claimDetail, goalView, graphView, topicClaimIds } from "./views.ts";
 
-export const DEFAULT_SETTINGS: Settings = { tutorModel: "claude-sonnet-5-5", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false };
+export const DEFAULT_SETTINGS: Settings = {
+  tutorModel: "claude-sonnet-5-5",
+  tutorEffort: "auto",
+  quickModel: "claude-haiku-5-5",
+  quickEffort: "low",
+  claudeConnection: "auto",
+  claudeProxyUrl: null,
+  claudeProxyTokenSet: false,
+};
 
 /** Settings row holding the proxy token, encrypted by the host (the macOS Keychain). Never sent to the renderer. */
 const PROXY_TOKEN_KEY = "claudeProxyTokenEnc";
@@ -156,6 +164,9 @@ export class LatiApp {
     const raw = this.repo.settings(DEFAULT_SETTINGS) as Settings & Record<string, unknown>;
     return {
       tutorModel: raw.tutorModel,
+      tutorEffort: raw.tutorEffort,
+      quickModel: raw.quickModel,
+      quickEffort: raw.quickEffort,
       claudeConnection: raw.claudeConnection,
       claudeProxyUrl: raw.claudeProxyUrl,
       claudeProxyTokenSet: typeof raw[PROXY_TOKEN_KEY] === "string",
@@ -286,6 +297,15 @@ export class LatiApp {
         const { chatId } = input as RpcInput<"chats.read">;
         repo.markChatRead(chatId);
         this.emit({ type: "chats.changed" });
+        return { ok: true };
+      }
+      case "asides.get": {
+        const { chatId, cardId } = input as RpcInput<"asides.get">;
+        return engine.aside(chatId, cardId);
+      }
+      case "asides.send": {
+        const { chatId, cardId, text } = input as RpcInput<"asides.send">;
+        engine.askAside(chatId, cardId, text);
         return { ok: true };
       }
       case "chats.rename": {

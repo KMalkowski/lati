@@ -357,6 +357,19 @@ const MIGRATIONS: Migration[] = [
     // Who set an idea aside: the learner's own choice stays when a stuck milestone is tried again.
     add("goal_log", "by_learner", "INTEGER NOT NULL DEFAULT 0");
   },
+  // 14: quick questions about a card ("Ask"): their own small chat, answered by the quick model. Never part of the
+  // tutor's conversation; the questions travel with the card's answer.
+  `
+  CREATE TABLE IF NOT EXISTS asides (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    card_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'helper', 'error')),
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS asides_card ON asides(card_id, id);
+  `,
 ];
 
 function changeLogTriggers(table: string): string {

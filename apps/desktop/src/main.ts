@@ -232,16 +232,12 @@ if (isPrimary) app.whenReady().then(async () => {
   mainWindow = createWindow();
 
   // On the way out (after any running turns were stopped): stop the engine and close the database. Every quit
-  // request waits for that one cleanup, and the quit goes through once it has settled.
+  // request waits for that one cleanup, then the app exits. It exits rather than calling quit() again: a quit
+  // started again after will-quit was prevented never finished (the windows were gone, the process stayed).
   let disposing: Promise<void> | null = null;
-  let disposed = false;
   app.on("will-quit", (event) => {
-    if (disposed) return;
     event.preventDefault();
-    disposing ??= runtime.dispose().finally(() => {
-      disposed = true;
-      app.quit();
-    });
+    disposing ??= runtime.dispose().finally(() => app.exit(0));
   });
 
   app.on("activate", () => {

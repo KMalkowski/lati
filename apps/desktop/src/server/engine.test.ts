@@ -31,6 +31,7 @@ class FakeProvider implements ProviderService {
   readonly id = "claude" as const;
   scripts: Script[] = [];
   prompts: string[] = [];
+  inputs: TurnInput[] = [];
 
   detect(): Effect.Effect<ProviderStatus> {
     return Effect.succeed({ id: "claude", name: "Fake", installed: true, version: "test", path: "/fake", authenticated: true, message: null });
@@ -57,6 +58,7 @@ class FakeProvider implements ProviderService {
 
   private async *events(input: TurnInput, signal: AbortSignal): AsyncIterable<ProviderEvent> {
     this.prompts.push(input.prompt);
+    this.inputs.push(input);
     const script = this.scripts.shift();
     if (!script) throw new Error(`No script left for prompt:\n${input.prompt}`);
     // Events the script emits are yielded in order; `say` resolves once the engine has consumed it.
@@ -289,9 +291,10 @@ describe("engine: the learning loop", () => {
     expect(plan.plan.find((p) => p.claim.name === "Bits")!.covered).toBe(true);
 
     // Teach Routing: predict, then three missed checks.
-    provider.scripts.push(async ({ call, input }) => {
+    provider.scripts.push(async ({ call, input, say }) => {
       expect(input.prompt).toContain("Claim to teach now");
       expect(input.prompt).toContain("placed: rely on it");
+      await say("Two networks, one packet.");
       await call("ask", { kind: "predict", question: "Guess: how does a packet find its way?", claimIds: [id("Routing")] });
       return "";
     });
@@ -1089,7 +1092,8 @@ describe("engine: the learning loop", () => {
     app.repo.addGoalClaim(goal.id, a.id, "draft", 1, null);
     app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
-    provider.scripts.push(async ({ call }) => {
+    provider.scripts.push(async ({ call, say }) => {
+      await say("A case to start from.");
       await call("ask", { kind: "predict", question: "Guess what A says?", claimIds: [a.id] });
       return "";
     });
@@ -1813,7 +1817,8 @@ describe("engine: the learning loop", () => {
     app.repo.addGoalClaim(goal.id, t.id, "target", 0, null);
     app.repo.insertEvidence({ claimId: t.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
     app.repo.updateGoal(goal.id, { stage: "plan" });
-    provider.scripts.push(async ({ call }) => {
+    provider.scripts.push(async ({ call, say }) => {
+      await say("A case to start from.");
       await call("ask", { kind: "predict", question: "What would happen?", claimIds: [t.id] });
       return "";
     });
@@ -1968,10 +1973,11 @@ describe("where you are: clicks place, written answers settle", () => {
     await idle(app, g.chat.id);
     expect(app.engine.openCardId(g.chat.id)).toBe(probe.id);
     // It misses: A is no longer placed, and it's taught before T.
-    provider.scripts.push(async ({ call }) => {
+    provider.scripts.push(async ({ call, say }) => {
       const res = await call("grade", { cardId: probe.id, verdict: "wrong" });
       expect(res).toContain("Next claim");
       expect(res).toContain(`[${g.a.id}]`);
+      await say("Not quite. Here's a case for A.");
       await call("ask", { kind: "predict", question: "Guess why A holds?", claimIds: [g.a.id] });
       return "";
     });
@@ -3852,4 +3858,135 @@ describe("LearnHarness import", () => {
     expect(detail.status).toBe("unknown");
     expect((await app.handle("graph.search", { query: "packets" })).length).toBeGreaterThan(0);
   });
+});
+
+describe("explanations and quick questions", () => {
+  /** A goal in Teach with A to learn (a premise of the target T), and the turn that opens on it. */
+  function teaching() {
+    const ctx = setup();
+    const { app } = ctx;
+    const a = app.repo.insertClaim({ name: "A", statement: "A holds here.", jobId: null });
+    const t = app.repo.insertClaim({ name: "T", statement: "T holds here.", jobId: null });
+    app.repo.insertEdge(a.id, t.id, null);
+    const chat = app.repo.insertChat("goal", "Learn A");
+    const goal = app.repo.insertGoal(chat.id, "Learn A");
+    app.repo.setChatGoal(chat.id, goal.id);
+    app.repo.addGoalClaim(goal.id, t.id, "target", 0, null);
+    app.repo.addGoalClaim(goal.id, a.id, "draft", 1, null);
+    app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    app.repo.updateGoal(goal.id, { stage: "plan" });
+    return { ...ctx, a, t, chat, goal };
+  }
+
+  async function asideDone(app: LatiApp, chatId: string, cardId: string) {
+    for (let i = 0; i < 200; i++) {
+      if (!app.engine.aside(chatId, cardId).running) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error("the helper never finished");
+  }
+
+  it("refuses a prediction with nothing written before it, and takes one after a short lead-in", async () => {
+    const { app, provider, a, chat, goal } = teaching();
+    provider.scripts.push(async ({ call, say }) => {
+      await expect(call("ask", { kind: "predict", question: "Guess what A says?", claimIds: [a.id] })).rejects.toThrow(/Set up the new case/);
+      await say("Both recipes have eight slots.");
+      await call("ask", { kind: "predict", question: "Guess what A says?", claimIds: [a.id] });
+      return "";
+    });
+    app.engine.startTeaching(goal.id, null);
+    await idle(app, chat.id);
+    expect(lastCard(app, chat.id).kind).toBe("predict");
+  });
+
+  it("runs the tutor at its effort, and the quick helper on its own model, effort and no web", async () => {
+    const { app, provider, a, chat, goal } = teaching();
+    await app.handle("settings.save", { tutorEffort: "high", quickModel: "claude-haiku-5-5", quickEffort: "low" });
+    provider.scripts.push(async ({ call, say }) => {
+      await say("Two recipes, one rule.");
+      await call("ask", { kind: "predict", question: "Guess what A says?", claimIds: [a.id] });
+      return "";
+    });
+    app.engine.startTeaching(goal.id, null);
+    await idle(app, chat.id);
+    expect(provider.inputs.at(-1)!.effort).toBe("high");
+    expect(provider.inputs.at(-1)!.model).toBe("claude-sonnet-5-5");
+    const card = lastCard(app, chat.id);
+
+    provider.scripts.push(async ({ say }) => {
+      await say("It asks what you'd expect A to do in that case.");
+      return "";
+    });
+    await app.handle("asides.send", { chatId: chat.id, cardId: card.id, text: "What is it asking?" });
+    expect(app.engine.aside(chat.id, card.id).running).toBe(true);
+    await asideDone(app, chat.id, card.id);
+    const helper = provider.inputs.at(-1)!;
+    expect(helper.model).toBe("claude-haiku-5-5");
+    expect(helper.effort).toBe("low");
+    expect(helper.noWeb).toBe(true);
+    expect(helper.tools).toEqual([]);
+    expect(helper.resumeSessionId).toBeNull();
+    // The helper sees the lesson and the card, and is told a prediction is a guess: no answer given away.
+    expect(helper.prompt).toContain("Two recipes, one rule.");
+    expect(helper.prompt).toContain("Guess what A says?");
+    expect(helper.prompt).toContain("open prediction");
+    const view = await app.handle("asides.get", { chatId: chat.id, cardId: card.id });
+    expect(view.messages.map((m) => [m.role, m.text])).toEqual([
+      ["user", "What is it asking?"],
+      ["helper", "It asks what you'd expect A to do in that case."],
+    ]);
+    // The tutor's own conversation is untouched: no session, no message, no job.
+    expect(app.repo.messages(chat.id).some((m) => m.role === "user")).toBe(false);
+    expect(app.engine.queued(chat.id)).toBe(0);
+
+    // A follow-up resends the small chat so far.
+    provider.scripts.push(async ({ say }) => {
+      await say("Yes.");
+      return "";
+    });
+    await app.handle("asides.send", { chatId: chat.id, cardId: card.id, text: "So just a guess?" });
+    await asideDone(app, chat.id, card.id);
+    expect(provider.inputs.at(-1)!.prompt).toContain("Learner: What is it asking?");
+    expect(provider.inputs.at(-1)!.prompt).toContain("You: It asks what you'd expect A to do");
+
+    // Answering the card tells the tutor what they asked.
+    provider.scripts.push(async ({ input, call, say }) => {
+      expect(input.prompt).toContain("they asked a quick helper");
+      expect(input.prompt).toContain("- What is it asking?");
+      expect(input.prompt).toContain("- So just a guess?");
+      await say("Your guess was close; here is what A says and why it has to be so.");
+      await call("ask", { kind: "check", question: "Check A", claimIds: [a.id] });
+      return "";
+    });
+    app.engine.answerCard(chat.id, card.id, { ...answer(3), confidence: null });
+    await idle(app, chat.id);
+    expect(lastCard(app, chat.id).kind).toBe("check");
+  });
+
+  it("allows one helper answer at a time per card, and records a failure as an error line", async () => {
+    const { app, provider, a, chat, goal } = teaching();
+    provider.scripts.push(async ({ call, say }) => {
+      await say("A case.");
+      await call("ask", { kind: "predict", question: "Guess?", claimIds: [a.id] });
+      return "";
+    });
+    app.engine.startTeaching(goal.id, null);
+    await idle(app, chat.id);
+    const card = lastCard(app, chat.id);
+    let release!: () => void;
+    provider.scripts.push(async () => {
+      await new Promise<void>((r) => (release = r));
+      throw new Error("Claude Code process exited with code 1");
+    });
+    await app.handle("asides.send", { chatId: chat.id, cardId: card.id, text: "One?" });
+    await expect(app.handle("asides.send", { chatId: chat.id, cardId: card.id, text: "Two?" })).rejects.toThrow(/Wait for the answer/);
+    // The helper's turn has started once the fake has seen its prompt.
+    for (let i = 0; i < 100 && provider.inputs.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+    release();
+    await asideDone(app, chat.id, card.id);
+    const view = app.engine.aside(chat.id, card.id);
+    expect(view.messages.map((m) => m.role)).toEqual(["user", "error"]);
+    expect(view.messages[1]!.text).toMatch(/exited with code 1/);
+  });
+
 });

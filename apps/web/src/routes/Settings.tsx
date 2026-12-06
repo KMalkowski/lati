@@ -1,4 +1,4 @@
-import type { ClaudeConnection, ImportResult, PromptView, ServerEvent, Settings, TutorModel } from "@lati/contracts";
+import type { ClaudeConnection, Effort, ImportResult, PromptView, ServerEvent, Settings, TutorModel } from "@lati/contracts";
 import { CheckCircle2, CircleAlert, Download, FileJson, RefreshCw, RotateCcw } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { cx } from "../lib/format.ts";
@@ -10,13 +10,33 @@ const MODELS: { id: TutorModel; label: string; note: string }[] = [
   { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", note: "Fastest; best for light topics" },
 ];
 
+/** For quick questions, speed matters most. */
+const QUICK_NOTES: Record<TutorModel, string> = {
+  "claude-haiku-5-5": "Recommended: answers in a few seconds",
+  "claude-sonnet-5-5": "Slower, more careful answers",
+  "claude-opus-5-5": "Slowest; rarely needed for a quick question",
+};
+
+const EFFORTS: { id: Effort; label: string }[] = [
+  { id: "auto", label: "Auto" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Extra high" },
+  { id: "max", label: "Max" },
+];
+
 const refresh = (e: ServerEvent) => e.type === "providers.changed" || e.type === "graph.changed";
 
 export function SettingsPage() {
   const { data, reload } = useRpc("app.bootstrap", {}, refresh);
   const claude = data?.providers.find((p) => p.id === "claude");
   const refreshProviders = useAction(() => rpc("providers.refresh", {}));
-  const saveModel = useAction((tutorModel: TutorModel) => rpc("settings.save", { tutorModel }));
+  const save = useAction((patch: Partial<Pick<Settings, "tutorModel" | "tutorEffort" | "quickModel" | "quickEffort">>) => rpc("settings.save", patch));
+  const saveAndReload = async (patch: Parameters<typeof save.run>[0]) => {
+    await save.run(patch);
+    reload();
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -63,33 +83,29 @@ export function SettingsPage() {
             <p className="mt-2 text-[12px] text-ink-3">Codex and Antigravity come next. The tutor runs in an empty folder with file and command tools turned off. It can search and read the web, and use Lati's graph tools.</p>
           </Section>
 
-          <Section title="Tutor model" description="Used for drafting, measuring, teaching, practice and grading.">
-            <div className="grid gap-2">
-              {MODELS.map((m) => (
-                <label
-                  key={m.id}
-                  className={cx(
-                    "flex cursor-pointer items-center gap-3 rounded-xl border bg-surface px-4 py-3 transition",
-                    data?.settings.tutorModel === m.id ? "border-accent ring-2 ring-accent/15" : "border-line hover:border-line-strong",
-                  )}
-                >
-                  <input
-                    type="radio"
-                    name="model"
-                    checked={data?.settings.tutorModel === m.id}
-                    onChange={async () => {
-                      await saveModel.run(m.id);
-                      reload();
-                    }}
-                    className="accent-[var(--color-accent)]"
-                  />
-                  <div>
-                    <div className="text-[13px] font-medium text-ink">{m.label}</div>
-                    <div className="text-[12px] text-ink-2">{m.note}</div>
-                  </div>
-                </label>
-              ))}
-            </div>
+          <Section title="Tutor" description="Drafts goals, finds where you are, teaches, runs practice and grades. Higher reasoning thinks longer before each reply and uses your limits faster.">
+            {data && (
+              <ModelPicker
+                name="tutor"
+                model={data.settings.tutorModel}
+                effort={data.settings.tutorEffort}
+                onModel={(tutorModel) => void saveAndReload({ tutorModel })}
+                onEffort={(tutorEffort) => void saveAndReload({ tutorEffort })}
+              />
+            )}
+          </Section>
+
+          <Section title="Quick questions" description="Answers “Ask” on a card: a small, separate chat about that question. A fast model keeps it snappy; the tutor's lesson isn't touched.">
+            {data && (
+              <ModelPicker
+                name="quick"
+                notes={QUICK_NOTES}
+                model={data.settings.quickModel}
+                effort={data.settings.quickEffort}
+                onModel={(quickModel) => void saveAndReload({ quickModel })}
+                onEffort={(quickEffort) => void saveAndReload({ quickEffort })}
+              />
+            )}
           </Section>
 
           <ImportSection claimCount={data?.claimCount ?? 0} />
@@ -102,6 +118,54 @@ export function SettingsPage() {
 
           <AboutSection />
         </div>
+      </div>
+    </div>
+  );
+}
+
+function ModelPicker(props: { name: string; notes?: Record<TutorModel, string>; model: TutorModel; effort: Effort; onModel: (m: TutorModel) => void; onEffort: (e: Effort) => void }) {
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-2">
+        {MODELS.map((m) => (
+          <label
+            key={m.id}
+            className={cx(
+              "flex cursor-pointer items-center gap-3 rounded-xl border bg-surface px-4 py-3 transition",
+              props.model === m.id ? "border-accent ring-2 ring-accent/15" : "border-line hover:border-line-strong",
+            )}
+          >
+            <input type="radio" name={`${props.name}-model`} checked={props.model === m.id} onChange={() => props.onModel(m.id)} className="accent-[var(--color-accent)]" />
+            <div>
+              <div className="text-[13px] font-medium text-ink">{m.label}</div>
+              <div className="text-[12px] text-ink-2">{props.notes?.[m.id] ?? m.note}</div>
+            </div>
+          </label>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <span id={`${props.name}-effort`} className="text-[12.5px] text-ink-2">
+          Reasoning
+        </span>
+        <div role="radiogroup" aria-labelledby={`${props.name}-effort`} className="flex overflow-hidden rounded-lg border border-line-strong">
+          {EFFORTS.map((e, i) => (
+            <button
+              key={e.id}
+              type="button"
+              role="radio"
+              aria-checked={props.effort === e.id}
+              onClick={() => props.onEffort(e.id)}
+              className={cx(
+                "px-2.5 py-1 text-[12px] transition",
+                i > 0 && "border-l border-line",
+                props.effort === e.id ? "bg-accent text-accent-ink" : "text-ink-2 hover:bg-raised hover:text-ink",
+              )}
+            >
+              {e.label}
+            </button>
+          ))}
+        </div>
+        <span className="text-[11.5px] text-ink-3">Auto uses Claude Code's default for the model.</span>
       </div>
     </div>
   );

@@ -1,8 +1,8 @@
-import type { BurndownView, ChatView, ClaimDetail, ClaimStatus, Goal, GoalOutcome, GoalView, GraphTopicView, GraphView, MilestoneView, PlanItem, TreeIdea, TreeView } from "@lati/contracts";
+import type { BurndownView, Card, ChatView, ClaimDetail, ClaimStatus, Goal, GoalOutcome, GoalView, GraphTopicView, GraphView, MilestoneView, PlanItem, TreeIdea, TreeView } from "@lati/contracts";
 import { MAX_MEASURE_QUESTIONS, assignTopics, bracket, burndown, byCreated, isKnown, isMeasureClick, isVerdict, neededClaims, premisesFirst, setAsideCount } from "@lati/learning-core";
 import { nowIso } from "./db.ts";
 import type { Engine } from "./engine.ts";
-import { deriveGoal, measureCards, reachedHow, skillsAtClose, teachingStart, type DerivedGoal } from "./goal-state.ts";
+import { deriveGoal, measureAsked, measureCards, reachedHow, skillsAtClose, teachingStart, type DerivedGoal } from "./goal-state.ts";
 import { isTreeGoal, type Repo } from "./repo.ts";
 
 /** Most nodes the graph view draws at once; beyond this it shows the most connected. */
@@ -225,7 +225,7 @@ function countIn(set: Set<string>, ids: string[]): number {
  */
 function measureProgress(repo: Repo, d: DerivedGoal): { asked: number; more: number } {
   // A tree goal's milestone counts only its own questions.
-  const asked = measureCards(repo, d.goal, d.milestone?.id ?? null).length;
+  const asked = measureAsked(repo, measureCards(repo, d.goal, d.milestone?.id ?? null));
   const open = repo.openCard(d.goal.chatId);
   const unresolved = bracket(d.states, d.edges).unresolved;
   const onCard = open?.kind === "measure" && open.answer === null ? open.claimIds.filter((id) => unresolved.has(id)).length : 0;
@@ -302,14 +302,39 @@ function computeBurndown(repo: Repo, goal: Goal): BurndownView {
   };
 }
 
+/**
+ * A card as the renderer may see it. What would give an answer away stays on the server until the card is graded: the
+ * model solution and the criteria (the flag `gradedByCriteria` tells the renderer how to treat confidence meanwhile).
+ * Server-only bookkeeping (`knownTap`) never leaves.
+ */
+export function cardForView(repo: Repo, engine: Engine, chatId: string, card: Card): Card {
+  const { knownTap, ...rest } = card;
+  const graded = card.verdict !== null;
+  const flags = engine.cardFlags(chatId, card);
+  return {
+    ...rest,
+    modelSolution: graded ? card.modelSolution : null,
+    ...(card.rubric ? { rubric: graded ? card.rubric : undefined } : {}),
+    gradedByCriteria: !!card.rubric,
+    isTarget: flags.isTarget,
+    isFinalTask: flags.isFinalTask,
+    ...(card.answer?.knownAlready ? { knownUndone: !!knownTap && !repo.evidenceStands(knownTap.evidenceId), canUndoKnown: flags.canUndoKnown } : {}),
+  };
+}
+
 export function chatView(repo: Repo, engine: Engine, chatId: string): ChatView {
   const chat = repo.chat(chatId);
   if (!chat) throw new Error("Chat not found.");
+  const goal = chat.goalId ? goalView(repo, chat.goalId, (g) => engine.capstoneMisses(g)) : null;
   return {
     chat,
     // A step the learner moved on from leaves nothing visible (even if deleting its text failed).
-    messages: repo.visibleMessages(chatId),
-    goal: chat.goalId ? goalView(repo, chat.goalId, (g) => engine.capstoneMisses(g)) : null,
+    messages: repo.visibleMessages(chatId).map((m) => ({
+      ...m,
+      parts: m.parts.map((p) => (p.type === "card" ? { ...p, card: cardForView(repo, engine, chatId, p.card) } : p)),
+    })),
+    // The final task's criteria are graded hidden: they never reach the renderer.
+    goal: goal ? { ...goal, goal: { ...goal.goal, capstoneRubric: null } } : null,
     job: engine.jobState(chatId),
     queued: engine.queued(chatId),
     resume: engine.resumable(chatId)?.kind ?? null,

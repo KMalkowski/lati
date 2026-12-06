@@ -370,6 +370,35 @@ const MIGRATIONS: Migration[] = [
   );
   CREATE INDEX IF NOT EXISTS asides_card ON asides(card_id, id);
   `,
+  // 15: pace and instruments. An answer's "too easy"/"too hard" mark rides on its evidence row; a "too easy" check's
+  // test-out outcome (the probe's card id, or 'lapsed') is settled in the same commit as the grade; "I know this already"
+  // taps are told apart from the Plan's (`origin = 'card'`), so they never reach another goal's target. Card and job
+  // events are instruments only: local, never synced, never read to decide a step (the resume cue reads card events).
+  (db) => {
+    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
+    if (!has("evidence", "felt")) db.exec("ALTER TABLE evidence ADD COLUMN felt TEXT");
+    if (!has("evidence", "opt_in")) db.exec("ALTER TABLE evidence ADD COLUMN opt_in TEXT");
+    if (!has("evidence", "origin")) db.exec("ALTER TABLE evidence ADD COLUMN origin TEXT");
+    db.exec(`
+    CREATE TABLE IF NOT EXISTS card_events (
+      id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      card_id TEXT NOT NULL,
+      event TEXT NOT NULL,
+      meta TEXT,
+      at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS card_events_card ON card_events(card_id, at);
+    CREATE TABLE IF NOT EXISTS job_events (
+      id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      job_id TEXT NOT NULL,
+      event TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id, at);
+    `);
+  },
 ];
 
 function changeLogTriggers(table: string): string {

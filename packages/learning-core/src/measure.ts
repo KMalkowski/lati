@@ -148,14 +148,21 @@ export function pickMeasure(input: {
  * aside. A placement deeper down doesn't count, so a beginner who passes one leaf isn't sent a cold question on the
  * goal itself.
  */
-export function probeDue(claims: readonly GoalClaimState[], edges: readonly EdgeLike[], probed: ReadonlySet<string>): string | null {
+export function probeDue(
+  claims: readonly GoalClaimState[],
+  edges: readonly EdgeLike[],
+  probed: ReadonlySet<string>,
+  /** Parts the learner said they already know during this measuring ("I know this already" on its card): a part
+   * reported, and still known, counts like a placed one. */
+  reported: ReadonlySet<string> = new Set(),
+): string | null {
   const byId = new Map(claims.map((c) => [c.claimId, c]));
   const { premises } = index(edges, new Set(byId.keys()));
   for (const t of claims) {
     if (!t.target || t.known || t.parked || probed.has(t.claimId)) continue;
     const direct = (premises.get(t.claimId) ?? []).map((id) => byId.get(id)!);
     if (direct.length === 0 || direct.some((c) => c.missed && !c.known && !c.parked)) continue;
-    if (direct.some((c) => c.placed) || direct.every((c) => c.known || c.parked)) return t.claimId;
+    if (direct.some((c) => c.placed || (c.known && reported.has(c.claimId))) || direct.every((c) => c.known || c.parked)) return t.claimId;
   }
   return null;
 }

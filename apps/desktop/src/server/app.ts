@@ -308,6 +308,20 @@ export class LatiApp {
         engine.askAside(chatId, cardId, text);
         return { ok: true };
       }
+      case "cards.event": {
+        const { chatId, cardId, event, duringFinishing } = input as RpcInput<"cards.event">;
+        return engine.cardEvent(chatId, cardId, event, duringFinishing);
+      }
+      case "cards.know": {
+        const { chatId, cardId } = input as RpcInput<"cards.know">;
+        engine.knowFromCard(chatId, cardId);
+        return { ok: true };
+      }
+      case "cards.unknow": {
+        const { chatId, cardId } = input as RpcInput<"cards.unknow">;
+        engine.unknowFromCard(chatId, cardId);
+        return { ok: true };
+      }
       case "chats.rename": {
         const { chatId, title } = input as RpcInput<"chats.rename">;
         repo.renameChat(chatId, title);
@@ -362,6 +376,8 @@ export class LatiApp {
           transaction(repo.db, () => {
             repo.revokeSelfReports(claimId);
             repo.unscheduleIfUnverified(claimId);
+            // A card's "I know this already" undone from here: an open card that went stale with it moves on.
+            engine.repairOpenCard(goal.chatId);
           });
         } else {
           repo.logGoalChange(goalId, claimId, action === "park" ? "parked" : "unparked", null, true);

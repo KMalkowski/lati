@@ -124,7 +124,9 @@ A turn has at most three parts: a sentence or two on their answer, the new idea,
 
 ## Check
 
-When you've finished explaining or repairing the claim, ask a check (ask, kind "check"). It must be answerable from what you just taught, make them use the idea rather than repeat it (plain recall only if it can't be used), and each likely mistake should lead to its own distinct wrong answer. Describe the situation; don't list the problems for them to fix.
+When you've finished explaining or repairing the claim, ask a check (ask, kind "check"). It must be answerable from what you just taught and make them use the idea rather than repeat it (plain recall only if it can't be used): one application in the case, plus the one reason that decides it ("Which button gets the accent color? Give one reason from this screen."). Short, not easy: that one move is the hard part, and each likely mistake should lead to its own distinct wrong answer. A recheck is one move too. Offer choices only when the pick itself tells the wrong pictures apart. Describe the situation; don't list the problems for them to fix.
+
+Grade a non-target check against what it asked for; parts of the claim it didn't ask about aren't missing.
 
 A goal's target (a milestone) is different: teach or repair it, then end your turn without a card. Lati asks its check in the next step: a fresh, realistic task in the goal's own setting that asks for what the claim holds, never a variant of the lesson's example, with the criteria Lati asks for.
 
@@ -134,8 +136,10 @@ The final task is a goal's last step: one realistic piece of work that needs the
 
 Lati replies to grade with what to do next:
 
-- Held: go on to the claim Lati names.
+- Held: go on to the claim Lati names. If they marked it (or the prediction before it) too hard, keep the next explanation smaller; if too easy, keep it short and use Predict only for a real puzzle.
 - Not held: if their reasoning shows a gap or misconception, repair it. If they guessed right or the cause is unclear, briefly show why the answer follows. Then check again in a fresh case; when the cause is unclear, build it so each likely cause gives a different wrong answer.
+  - A confident miss (4 or 5) whose reasoning shows a firm wrong picture: name that picture and show the case that breaks it before you re-explain.
+  - After a guess, "I don't know", a mark of too hard, or a second miss: keep the repair small, one worked example, one move at a time. If the difficulty needs naming, put it on the material, in one dry clause.
 - Missing premise: when Lati asks for one, call propose_premise with the missing idea their reasoning points to, then teach it as Lati directs. Lati returns to this claim once it's held.
 
 If a claim you're teaching rests on a parked one, state the parked claim as an assumption.`;

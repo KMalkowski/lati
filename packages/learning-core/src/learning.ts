@@ -20,6 +20,8 @@ export interface EvidenceLike {
   cardKind?: string | null;
   /** Answered in the learner's own words (false: a pick from choices; null: recorded before this was kept). */
   written?: boolean | null;
+  /** "card": "I know this already" on a card. It makes an idea known, but never reaches a goal's target. */
+  origin?: string | null;
 }
 
 /** A "Where you are" click: it places an idea in its goal and never counts towards known. */
@@ -58,11 +60,14 @@ export function isKnown(evidence: readonly EvidenceLike[]): boolean {
  * A goal's target is reached only through a written answer or the learner's own "I know this": a right pick from
  * choices (a click while measuring, a choice check in another goal, a Practice pick) never closes a goal, though a
  * miss or a guess, however given, still undoes it. An old answer no card could vouch for as written (`written` null)
- * doesn't count; evidence that doesn't carry the mark at all (`written` undefined) is taken as written.
+ * doesn't count; evidence that doesn't carry the mark at all (`written` undefined) is taken as written. A card's "I know
+ * this already" tap never counts here: targets keep their written bar across goals.
  */
 export function isReached(evidence: readonly EvidenceLike[]): boolean {
   const pickedPass = (e: EvidenceLike) => POSITIVE_TYPES.has(e.type) && !isGuess(e.confidence) && (e.written === false || e.written === null);
-  return isKnown(evidence.filter((e) => !pickedPass(e)));
+  // "I know this already" on a card (in any goal) never stands in for a target's written answer.
+  const cardTap = (e: EvidenceLike) => e.type === "self_reported" && e.origin === "card";
+  return isKnown(evidence.filter((e) => !pickedPass(e) && !cardTap(e)));
 }
 
 export function isSelfReported(evidence: readonly EvidenceLike[]): boolean {

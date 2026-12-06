@@ -291,6 +291,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                     onShowPlan={() => (started ? openPlan() : goal?.goal.stage === "plan" ? document.querySelector("[data-plan-card]")?.scrollIntoView({ block: "center", behavior: "smooth" }) : setPanelOpen(true))}
                     measureProgress={goal?.measure ? measureLabel(goal.measure) : null}
                     goal={goal}
+                    oldGoal={!outline}
                     tree={{ actions: treeActions, blocked, latest: latestMilestone, onOpenPlan: () => openPlan(), lastCardId }}
                   />
                 ))}
@@ -472,6 +473,7 @@ function MessageRow(props: {
   onShowPlan: () => void;
   measureProgress: string | null;
   goal: GoalView | null;
+  oldGoal: boolean;
   tree: TreeProps;
 }) {
   const { message } = props;
@@ -494,7 +496,15 @@ function MessageRow(props: {
   return (
     <div className="my-4 space-y-3">
       {message.parts.map((p, i) => (
-        <TutorPart key={i} part={p} {...props} chatId={message.chatId} latest={props.tree.latest === `${message.id}:${i}`} />
+        <TutorPart
+          key={i}
+          part={p}
+          {...props}
+          chatId={message.chatId}
+          latest={props.tree.latest === `${message.id}:${i}`}
+          lessonId={`${message.id}:${i}`}
+          lessonStart={p.type === "card" ? lessonBefore(message, i) : null}
+        />
       ))}
       {props.streaming && <Markdown text={props.streaming} className="caret" />}
     </div>
@@ -511,11 +521,22 @@ function TutorPart(props: {
   onNextProblem?: () => void;
   measureProgress: string | null;
   goal: GoalView | null;
+  oldGoal: boolean;
   tree: TreeProps;
   latest: boolean;
+  /** This part, as "messageId:partIndex": a text part is marked with it, for "Back to the lesson". */
+  lessonId: string;
+  /** A card's lesson: the first of the tutor's text parts above it in this message, or null. */
+  lessonStart: string | null;
 }) {
-  const { part, goal } = props;
-  if (part.type === "text") return <Markdown text={part.text} />;
+  const { part, goal, lessonStart } = props;
+  if (part.type === "text") {
+    return (
+      <div data-lesson-part={props.lessonId}>
+        <Markdown text={part.text} />
+      </div>
+    );
+  }
   // Retired: the areas picker of goals from before trees.
   if (part.type === "scope") return null;
   if (part.type === "outline") return <OutlineCard part={part} goal={goal} running={props.running} />;
@@ -534,6 +555,10 @@ function TutorPart(props: {
         progress={card.kind === "measure" ? props.measureProgress : null}
         onAnswer={props.onAnswer(card.id)}
         onNextProblem={props.onNextProblem}
+        oldGoal={props.oldGoal}
+        onBackToLesson={
+          lessonStart ? () => document.querySelector(`[data-lesson-part="${lessonStart}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" }) : undefined
+        }
         // The final task, missed three times: Wrap up is offered right there, quietly. 3 is the design's rule
         // (goal-tree.md: "after 3 misses"), counted by the server as `capstone.misses`; keep them in step.
         onWrapUp={
@@ -574,6 +599,18 @@ function Notice({ part, onShowPlan }: { part: Extract<MessagePart, { type: "noti
       )}
     </div>
   );
+}
+
+/** The first text part of the run just above a card in its message (its lesson), as "messageId:partIndex". */
+function lessonBefore(message: Message, cardIndex: number): string | null {
+  let first: number | null = null;
+  for (let i = cardIndex - 1; i >= 0; i--) {
+    const type = message.parts[i]!.type;
+    // The lesson for this card starts after any card before it.
+    if (type === "card") break;
+    if (type === "text") first = i;
+  }
+  return first === null ? null : `${message.id}:${first}`;
 }
 
 function findLastCard(messages: Message[]): Card | null {

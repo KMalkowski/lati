@@ -163,8 +163,10 @@ export function deriveGoal(
 }
 
 export interface MeasurePlan {
-  /** "Where you are" clicks so far in this measuring (the open one included). */
+  /** "Where you are" clicks so far in this measuring (the open one included), plus standing "I know this" taps. */
   asked: number;
+  /** The due probe came from a part the learner reported knowing (no click placed one): the probe job says so. */
+  probeByReport: boolean;
   /** A target whose written probe is due now (asked before any more clicks). */
   probe: string | null;
   /** The next click, within the budget. */
@@ -179,9 +181,21 @@ export function measureCards(repo: Repo, goal: Goal, milestoneId: string | null 
   return milestoneId ? cards.filter((c) => c.targetId === milestoneId) : cards;
 }
 
+/** A measure card closed by "I know this already" whose tap still stands (undone taps free their question). */
+const standingTap = (repo: Repo, c: Card) => !!c.answer?.knownAlready && !!c.knownTap && repo.evidenceStands(c.knownTap.evidenceId);
+
+/** Questions this measuring has used: its cards, less those closed by a tap that was undone. The header shares it. */
+export function measureAsked(repo: Repo, cards: readonly Card[]): number {
+  return cards.filter((c) => !c.answer?.knownAlready || standingTap(repo, c)).length;
+}
+
 /** What Measure asks next: a due target probe first, then the balanced-cut click, until the budget is spent. */
 export function measurePlan(repo: Repo, d: DerivedGoal): MeasurePlan {
-  const cards = measureCards(repo, d.goal, d.milestone?.id ?? null);
+  const all = measureCards(repo, d.goal, d.milestone?.id ?? null);
+  // Claims the learner said they know during this measuring (taps that still stand).
+  const reported = new Set(all.filter((c) => standingTap(repo, c)).map((c) => c.claimIds[0]!));
+  // A card closed by "I know this already" is no click: it's out of the turn tally and the click index.
+  const cards = all.filter((c) => !c.answer?.knownAlready);
   const tally = new Map<string, { cards: number; passes: number; misses: number }>();
   // How each click went, from the evidence (which includes a running job's grade, unlike the card's verdict).
   // The k-th graded click on a claim goes with its k-th click evidence (a claim can be asked again after a later answer
@@ -198,10 +212,11 @@ export function measurePlan(repo: Repo, d: DerivedGoal): MeasurePlan {
     const click = (d.evidence.get(claim) ?? []).filter((e) => isMeasureClick(e))[k];
     tally.set(c.targetId, { cards: t.cards + 1, passes: t.passes + (click && passes(click) ? 1 : 0), misses: t.misses + (click && !passes(click) ? 1 : 0) });
   }
-  const asked = cards.length;
-  const probe = probeDue(d.states, d.edges, d.probed);
+  const asked = measureAsked(repo, all);
+  const probe = probeDue(d.states, d.edges, d.probed, reported);
+  const probeByReport = probe !== null && probeDue(d.states, d.edges, d.probed) === null;
   const next = asked < MAX_MEASURE_QUESTIONS ? pickMeasure({ claims: d.states, edges: d.edges, tally }) : null;
-  return { asked, probe, next, done: !probe && !next };
+  return { asked, probeByReport, probe, next, done: !probe && !next };
 }
 
 /** Committed evidence as it stood at `asOf`: made by then, and not revoked by then. */

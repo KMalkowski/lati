@@ -4,9 +4,11 @@ import type {
   AsideView,
   Card,
   CardAnswer,
+  CardEvent,
   CardKind,
   Chat,
   Effort,
+  Evidence,
   Goal,
   GoalOutline,
   JobKind,
@@ -69,7 +71,7 @@ import {
 import { ProviderFailure, USAGE_LIMIT, type ProviderEvent, type ProviderService, type ToolResult, type TurnTool } from "@lati/providers";
 import { Cause, Effect, Exit, Fiber, Option, Schedule, Stream } from "effect";
 import { newId, nowIso, transaction } from "./db.ts";
-import { deriveGoal, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
+import { deriveGoal, measureAsked, measureCards, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
 import type { Prompts } from "./prompts.ts";
 import { isTreeGoal, LoopError, type GoalClaimRow, type Repo } from "./repo.ts";
 
@@ -105,8 +107,10 @@ export type JobInput =
   /** `fresh`: start a new provider session (a redraft: the old one remembers the deleted draft's claims). */
   | { type: "message"; text: string; messageId?: string; fresh?: boolean }
   | { type: "answer"; cardId: string }
-  | { type: "next" }
-  | { type: "continue" }
+  /** Measure: `after` says why the last card closed without a grade ("I don't know", or "I know this already" on `fromCard`). */
+  | { type: "next"; after?: "dontKnow" | "known"; fromCard?: string }
+  /** `fromCard`: queued by "I know this already" on that card (Undo finds it). `note`: why the last card closed. */
+  | { type: "continue"; fromCard?: string; note?: "hard" | "known" }
   /** A tree goal: draft this milestone's branch (moot once it's no longer the current one, or already drafted). */
   | { type: "expand"; milestoneId: string }
   /** A tree goal after Start: add milestones, in the learner's words (to the outline as it stands when it runs). */
@@ -114,13 +118,35 @@ export type JobInput =
 
 type OutlineInput = ToolInput<"set_outline">;
 
+/** A Teach step: a written probe (and why) or the predict → explain → check cycle. */
+type TeachStep = { kind: "probe" | "teach"; claimId: string; reason?: "ladder" | "measured" | "easy"; source?: string };
+
+/** Lines Lati writes on a card itself (never the tutor). */
+const FRAMING = {
+  measure: "This finds where you are. Misses here are expected and useful.",
+  easy: "You marked the last one too easy, so this one starts with a question.",
+  smaller: "Smaller steps for this one.",
+  ladder: "Checking a step underneath first.",
+} as const;
+
+/** The resume cue shows for a card left this long. */
+const RESUME_AFTER_MS = 30 * 60 * 1000;
+
 interface ChatRuntime {
   /**
    * The job being run. `turn`: the fiber running its tutor turns, interrupted to stop it. `stopping`: why it was
    * interrupted: Stop (or quitting, or the chat deleted), or the learner moved on (skipped measuring, changed the
    * scope; no notice, no Retry).
    */
-  running: { jobId: string; state: JobState; turn: Fiber.Fiber<void, ProviderFailure> | null; stopping: "stopped" | "superseded" | null } | null;
+  running: {
+    jobId: string;
+    state: JobState;
+    turn: Fiber.Fiber<void, ProviderFailure> | null;
+    stopping: "stopped" | "superseded" | null;
+    input: JobInput;
+    /** The card this job showed (its pending writes vouch for it until the job commits). */
+    askedCardId: string | null;
+  } | null;
   /** Waiting inputs; each is already a "queued" row in the jobs table, so restarts keep them. */
   queue: { input: JobInput; jobId: string }[];
   /** Runs the queue, one job at a time; null while there's nothing to run. Its fiber is set once forked. */
@@ -192,6 +218,18 @@ interface JobCtx {
   checkStep: boolean;
   /** Teach: the claim whose check wasn't held in this job. Its repair goes straight to a new check, with no prediction. */
   repairOf: string | null;
+  /** Teach: why this step is a probe (a ladder probe, an untested idea after Measure, or "too easy"). */
+  stepReason: "ladder" | "measured" | "easy" | null;
+  /** Teach, a "too easy" step: the evidence row (a held check or probe marked too easy) it spends. */
+  optInSource: string | null;
+  /** The "too easy" probe this job showed, and the evidence row it spent (written to that row when the job commits). */
+  optInProbe: { source: string; cardId: string } | null;
+  /** Evidence rows this job wrote for held checks or probes marked "too easy": their outcome is settled at commit. */
+  optInSources: string[];
+  /** Why the last card closed without a grade (from a `continue` input): "I don't know" marked too hard, or known. */
+  continueNote: "hard" | "known" | null;
+  /** The first streamed text was logged (instruments). */
+  firstText: boolean;
 }
 
 export interface EngineDeps {
@@ -353,6 +391,7 @@ export class Engine {
       throw new Error("That idea was set aside or marked known, so this card is closed.");
     }
     if (answer.reveal && card.kind !== "problem") throw new Error("Only a practice problem has a solution to show.");
+    if ((answer as { knownAlready?: unknown }).knownAlready !== undefined) throw new Error("Use \"I know this already\" for that.");
     if (card.kind !== "predict" && !answer.dontKnow && !answer.reveal && answer.confidence === null) {
       throw new Error("Pick how sure you are.");
     }
@@ -364,16 +403,33 @@ export class Engine {
     // "I don't know" on a click or a written probe is settled by code at once: nothing to read, so no tutor turn just
     // to grade it.
     if ((card.kind === "measure" || card.kind === "probe") && answer.dontKnow && goalId) {
-      const stage = this.repo.goal(goalId)?.stage;
+      const goal = this.repo.goal(goalId);
+      const stage = goal?.stage;
+      // "Too easy" means nothing on "I don't know"; "too hard" with it is the clearest sign of being lost.
+      const felt = answer.felt === "hard" ? ("hard" as const) : undefined;
+      const stored = { ...answer, felt };
       transaction(this.repo.db, () => {
-        this.repo.updateCard(chatId, cardId, (c) => ({ ...c, answer, verdict: "wrong", feedback: null }));
+        this.repo.updateCard(chatId, cardId, (c) => ({ ...c, answer: stored, verdict: "wrong", feedback: null }));
         for (const claimId of card.claimIds) {
-          this.repo.insertEvidence({ claimId, type: "checked_wrong", confidence: null, chatId, goalId, cardKind: card.kind, written: null, targetId: card.kind === "measure" ? (card.targetId ?? null) : null, note: "I don't know", jobId: null });
+          this.repo.insertEvidence({
+            claimId,
+            type: "checked_wrong",
+            confidence: null,
+            chatId,
+            goalId,
+            cardKind: card.kind,
+            written: null,
+            // A click's milestone; a Teach probe's too (its attempt's window counts it).
+            targetId: card.kind === "measure" ? (card.targetId ?? null) : stage === "teach" && goal && isTreeGoal(goal) ? goal.currentMilestoneId : null,
+            felt: felt ?? null,
+            note: "I don't know",
+            jobId: null,
+          });
         }
         if (stage === "measure") {
-          if (!this.plan(goalId, null).done) this.enqueue(chatId, { type: "next" });
+          if (!this.plan(goalId, null).done) this.enqueue(chatId, { type: "next", after: "dontKnow" });
           else if (this.finishMeasuring(goalId, chatId)) this.enqueue(chatId, { type: "continue" });
-        } else this.enqueue(chatId, { type: "continue" });
+        } else this.enqueue(chatId, felt ? { type: "continue", note: "hard" } : { type: "continue" });
       });
       this.deps.emit({ type: "graph.changed" });
       this.deps.emit({ type: "chats.changed" });
@@ -408,9 +464,169 @@ export class Engine {
         const said = answer.dontKnow ? "A hint, please." : answer.choice ?? (answer.text || answer.reasoning);
         this.repo.insertMessage(chatId, "user", [{ type: "text", text: said }]);
       }
-      this.enqueue(chatId, { type: "answer", cardId });
+      const jobId = this.enqueue(chatId, { type: "answer", cardId });
+      this.repo.insertJobEvent(chatId, jobId, "answer_accepted");
     });
     this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  // ─── Pace: "I know this already", and instruments ───────────────────────
+
+  /** What the renderer needs to know about a card that it can't work out itself. */
+  cardFlags(chatId: string, card: Card): { isTarget: boolean; isFinalTask: boolean; canUndoKnown: boolean } {
+    const goalId = this.repo.chat(chatId)?.goalId ?? null;
+    const goal = goalId ? this.repo.goal(goalId) : null;
+    if (!goal) return { isTarget: false, isFinalTask: false, canUndoKnown: false };
+    const isTarget = card.claimIds.some((id) => this.isTarget(goal.id, id));
+    const isFinalTask = goal.capstoneClaimId !== null && card.claimIds.includes(goal.capstoneClaimId);
+    return { isTarget, isFinalTask, canUndoKnown: this.undoRefusal(goal, card) === null };
+  }
+
+  /** Why Undo isn't offered on this card (null: it is). */
+  private undoRefusal(goal: Goal, card: Card): string | null {
+    if (!card.answer?.knownAlready || !card.knownTap) return "This card wasn't marked known.";
+    const row = this.repo.evidenceRow(card.knownTap.evidenceId);
+    if (!row || row.revokedAt) return "That's already undone.";
+    if (goal.stage === "done") return "This goal is closed.";
+    // Only while its milestone is still the current one: elsewhere the Plan's own "Undo I know this" applies.
+    if (isTreeGoal(goal) && row.targetId !== goal.currentMilestoneId) return "Undo this from the plan.";
+    return null;
+  }
+
+  /**
+   * "I know this already" on the open card: the learner's own call, no proof asked. The idea becomes known (Practice
+   * checks it soon), the card closes without a grade, and the step moves on, all in one transaction.
+   */
+  knowFromCard(chatId: string, cardId: string): void {
+    const chat = this.mustChat(chatId);
+    const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
+    if (!goal) throw new Error("Only a goal's questions can be marked known.");
+    if (!this.idle(chatId)) throw new Error("Wait for the tutor to finish.");
+    const open = this.openCard(chatId);
+    if (!open || open.id !== cardId) throw new Error("That card is closed.");
+    if (open.kind === "problem") throw new Error("A practice problem can't be marked known.");
+    if (open.claimIds.length !== 1) throw new Error("This card is about several ideas.");
+    if (goal.stage !== "measure" && goal.stage !== "teach") throw new Error("This goal isn't asking questions right now.");
+    const claimId = open.claimIds[0]!;
+    if (this.isTarget(goal.id, claimId)) throw new Error("A milestone is reached by answering its check.");
+    transaction(this.repo.db, () => {
+      const evidenceId = this.repo.insertEvidence({
+        claimId,
+        type: "self_reported",
+        confidence: null,
+        chatId,
+        goalId: goal.id,
+        cardKind: null,
+        targetId: isTreeGoal(goal) ? goal.currentMilestoneId : null,
+        origin: "card",
+        note: "I know this already",
+        jobId: null,
+      });
+      let createdSchedule = false;
+      if (!this.repo.schedule(claimId)) {
+        const first = firstSchedule(new Date());
+        this.repo.setSchedule(claimId, first.step, first.dueAt);
+        createdSchedule = true;
+      }
+      this.repo.updateCard(chatId, cardId, (c) => ({
+        ...c,
+        answer: { text: "", choice: null, confidence: null, reasoning: "", dontKnow: false, knownAlready: true },
+        verdict: null,
+        feedback: null,
+        knownTap: { evidenceId, createdSchedule },
+      }));
+      if (goal.stage === "measure") {
+        if (!this.plan(goal.id, null).done) this.enqueue(chatId, { type: "next", after: "known", fromCard: cardId });
+        else if (this.finishMeasuring(goal.id, chatId)) this.enqueue(chatId, { type: "continue", fromCard: cardId });
+      } else {
+        // The claim stays current, so a premise hands back to the idea it was proposed for.
+        this.enqueue(chatId, { type: "continue", fromCard: cardId, note: "known" });
+      }
+    });
+    this.deps.emit({ type: "graph.changed" });
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  /**
+   * Undo "I know this already" on that card. The one tap stops counting (it stays on record). While the step it queued
+   * hasn't finished, that step is replaced by one worked out from what's committed now; once it has, a card it made
+   * stale is retired and the next step queued. The card itself stays closed.
+   */
+  unknowFromCard(chatId: string, cardId: string): void {
+    const chat = this.mustChat(chatId);
+    const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
+    const found = this.repo.findCard(chatId, cardId);
+    if (!goal || !found) throw new Error("That card no longer exists.");
+    const card = found.card;
+    if (card.answer?.knownAlready && card.knownTap && !this.repo.evidenceStands(card.knownTap.evidenceId)) return;
+    const refusal = this.undoRefusal(goal, card);
+    if (refusal) throw new Error(refusal);
+    const tap = card.knownTap!;
+    const claimId = card.claimIds[0]!;
+    const rt = this.rt(chatId);
+    const followUp = (input: JobInput) => (input.type === "next" || input.type === "continue") && input.fromCard === cardId;
+    const pending = rt.queue.some((q) => followUp(q.input)) || (rt.running !== null && followUp(rt.running.input));
+    const failed = !pending && this.repo.unresolvedInput(chatId) !== null && followUp(this.repo.unresolvedInput(chatId) as JobInput);
+    if (pending) this.supersede(chatId);
+    transaction(this.repo.db, () => {
+      this.repo.revokeEvidence(tap.evidenceId);
+      if (tap.createdSchedule) this.repo.unscheduleIfUnverified(claimId);
+      const now = this.repo.goal(goal.id)!;
+      if (pending || failed) {
+        // A failed or stopped follow-up isn't offered for Retry any more.
+        if (failed) this.repo.retireFailedJobs(chatId);
+        // Teach: no cursor, so plan order puts the claim back before anything that rests on it.
+        if (now.stage === "teach") this.repo.updateGoal(now.id, { currentClaimId: null });
+        if (now.stage === "measure" || now.stage === "teach") this.enqueue(chatId, { type: "continue" });
+        return;
+      }
+      this.repairOpenCard(chatId);
+    });
+    this.deps.emit({ type: "graph.changed" });
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  /**
+   * After a tap is undone (here, or from the Plan): an open card that went stale with it is retired and the next step
+   * queued. One a running job showed is left to that job's own commit, so nothing is queued twice.
+   */
+  repairOpenCard(chatId: string): void {
+    const open = this.repo.openCard(chatId);
+    if (!open || !this.isStaleCard(chatId, open)) return;
+    const running = this.runtimes.get(chatId)?.running;
+    if (running && (running.askedCardId === open.id || this.repo.messagesForJob(chatId, running.jobId).some((m) => m.parts.some((p) => p.type === "card" && p.card.id === open.id)))) return;
+    this.repo.removeCard(chatId, open.id);
+    const stage = this.stageOf(this.mustChat(chatId));
+    if (!running && (stage === "measure" || stage === "teach")) this.enqueue(chatId, { type: "continue" });
+  }
+
+  /**
+   * Instruments: what happened to a card on screen. Never read to decide a step, except the resume cue: on `returned`,
+   * an unanswered check, seen before and untouched for 30 minutes, is eligible, and every other eligible return shows the
+   * cue (so returns with and without it can be compared).
+   */
+  cardEvent(chatId: string, cardId: string, event: CardEvent, duringFinishing?: boolean): { cue: boolean } {
+    const found = this.repo.findCard(chatId, cardId);
+    if (!found) return { cue: false };
+    if (event !== "returned") {
+      this.repo.insertCardEvent(chatId, cardId, event, duringFinishing ? { duringFinishing: true } : null);
+      return { cue: false };
+    }
+    const card = found.card;
+    const events = this.repo.cardEvents(cardId);
+    const lastAt = events.at(-1)?.at ?? null;
+    const eligible =
+      card.kind === "check" &&
+      card.answer === null &&
+      this.openCardId(chatId) === cardId &&
+      events.some((e) => e.event === "exposed") &&
+      lastAt !== null &&
+      Date.now() - Date.parse(lastAt) >= RESUME_AFTER_MS;
+    const cue = eligible && this.repo.countEligibleReturns() % 2 === 0;
+    this.repo.insertCardEvent(chatId, cardId, "returned", { eligible, cue });
+    return { cue };
   }
 
   /**
@@ -459,7 +675,7 @@ export class Engine {
     if (plan.probe) {
       const line = lines.get(plan.probe)!;
       const m = this.milestoneSpec(goalId, plan.probe);
-      return `Their answers so far show they can likely reach this goal target. Ask its written probe now: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", claimIds ["${plan.probe}"], no choices, with a modelSolution). Don't name the idea or hint at it.${m ? ` ${milestoneRubric(m)}` : ""}\n${formatClaims([line])}`;
+      return `${plan.probeByReport ? "They reported knowing a part of this goal target, so it's worth a written probe." : "Their answers so far show they can likely reach this goal target."} Ask its written probe now: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", claimIds ["${plan.probe}"], no choices, with a modelSolution). Don't name the idea or hint at it.${m ? ` ${milestoneRubric(m)}` : ""}\n${formatClaims([line])}`;
     }
     if (plan.next) {
       return `Ask the next "Where you are" question about this claim alone (ask, kind "measure", claimIds ["${plan.next.claimId}"]):\n${formatClaims([lines.get(plan.next.claimId)!])}`;
@@ -652,7 +868,12 @@ export class Engine {
     // An unanswered card about an idea that has left the path (its dependent known or set aside) is stale too. A
     // probe is valid only while it's the step now (a ladder probe's placed claim isn't on the plan at all).
     if (card.answer !== null) return false;
-    if (card.kind === "probe") return !this.isProbeStep(goalId, card.claimIds[0]!, null);
+    if (card.kind === "probe") {
+      // A probe the running job just showed: its own pending writes (say, the "too easy" grade it rests on) vouch for it.
+      const running = this.runtimes.get(chatId)?.running;
+      const own = running && running.askedCardId === card.id ? running.jobId : null;
+      return !this.isProbeStep(goalId, card.claimIds[0]!, own, card.id);
+    }
     const onPath = new Set(planOrder(d.states, d.edges));
     return !card.claimIds.some((id) => onPath.has(id));
   }
@@ -799,10 +1020,15 @@ export class Engine {
       answered:
         !open && card.answer
           ? {
-              answer: card.answer.dontKnow ? "I don't know" : [card.answer.choice, card.answer.text, card.answer.reasoning].filter((x) => x && x.trim()).join(" · ") || "(no text)",
+              answer: card.answer.knownAlready
+                ? "(they said they already know this idea, so it was skipped)"
+                : card.answer.dontKnow
+                  ? "I don't know"
+                  : [card.answer.choice, card.answer.text, card.answer.reasoning].filter((x) => x && x.trim()).join(" · ") || "(no text)",
               verdict: card.verdict,
               feedback: card.feedback,
-              solution: card.modelSolution,
+              // The answer key only once it's graded: an answer still waiting for its grade mustn't be told it.
+              solution: card.verdict !== null ? card.modelSolution : null,
             }
           : null,
       history: history.flatMap((m) => (m.role === "error" ? [] : [{ role: m.role, text: m.text }])),
@@ -1183,7 +1409,7 @@ export class Engine {
     const versions = Object.fromEntries(promptIds.map((id) => [id, this.deps.prompts.version(id)]));
     this.repo.startJob(jobId, kind, versions);
     const rt = this.rt(chatId);
-    rt.running = { jobId, state: { id: jobId, chatId, kind, status: "running", activity: "Thinking", error: null }, turn: null, stopping: null };
+    rt.running = { jobId, state: { id: jobId, chatId, kind, status: "running", activity: "Thinking", error: null }, turn: null, stopping: null, input, askedCardId: null };
     this.deps.emit({ type: "chats.changed" });
     this.deps.emit({ type: "chat.changed", chatId });
 
@@ -1217,12 +1443,20 @@ export class Engine {
       heldText: [],
       checkStep: false,
       repairOf: null,
+      stepReason: null,
+      optInSource: null,
+      optInProbe: null,
+      optInSources: [],
+      continueNote: input.type === "continue" ? (input.note ?? null) : null,
+      firstText: false,
     };
 
     if (kind === "teach" && chat.goalId) {
       const step = this.currentTeachStep(chat.goalId, answered);
       ctx.currentClaimId = step?.claimId ?? null;
       ctx.stepKind = step?.kind ?? "teach";
+      ctx.stepReason = step?.reason ?? null;
+      ctx.optInSource = step?.source ?? null;
       // A target taught in the step before: this step only asks its check (its text is dropped).
       const due = this.repo.goal(chat.goalId)?.checkDue ?? null;
       if (!answered && due && due === ctx.currentClaimId && ctx.stepKind === "teach") {
@@ -1380,6 +1614,7 @@ export class Engine {
       }
       // Saved: what follows (the next step queued) can't undo it. A step kept on Stop queues nothing (say its card was
       // set aside meanwhile): the learner stopped, and Continue is there for them.
+      if (this.repo.jobStatus(jobId) === "done" && ctx.askedCard) this.repo.insertJobEvent(chatId, jobId, "card_answerable");
       if (this.repo.jobStatus(jobId) === "done" && ctx.continueAfter && stopped !== "stopped") this.enqueue(chatId, { type: "continue" });
     }
     this.deps.emit({ type: "graph.changed" });
@@ -1612,6 +1847,10 @@ export class Engine {
         }
         s.streaming += event.text;
         this.ensureMessage(ctx);
+        if (!ctx.firstText) {
+          ctx.firstText = true;
+          this.repo.insertJobEvent(chatId, ctx.jobId, "first_text");
+        }
         this.setActivity(chatId, null);
         // The turn's ticker sends it (at most every DELTA_EVERY).
         s.unsent = true;
@@ -1678,7 +1917,15 @@ export class Engine {
     for (const m of messages.slice(-30)) {
       for (const p of m.parts) {
         if (p.type === "text") lines.push(`${m.role}: ${p.text.slice(0, 1500)}`);
-        if (p.type === "card") lines.push(`tutor card (${p.card.kind}): ${p.card.question.slice(0, 500)}${p.card.answer ? ` — learner: ${p.card.answer.text || p.card.answer.choice || "(no text)"}` : ""}`);
+        if (p.type === "card") {
+          const a = p.card.answer;
+          const said = !a
+            ? ""
+            : a.knownAlready
+              ? ` — learner: said they already know this, so it was skipped${p.card.knownTap && !this.repo.evidenceStands(p.card.knownTap.evidenceId) ? " (then undid that)" : ""}`
+              : ` — learner: ${a.text || a.choice || "(no text)"}`;
+          lines.push(`tutor card (${p.card.kind}): ${p.card.question.slice(0, 500)}${said}`);
+        }
       }
     }
     return `<recap>\nThis continues an earlier conversation. Steps that failed were undone, so trust the job below over anything here. So far:\n${lines.join("\n")}\n</recap>`;
@@ -1731,7 +1978,7 @@ export class Engine {
    * 3. otherwise the first claim in plan order (premises first): probed in writing if it was never asked about and
    *    its target's written probe in Measure showed competence, else taught.
    */
-  private nextTeachStep(goalId: string, jobId: string | null, after: string | null): { kind: "probe" | "teach"; claimId: string } | null {
+  private nextTeachStep(goalId: string, jobId: string | null, after: string | null, openCardId?: string): TeachStep | null {
     const { states, edges, d } = this.goalState(goalId, jobId);
     const order = planOrder(states, edges);
     const byId = new Map(states.map((s) => [s.claimId, s]));
@@ -1746,8 +1993,42 @@ export class Engine {
     const first = branchOrder[0];
     if (!first) return null;
     const ladder = this.ladderProbes(goalId, first, d);
-    if (ladder.length > 0) return { kind: "probe", claimId: ladder[0]! };
-    return { kind: this.probesFirst(first, active ?? null, d) ? "probe" : "teach", claimId: first };
+    if (ladder.length > 0) return { kind: "probe", claimId: ladder[0]!, reason: "ladder" };
+    if (this.probesFirst(first, active ?? null, d)) return { kind: "probe", claimId: first, reason: "measured" };
+    // "Too easy" on the last check: this new idea tests out first (a pass makes it known; a miss is taught).
+    const source = this.optInSource(goalId, jobId, first, d, openCardId);
+    if (source) return { kind: "probe", claimId: first, reason: "easy", source };
+    return { kind: "teach", claimId: first };
+  }
+
+  /** The latest check or probe answered in this milestone attempt (a tree goal's), the running job's included. */
+  private latestAttemptCheck(d: DerivedGoal): Evidence | null {
+    if (!d.milestone) return null;
+    const from = [d.milestone.measuredAt, d.milestone.attemptFrom].filter((x): x is string => !!x).toSorted().at(-1) ?? null;
+    let latest: Evidence | null = null;
+    for (const ev of d.evidence.values()) {
+      for (const e of ev) {
+        if ((e.cardKind !== "check" && e.cardKind !== "probe") || e.targetId !== d.milestone.id || (from !== null && e.createdAt <= from)) continue;
+        if (!latest || e.createdAt > latest.createdAt || (e.createdAt === latest.createdAt && e.id > latest.id)) latest = e;
+      }
+    }
+    return latest;
+  }
+
+  /**
+   * A "too easy" mark that can still open a test-out probe on `claimId`, the very next new idea: the evidence row it
+   * spends. The source is the latest check or probe in this attempt, held and marked too easy, on an idea that isn't a
+   * target. Its outcome (the probe's card, or "lapsed") is written when its own job commits, so it's live only inside
+   * that job (`jobId`), or afterwards for that probe alone while it's the open card (`openCardId`). The next idea must
+   * be untested here: not a target, not known, and no verdict on it in this goal.
+   */
+  private optInSource(goalId: string, jobId: string | null, claimId: string, d: DerivedGoal, openCardId?: string): string | null {
+    const e = this.latestAttemptCheck(d);
+    if (!e || e.felt !== "easy" || !isKnown([{ ...e, cardKind: null }]) || this.isTarget(goalId, e.claimId)) return null;
+    const s = d.states.find((x) => x.claimId === claimId);
+    if (!s || s.target || s.known || s.parked || (d.evidence.get(claimId)?.length ?? 0) > 0) return null;
+    if (e.optIn == null) return jobId !== null && this.repo.jobEvidence(jobId).some((x) => x.id === e.id) ? e.id : null;
+    return openCardId !== undefined && e.optIn === openCardId ? e.id : null;
   }
 
   /**
@@ -1766,9 +2047,12 @@ export class Engine {
       .toSorted((a, b) => rank.get(a)! - rank.get(b)!);
   }
 
-  /** A Teach probe is valid only while it's the step right now (worked out afresh, as for a new job). */
-  private isProbeStep(goalId: string, claimId: string, jobId: string | null): boolean {
-    const step = this.nextTeachStep(goalId, jobId, null);
+  /**
+   * A Teach probe is valid only while it's the step right now (worked out afresh, as for a new job). `openCardId`: the
+   * probe on screen, which a spent "too easy" mark still vouches for.
+   */
+  private isProbeStep(goalId: string, claimId: string, jobId: string | null, openCardId?: string): boolean {
+    const step = this.nextTeachStep(goalId, jobId, null, openCardId);
     return step?.kind === "probe" && step.claimId === claimId;
   }
 
@@ -1786,6 +2070,8 @@ export class Engine {
   private probesFirst(claimId: string, active: string | null, d: DerivedGoal): boolean {
     const s = d.states.find((x) => x.claimId === claimId);
     if (!s || s.target || s.known || (d.evidence.get(claimId)?.length ?? 0) > 0 || !d.goal.startDate) return false;
+    // Just marked too hard: no cold question next.
+    if (this.latestAttemptCheck(d)?.felt === "hard") return false;
     // The branch being worked on must be the one whose probe showed competence.
     if (!active || !this.branch(d, active).has(claimId)) return false;
     // Both as things stood when teaching started (a tree goal: when its milestone's questions ended): a target checked
@@ -1820,7 +2106,7 @@ export class Engine {
    * At the start of a Teach job: an answer being handled, or an open card, keeps its claim and kind; otherwise the
    * next step is worked out afresh.
    */
-  private currentTeachStep(goalId: string, answered: Card | null): { kind: "probe" | "teach"; claimId: string } | null {
+  private currentTeachStep(goalId: string, answered: Card | null): TeachStep | null {
     const pinned = answered ?? this.openCard(this.repo.goal(goalId)!.chatId);
     if (pinned && (pinned.kind === "probe" || pinned.kind === "check" || pinned.kind === "predict")) {
       return { kind: pinned.kind === "probe" ? "probe" : "teach", claimId: pinned.claimIds[0]! };
@@ -1911,8 +2197,10 @@ export class Engine {
       }
       case "measure": {
         const { lines } = this.goalState(goal!.id, null);
-        const skippedLast = input.type === "next";
-        return measureJob({ goal: goal!.title, claims: [...lines.values()], answered, skippedLast, next: answered ? "" : this.measureNext(goal!.id, null, lines) });
+        const skippedLast = input.type === "next" && input.after !== "known";
+        const knownCard = input.type === "next" && input.after === "known" && input.fromCard ? this.repo.findCard(chat.id, input.fromCard)?.card : null;
+        const knownLast = knownCard ? lines.get(knownCard.claimIds[0]!)?.name : undefined;
+        return measureJob({ goal: goal!.title, claims: [...lines.values()], answered, skippedLast, knownLast, next: answered ? "" : this.measureNext(goal!.id, null, lines) });
       }
       case "teach": {
         const { lines } = this.goalState(goal!.id, null);
@@ -1925,7 +2213,15 @@ export class Engine {
         const target = this.isTarget(goal!.id, currentId);
         const milestone = this.milestoneSpec(goal!.id, currentId) ?? undefined;
         const capstone = ctx.checkStep && currentId === goal!.capstoneClaimId ? this.capstoneTaskSpec(goal!) : undefined;
-        return teachJob({ goal: goal!.title, current, premises, attempt, answered, note: null, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone });
+        let note: string | null = null;
+        if (ctx.continueNote === "hard") note = "They said \"I don't know\" and marked it too hard: keep the explanation small, one worked example, one move at a time.";
+        else if (ctx.continueNote === "known" && input.type === "continue" && input.fromCard) {
+          const known = this.repo.findCard(chat.id, input.fromCard)?.card;
+          const name = known ? lines.get(known.claimIds[0]!)?.name : undefined;
+          if (name) note = `They marked ${name} as already known; go on.`;
+        }
+        if (ctx.stepReason === "easy" && !answered) note = [note, "They marked the last one too easy, so this idea tests out first."].filter(Boolean).join(" ");
+        return teachJob({ goal: goal!.title, current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone });
       }
       case "practice": {
         const pools = this.practicePools(chat.id);
@@ -2034,6 +2330,16 @@ export class Engine {
         const card = this.repo.findCard(ctx.chat.id, cardId)?.card;
         if (card?.claimIds.includes(claimId) && update.verdict !== null) ctx.cardUpdates.set(cardId, { verdict: null, feedback: null });
       }
+    }
+    // A "too easy" probe whose grade was just undone (marked known or set aside meanwhile) goes with it; the step after
+    // is queued once this commits (a Teach job left with no card continues).
+    if (ctx.optInProbe && !this.repo.evidenceRow(ctx.optInProbe.source)) {
+      const probe = this.repo.findCard(ctx.chat.id, ctx.optInProbe.cardId)?.card;
+      if (probe) {
+        this.repo.removeCard(ctx.chat.id, probe.id);
+        if (ctx.currentClaimId && probe.claimIds.includes(ctx.currentClaimId)) ctx.currentClaimId = null;
+      }
+      ctx.optInProbe = null;
     }
   }
 
@@ -2174,6 +2480,8 @@ export class Engine {
         }
         ctx.currentClaimId = next.claimId;
         ctx.stepKind = next.kind;
+        ctx.stepReason = next.reason ?? null;
+        ctx.optInSource = next.source ?? null;
         ctx.textSinceGrade = 0; // the next claim needs its own explanation before a check
         const line = this.repo.claim(next.claimId)!;
         throw new ToolError(
@@ -2221,6 +2529,7 @@ export class Engine {
     }
     // The rules decide which claims a card may speak for.
     let targetId: string | undefined;
+    let framing: string | undefined;
     if (input.kind === "predict" || input.kind === "check" || (input.kind === "probe" && ctx.kind === "teach")) {
       if (input.claimIds.length !== 1 || input.claimIds[0] !== ctx.currentClaimId) {
         throw new ToolError(`A ${input.kind} card is about the claim ${input.kind === "probe" ? "being probed" : "being taught"}: claimIds must be ["${ctx.currentClaimId}"].`);
@@ -2237,7 +2546,12 @@ export class Engine {
             : `Ask about this claim alone: kind "measure", claimIds ["${want.claimId}"].`,
         );
       }
-      if (want.kind === "measure") targetId = plan.next!.targetId;
+      if (want.kind === "measure") {
+        targetId = plan.next!.targetId;
+        // The first question of this measuring says misses are expected (it runs near 50% by design).
+        const d = deriveGoal(this.repo, ctx.goalId!, ctx.jobId)!;
+        if (measureAsked(this.repo, measureCards(this.repo, d.goal, d.milestone?.id ?? null)) === 0) framing = FRAMING.measure;
+      }
     } else {
       const pools = this.practicePools(ctx.chat.id);
       const allowed = new Set([...pools.review, ...pools.retest, ...pools.fresh]);
@@ -2252,8 +2566,21 @@ export class Engine {
     // A tree goal's milestone and final task are graded one criterion at a time (hidden from the learner until graded).
     let rubric: RubricItem[] | undefined;
     if ((input.kind === "probe" || input.kind === "check") && ctx.goalId) rubric = this.cardRubric(ctx.goalId, input.claimIds[0]!, input);
+    const cardId = newId();
+    // Pace, made visible by Lati: a "too easy" test-out says why it's a question; a step after "too hard" says it's smaller.
+    if (ctx.kind === "teach" && ctx.goalId) {
+      const markedHard = ctx.answered?.answer?.felt === "hard" || ctx.continueNote === "hard";
+      if (input.kind === "probe" && ctx.stepReason === "easy" && ctx.optInSource) {
+        framing = FRAMING.easy;
+        ctx.optInProbe = { source: ctx.optInSource, cardId };
+      } else if (input.kind === "probe" && ctx.stepReason === "ladder") {
+        if (markedHard) framing = FRAMING.ladder;
+      } else if (markedHard && !ctx.checkStep && !this.isTarget(ctx.goalId, input.claimIds[0]!)) {
+        framing = FRAMING.smaller;
+      }
+    }
     const card: Card = {
-      id: newId(),
+      id: cardId,
       kind: input.kind,
       claimIds: input.claimIds,
       question: input.question,
@@ -2265,10 +2592,14 @@ export class Engine {
       modelSolution: input.modelSolution ?? null,
       ...(targetId ? { targetId } : {}),
       ...(rubric ? { rubric } : {}),
+      ...(framing ? { framing } : {}),
     };
     this.appendPart(ctx, { type: "card", card });
     ctx.askedCard = true;
     ctx.askedKind = input.kind;
+    const running = this.runtimes.get(ctx.chat.id)?.running;
+    if (running?.jobId === ctx.jobId) running.askedCardId = cardId;
+    this.repo.insertJobEvent(ctx.chat.id, ctx.jobId, "card_visible");
     this.setActivity(ctx.chat.id, FINISHING);
     return "Card shown. End your turn now; write nothing more.";
   }
@@ -2320,14 +2651,20 @@ export class Engine {
       results = card.claimIds.map((claimId) => ({ claimId, verdict: graded!.evidence }));
     } else {
       if (!input.verdict) throw new ToolError("Give a verdict: correct, partial or wrong.");
+      // A plain click (a pick, no reason) has no reasoning to be partly right: the pick decides.
+      if (input.verdict === "partial" && card.choices && answer.choice && !answer.dontKnow && !answer.reasoning.trim() && !answer.text.trim()) {
+        throw new ToolError("A plain click is correct or wrong: correct if it's the choice your modelSolution names, otherwise wrong.");
+      }
       results = card.claimIds.map((claimId) => ({ claimId, verdict: answer.dontKnow ? "wrong" : input.verdict! }));
     }
 
     // A pick from choices is recorded as one: it never reaches a goal's target, and a click only places an idea.
     const written = !card.choices && !answer.dontKnow;
+    // "Too easy" means nothing on "I don't know".
+    const felt = answer.felt === "hard" || (answer.felt === "easy" && !answer.dontKnow) ? answer.felt : null;
     for (const r of results) {
       const type = evidenceForVerdict(card.kind, r.verdict);
-      this.repo.insertEvidence({
+      const evidenceId = this.repo.insertEvidence({
         claimId: r.claimId,
         type,
         // A written answer that meets every criterion counts, however unsure they said they were.
@@ -2338,11 +2675,16 @@ export class Engine {
         written: answer.dontKnow ? null : written,
         // A click's milestone; in a tree goal, a check's or probe's too (each milestone has its own budget of checks).
         targetId: card.kind === "measure" ? (card.targetId ?? null) : (card.kind === "check" || card.kind === "probe") && ctx.goalId ? (this.repo.goal(ctx.goalId)?.currentMilestoneId ?? null) : null,
+        felt,
         note: input.feedback ?? null,
         jobId: ctx.jobId,
       });
       ctx.touchedClaims.set(r.claimId, { kind: card.kind, good: r.verdict === "correct" && !isGuess(confidence) });
+      // A held check or probe marked too easy: what it opens (a test-out probe, or nothing) is settled at commit.
+      const held = r.verdict === "correct" && (graded !== null || !isGuess(confidence));
+      if (felt === "easy" && held && ctx.kind === "teach" && (card.kind === "check" || card.kind === "probe")) ctx.optInSources.push(evidenceId);
     }
+    this.repo.insertJobEvent(ctx.chat.id, ctx.jobId, "grade");
     const overall = graded ? graded.card : results.every((r) => r.verdict === "correct") ? "correct" : results.some((r) => r.verdict !== "wrong") ? "partial" : "wrong";
     ctx.cardUpdates.set(card.id, { verdict: overall, feedback: input.feedback ?? null, ...(graded ? { rubric: graded.rubric } : {}) });
     ctx.textSinceGrade = 0;
@@ -2403,6 +2745,8 @@ export class Engine {
       if (ladder.length > 0) {
         ctx.currentClaimId = ladder[0]!;
         ctx.stepKind = "probe";
+        ctx.stepReason = "ladder";
+        ctx.optInSource = null;
         return `Still not held. Before a missing premise, Lati checks an idea it rests on that the learner only clicked through. Probe it in writing: one fresh case that needs it (ask, kind "probe", claimIds ["${ladder[0]}"], no choices, with a modelSolution). Don't teach it first.\n${formatClaims([lines.get(ladder[0]!)!])}`;
       }
     }
@@ -2455,9 +2799,11 @@ export class Engine {
     }
     ctx.currentClaimId = next.claimId;
     ctx.stepKind = next.kind;
+    ctx.stepReason = next.reason ?? null;
+    ctx.optInSource = next.source ?? null;
     ctx.textSinceGrade = 0;
     return next.kind === "probe"
-      ? `${lead} Next, probe this claim in writing before any teaching: one fresh case that needs it (ask, kind "probe", no choices, with a modelSolution).\n${formatClaims([lines.get(next.claimId)!])}`
+      ? `${lead}${next.reason === "easy" ? " They marked that one too easy, so the next idea tests out first." : ""} Next, probe this claim in writing before any teaching: one fresh case that needs it (ask, kind "probe", no choices, with a modelSolution).\n${formatClaims([lines.get(next.claimId)!])}`
       : `${lead} Next claim:\n${formatClaims([lines.get(next.claimId)!])}\nStart teaching it.${
           this.isTarget(goalId, next.claimId) ? " It's one of the goal's targets: teach it, then end your turn with no card; Lati asks its check next, in its own step." : ""
         }`;
@@ -2974,6 +3320,11 @@ export class Engine {
 
   private afterCommit(ctx: JobCtx): void {
     const now = new Date();
+    // A "too easy" mark's outcome, in the same commit as its grade: the test-out probe it opened, or nothing ("lapsed").
+    for (const source of ctx.optInSources) {
+      if (!this.repo.evidenceRow(source)) continue;
+      this.repo.setEvidenceOptIn(source, ctx.optInProbe?.source === source ? ctx.optInProbe.cardId : "lapsed");
+    }
     for (const [cardId, update] of ctx.cardUpdates) {
       this.repo.updateCard(ctx.chat.id, cardId, (c) => ({ ...c, verdict: update.verdict, feedback: update.feedback, ...(update.rubric ? { rubric: update.rubric } : {}) }));
     }

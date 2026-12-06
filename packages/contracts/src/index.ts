@@ -62,6 +62,12 @@ export interface Evidence {
   written?: boolean | null;
   /** A tree goal's "Where you are" click: the milestone it was asked for. */
   targetId?: string | null;
+  /** The learner's Pace mark on the answer behind it. */
+  felt?: Felt | null;
+  /** A held check marked "too easy": the test-out probe it opened (its card id), or "lapsed"; settled with the grade. */
+  optIn?: string | null;
+  /** "card": "I know this already" on a card (never reaches another goal's target); null: anything else. */
+  origin?: string | null;
   note: string | null;
   createdAt: string;
 }
@@ -162,6 +168,10 @@ export interface Chat {
 export const CardKind = z.enum(["measure", "probe", "predict", "check", "problem"]);
 export type CardKind = z.infer<typeof CardKind>;
 
+/** The learner's own read of the pace, marked on a card ("Pace" menu): faster, or a smaller next step. */
+export const Felt = z.enum(["easy", "hard"]);
+export type Felt = z.infer<typeof Felt>;
+
 export const CardAnswer = z.object({
   text: z.string().max(20_000),
   choice: z.string().max(2_000).nullable(),
@@ -171,8 +181,16 @@ export const CardAnswer = z.object({
   dontKnow: z.boolean(),
   /** Problem only: stop and show the worked solution. Graded as a miss. */
   reveal: z.boolean().optional(),
+  /** Marked in the Pace menu: "Too easy" or "Too hard". Never changes the grade. */
+  felt: Felt.optional(),
 });
 export type CardAnswer = z.infer<typeof CardAnswer>;
+
+/**
+ * A stored answer. `knownAlready` is server-owned (set only by "I know this already"; the answer input schema leaves it
+ * out, so a client can't send it).
+ */
+export type StoredAnswer = CardAnswer & { knownAlready?: boolean };
 
 export const Verdict = z.enum(["correct", "partial", "wrong"]);
 export type Verdict = z.infer<typeof Verdict>;
@@ -183,7 +201,7 @@ export interface Card {
   claimIds: string[];
   question: string;
   choices: string[] | null;
-  answer: CardAnswer | null;
+  answer: StoredAnswer | null;
   verdict: Verdict | null;
   feedback: string | null;
   /** Practice only: the tutor's committed solution, revealed after grading. */
@@ -194,6 +212,20 @@ export interface Card {
   unconfirmed?: boolean;
   /** A tree goal's milestone or final task: what the answer must show, graded one criterion at a time. */
   rubric?: RubricItem[];
+  /** A line written by Lati (not the tutor), shown above the question: "Misses here are expected…", "Smaller steps…". */
+  framing?: string;
+  /** Server-only: "I know this already" on this card wrote this evidence row (and maybe the claim's Practice slot). */
+  knownTap?: { evidenceId: string; createdSchedule: boolean };
+  /** View only: graded criterion by criterion (its criteria themselves are withheld until graded). */
+  gradedByCriteria?: boolean;
+  /** View only: the card is about a goal's target (a milestone, the final task, or an old goal's target). */
+  isTarget?: boolean;
+  /** View only: the claim's milestone is the final task. */
+  isFinalTask?: boolean;
+  /** View only, on a card closed by "I know this already": the tap was undone since. */
+  knownUndone?: boolean;
+  /** View only, on a card closed by "I know this already": Undo is offered here (same milestone, goal not done). */
+  canUndoKnown?: boolean;
 }
 
 export type MessagePart =
@@ -579,6 +611,14 @@ export interface PracticeSummary {
 
 // ─── RPC surface (renderer → main). Inputs are validated in main. ─────────
 
+/**
+ * What the renderer logs about a card: in view (focused window, this chat shown), answerable, the first pick or
+ * keystroke, submitted, left (blur, hidden, another chat), back again (`returned`: the reply says whether to show the
+ * resume cue), and its verdict drawn.
+ */
+export const CardEvent = z.enum(["exposed", "answerable", "first_input", "submitted", "left", "returned", "verdict_rendered"]);
+export type CardEvent = z.infer<typeof CardEvent>;
+
 /** Row ids are ULIDs; validating them keeps arbitrary strings out of SQL and file paths. */
 const Id = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/, "Invalid id");
 /** A milestone's key. */
@@ -614,6 +654,12 @@ export const RpcInputs = {
   "chats.read": z.object({ chatId: Id }),
   /** Quick questions about one card, in their own small chat. */
   "asides.get": z.object({ chatId: Id, cardId: Id }),
+  /** Instruments (never read to decide anything, except the resume cue): what happened to a card on screen. */
+  "cards.event": z.object({ chatId: Id, cardId: Id, event: CardEvent, duringFinishing: z.boolean().optional() }),
+  /** "I know this already": mark the open card's idea known, close the card, move on. */
+  "cards.know": z.object({ chatId: Id, cardId: Id }),
+  /** Undo "I know this already" on that card. */
+  "cards.unknow": z.object({ chatId: Id, cardId: Id }),
   "asides.send": z.object({ chatId: Id, cardId: Id, text: z.string().trim().min(1).max(4_000) }),
   "goals.planAction": z.object({
     goalId: Id,
@@ -702,6 +748,10 @@ export interface RpcOutputs {
   "chats.delete": { ok: true };
   "chats.read": { ok: true };
   "asides.get": AsideView;
+  /** `cue`: show "Picking up where you left off" above the card for this visit (only ever true on `returned`). */
+  "cards.event": { cue: boolean };
+  "cards.know": { ok: true };
+  "cards.unknow": { ok: true };
   "asides.send": { ok: true };
   "goals.planAction": { ok: true };
   "goals.start": { ok: true };

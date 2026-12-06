@@ -282,6 +282,18 @@ A chat in which some tutor messages become interactive cards:
 - **Check.**
 - **Inline visual.**
 
+A plain click (a pick with no reason) is graded correct or wrong, never partial: the pick decides.
+
+**Pace** (design: `docs/proposals/flow.md`): a scale icon with the word "Pace" in the open card's header.
+- **Too easy / Too hard:** a mark that rides with the answer and never changes the grade.
+  - Too hard makes the tutor's next step smaller, and the next card says so ("Smaller steps for this one.").
+  - Too easy keeps the next explanation short. In a tree goal, the next untested idea then opens with a written test-out probe instead of a lesson (a pass makes it known; a miss is taught). It's spent on that one step.
+- **I know this already:** marks the card's idea known with no proof asked, closes the card and moves on, in Measure and Teach.
+  - Practice checks the idea soon, and Undo on the closed card takes it back.
+  - It's not offered on a milestone or the final task: those are reached in writing. A card tap never reaches any goal's target.
+
+Lati logs, for analysis only, when cards are seen, started and answered, and when its own steps produce feedback. Nothing reads these logs to decide a step, except the resume cue. That cue is "Picking up where you left off" on a check left open for 30+ minutes, shown on every other such return.
+
 Free chat is always available.
 
 ### Visuals

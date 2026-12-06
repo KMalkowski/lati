@@ -62,6 +62,9 @@ function toEvidence(r: Row): Evidence {
     cardKind: strOrNull(r.card_kind),
     written: r.written == null ? null : Number(r.written) === 1,
     targetId: strOrNull(r.target_id),
+    felt: (strOrNull(r.felt) as Evidence["felt"]) ?? null,
+    optIn: strOrNull(r.opt_in),
+    origin: strOrNull(r.origin),
     note: strOrNull(r.note),
     createdAt: str(r.created_at),
   };
@@ -363,17 +366,76 @@ export class Repo {
     written?: boolean | null;
     /** A "Where you are" click: the milestone it was asked for. */
     targetId?: string | null;
+    /** The learner's Pace mark on the answer. */
+    felt?: "easy" | "hard" | null;
+    /** "card": "I know this already" on a card. */
+    origin?: string | null;
     note: string | null;
     jobId: string | null;
-  }): void {
+  }): string {
     const now = nowIso();
+    const id = newId();
     const written = input.written == null ? null : input.written ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO evidence (id, claim_id, type, confidence, chat_id, goal_id, card_kind, written, target_id, note, job_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO evidence (id, claim_id, type, confidence, chat_id, goal_id, card_kind, written, target_id, felt, origin, note, job_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(newId(), input.claimId, input.type, input.confidence, input.chatId, input.goalId, input.cardKind ?? null, written, input.targetId ?? null, input.note, input.jobId, now, now);
+      .run(id, input.claimId, input.type, input.confidence, input.chatId, input.goalId, input.cardKind ?? null, written, input.targetId ?? null, input.felt ?? null, input.origin ?? null, input.note, input.jobId, now, now);
+    return id;
+  }
+
+  /** Undo one "I know this already" tap: that row alone stops counting from now on (it stays on record for history). */
+  revokeEvidence(id: string): boolean {
+    const now = nowIso();
+    const r = this.db.prepare("UPDATE evidence SET revoked_at = ?, updated_at = ? WHERE id = ? AND revoked_at IS NULL").run(now, now, id);
+    return Number(r.changes) > 0;
+  }
+
+  /** Is this evidence row still standing (committed, not revoked)? */
+  evidenceStands(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM evidence WHERE id = ? AND revoked_at IS NULL").get(id);
+  }
+
+  evidenceRow(id: string): (Evidence & { revokedAt: string | null; jobId: string | null }) | null {
+    const r = this.db.prepare("SELECT * FROM evidence WHERE id = ?").get(id) as Row | undefined;
+    return r ? { ...toEvidence(r), revokedAt: strOrNull(r.revoked_at), jobId: strOrNull(r.job_id) } : null;
+  }
+
+  /** A "too easy" check's test-out outcome: the probe's card id, or "lapsed". Written with the grade's commit. */
+  setEvidenceOptIn(id: string, value: string): void {
+    this.db.prepare("UPDATE evidence SET opt_in = ?, updated_at = ? WHERE id = ?").run(value, nowIso(), id);
+  }
+
+  /** Evidence rows a job wrote (pending until it commits). */
+  jobEvidence(jobId: string): Evidence[] {
+    return (this.db.prepare("SELECT * FROM evidence WHERE job_id = ? ORDER BY created_at, id").all(jobId) as Row[]).map(toEvidence);
+  }
+
+  // ─── Instruments (local only, never synced) ─────────────────────────────
+
+  insertCardEvent(chatId: string, cardId: string, event: string, meta: Record<string, unknown> | null): void {
+    this.db
+      .prepare("INSERT INTO card_events (id, chat_id, card_id, event, meta, at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(newId(), chatId, cardId, event, meta ? JSON.stringify(meta) : null, nowIso());
+  }
+
+  /** A card's events, oldest first. */
+  cardEvents(cardId: string): { event: string; meta: Record<string, unknown> | null; at: string }[] {
+    return (this.db.prepare("SELECT event, meta, at FROM card_events WHERE card_id = ? ORDER BY at, id").all(cardId) as Row[]).map((r) => ({
+      event: str(r.event),
+      meta: r.meta == null ? null : (JSON.parse(str(r.meta)) as Record<string, unknown>),
+      at: str(r.at),
+    }));
+  }
+
+  /** How many eligible returns have been seen so far (the resume cue alternates on them). */
+  countEligibleReturns(): number {
+    return Number((this.db.prepare("SELECT count(*) AS n FROM card_events WHERE event = 'returned' AND meta LIKE '%\"eligible\":true%'").get() as Row).n);
+  }
+
+  insertJobEvent(chatId: string, jobId: string, event: string): void {
+    this.db.prepare("INSERT INTO job_events (id, chat_id, job_id, event, at) VALUES (?, ?, ?, ?, ?)").run(newId(), chatId, jobId, event, nowIso());
   }
 
   /**

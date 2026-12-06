@@ -60,6 +60,7 @@ export function formatAnswer(card: AnsweredCard): string {
     lines.push(`Confidence: ${a.confidence === null ? "not given" : `${a.confidence}/5`}`);
   }
   if (a.reasoning.trim()) lines.push(`Their thinking: ${a.reasoning.trim()}`);
+  if (a.felt) lines.push(`Marked: too ${a.felt === "easy" ? "easy" : "hard"}`);
   if (card.rubric && card.rubric.length > 0) {
     lines.push(`Grade it against each criterion (grade with rubric: one { id, met } per id; Lati works out the verdict):\n${card.rubric.map((r) => `- ${r.id}: ${r.criterion}`).join("\n")}`);
   }
@@ -143,6 +144,8 @@ export function measureJob(input: {
   answered: AnsweredCard | null;
   /** The last question got "I don't know", which Lati recorded itself (no grading needed). */
   skippedLast?: boolean;
+  /** The last question's idea, which they said they already know ("I know this already"); Lati recorded it. */
+  knownLast?: string;
   /** What to ask now, as Lati worked it out. */
   next: string;
 }): string {
@@ -151,6 +154,7 @@ export function measureJob(input: {
     `Draft claims:\n${formatClaims(input.claims)}`,
     input.answered ? `The learner answered:\n${formatAnswer(input.answered)}\n\nGrade it first.` : "",
     input.skippedLast && !input.answered ? "They answered \"I don't know\" to your last question; Lati recorded it." : "",
+    input.knownLast && !input.answered ? `They said they already know ${input.knownLast}, so Lati skipped that question and recorded it.` : "",
     input.next,
   ]);
 }

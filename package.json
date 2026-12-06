@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "pnpm --filter @lati/desktop dev",
     "build": "pnpm --filter @lati/web build && pnpm --filter @lati/desktop build",
-    "start": "pnpm --filter @lati/desktop start",
+    "start": "pnpm --filter @lati/web build && pnpm --filter @lati/desktop start",
     "typecheck": "pnpm -r typecheck",
     "lint": "oxlint .",
     "test": "vitest run",

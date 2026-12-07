@@ -1124,6 +1124,11 @@ export class Repo {
   }
 
   /** Renames the chat only; the goal keeps the learner's own words, which every job uses. */
+  /** Does another goal chat go by this title? */
+  goalChatTitled(title: string, exceptChatId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM chats WHERE kind = 'goal' AND title = ? AND id <> ? LIMIT 1").get(title, exceptChatId) !== undefined;
+  }
+
   renameChat(chatId: string, title: string): void {
     this.db.prepare("UPDATE chats SET title = ?, updated_at = ? WHERE id = ?").run(title, nowIso(), chatId);
   }
@@ -1212,10 +1217,19 @@ export class Repo {
     this.db.prepare("UPDATE messages SET job_id = ? WHERE id = ?").run(jobId, messageId);
   }
 
-  /** User messages whose step didn't finish: still waiting or running, stopped, failed, never sent, or retired. */
-  unsettledUserMessageIds(chatId: string): Set<string> {
+  /**
+   * Messages whose step didn't finish: still waiting or running, stopped, failed, never sent, or retired (a learner's
+   * message, or what a stopped tutor turn had written). Messages with no step (the goal's first) aren't in it.
+   */
+  unsettledMessageIds(chatId: string): Set<string> {
+    const rows = this.db.prepare("SELECT m.id FROM messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = ? AND j.status <> 'done'").all(chatId) as Row[];
+    return new Set(rows.map((r) => str(r.id)));
+  }
+
+  /** The learner's messages whose step ended without finishing: stopped (before or while it ran) or failed. */
+  undoneUserMessageIds(chatId: string): Set<string> {
     const rows = this.db
-      .prepare("SELECT m.id FROM messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = ? AND m.role = 'user' AND j.status <> 'done'")
+      .prepare("SELECT m.id FROM messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = ? AND m.role = 'user' AND j.status IN ('cancelled', 'failed')")
       .all(chatId) as Row[];
     return new Set(rows.map((r) => str(r.id)));
   }

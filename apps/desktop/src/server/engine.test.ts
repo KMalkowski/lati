@@ -4880,6 +4880,69 @@ describe("shaping a goal: the tutor's reading and question, replies, one name", 
     expect(prompt).not.toContain("You told them");
   });
 
+  it("stops repeating the card's question once a reply to it was answered", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith({ ...WORDS, replies: ["Almost nothing", "Most of it"] }));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    const prompts: string[] = [];
+    provider.scripts.push(async ({ input }) => {
+      prompts.push(input.prompt);
+      return "Then the list stays: Measure will skip what you hold.";
+    });
+    provider.scripts.push(async ({ input }) => {
+      prompts.push(input.prompt);
+      return "Motion fits under the second part.";
+    });
+    app.engine.send(chatId, "Most of it", { revision: 1, leftOut: [] });
+    await idle(app, chatId);
+    app.engine.send(chatId, "add motion", { revision: 1, leftOut: [] });
+    await idle(app, chatId);
+    expect(prompts[0]).toContain("You asked:");
+    expect(prompts[1]).not.toContain("You asked:");
+    expect(prompts[1]).toContain(`You told them: ${WORDS.reading}`);
+  });
+
+  it("keeps a goal's own title when another goal already goes by its subject", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith(WORDS));
+    const first = app.engine.createGoal("Learn S");
+    await idle(app, first);
+    expect(app.repo.chat(first)!.title).toBe("Subject S");
+    provider.scripts.push(outlineWith(WORDS));
+    const second = app.engine.createGoal("Learn S again, the practical side");
+    await idle(app, second);
+    expect(app.repo.chat(second)!.title).toBe("Learn S again, the practical side");
+  });
+
+  it("fixes the brief at Start and leaves out an answer the learner stopped halfway", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith(WORDS));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    const goalId = app.repo.chat(chatId)!.goalId!;
+    provider.scripts.push(async ({ say, signal }) => {
+      await say("Half of an answer about");
+      await new Promise((r) => signal.addEventListener("abort", r));
+      return "";
+    });
+    app.engine.send(chatId, "what about mobile?", { revision: 1, leftOut: [] });
+    while (provider.prompts.length < 2) await new Promise((r) => setTimeout(r, 2));
+    await new Promise((r) => setTimeout(r, 20));
+    app.engine.cancel(chatId);
+    await idle(app, chatId);
+    expect(app.repo.undoneUserMessageIds(chatId).size).toBe(1);
+    // What it had written stays in the chat, but not in the brief.
+    expect(parts(app, chatId).some((p) => p.type === "text" && p.text.includes("Half of an answer"))).toBe(true);
+    provider.scripts.push(async () => "");
+    app.engine.startOutline(goalId, 1, ["a", "b"]);
+    await idle(app, chatId);
+    const brief = app.repo.goal(goalId)!.outline!.brief!;
+    expect(brief).toContain(`You: ${WORDS.reading} ${WORDS.question}`);
+    expect(brief).not.toContain("Half of an answer");
+    expect(brief).not.toContain("what about mobile");
+  });
+
   it("counts a failed reply once its retry succeeds", async () => {
     const { app, provider } = setup();
     provider.scripts.push(outlineWith(WORDS));

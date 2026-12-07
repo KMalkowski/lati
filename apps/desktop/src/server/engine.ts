@@ -2230,27 +2230,38 @@ export class Engine {
     return { kind: card.kind, question: card.question, choices: card.choices, ...(card.material ? { material: card.material } : {}), target };
   }
 
-  /**
-   * The goal as later jobs see it: the learner's first message, then what was said while shaping its outline before
-   * Start (the tutor's readings and questions, the learner's replies, the tutor's answers), oldest first, the latest
-   * kept within a budget. Only messages from steps that finished count: not a reply that was stopped, failed or never
-   * sent.
-   */
+  /** Did a learner message after this revision's outline card (other than `except`) get its answer? */
+  private repliedAfterOutline(chatId: string, revision: number, except: string | undefined): boolean {
+    const messages = this.repo.visibleMessages(chatId);
+    const at = messages.findIndex((m) => m.role === "tutor" && m.parts.some((p) => p.type === "outline" && p.revision === revision));
+    if (at < 0) return false;
+    const unsettled = this.repo.unsettledMessageIds(chatId);
+    return messages.slice(at + 1).some((m) => m.role === "user" && m.id !== except && !unsettled.has(m.id));
+  }
+
+  /** The goal as later jobs see it: its first message, plus what shaping settled (fixed at Start). */
   private goalBrief(goal: Goal): string {
-    const startedAt = goal.outline?.startedAt;
-    if (!startedAt) return goal.title;
-    const unsettled = this.repo.unsettledUserMessageIds(goal.chatId);
+    return goal.outline?.brief ?? goal.title;
+  }
+
+  /**
+   * What was said while shaping a goal's outline, up to Start: the tutor's readings and questions, the learner's replies
+   * and the tutor's answers, oldest first, the latest kept within a budget. Only steps that finished count: not a reply
+   * (or a half-written answer) that was stopped, failed or never sent. The goal's first message is its title; a goal
+   * from before trees, redone as an outline, counts from its rescope.
+   */
+  private shapingBrief(goal: Goal): string {
+    const unsettled = this.repo.unsettledMessageIds(goal.chatId);
     const messages = this.repo.visibleMessages(goal.chatId);
-    // The first message is the goal itself. A goal from before trees, redone as an outline, starts from its rescope.
     const firstId = messages.find((m) => m.role === "user")?.id;
     const from = goal.measureFrom ?? "";
     const clip = (t: string) => (t.length > 300 ? `${t.slice(0, 299)}…` : t);
     const lines: string[] = [];
     for (const m of messages) {
-      if (m.createdAt >= startedAt) break;
-      if (m.createdAt < from || m.id === firstId || m.role === "system" || (m.role === "user" && unsettled.has(m.id))) continue;
+      if (m.createdAt < from || m.id === firstId || m.role === "system" || unsettled.has(m.id)) continue;
       for (const p of m.parts) {
-        if (p.type === "text") lines.push(`${m.role === "user" ? "They" : "You"}: ${clip(p.text.trim())}`);
+        const text = p.type === "text" ? p.text.trim() : "";
+        if (text) lines.push(`${m.role === "user" ? "They" : "You"}: ${clip(text)}`);
         if (p.type === "outline" && m.role === "tutor") {
           const words = [p.outline.reading, p.outline.question].filter(Boolean).join(" ");
           if (words) lines.push(`You: ${clip(words)}`);
@@ -2279,13 +2290,15 @@ export class Engine {
         const shaping = input.type === "message" && outline && !outline.startedAt ? input.shaping : undefined;
         const current = !!shaping && shaping.revision === goal!.outlineRevision;
         const leftOut = current ? outline!.milestones.filter((m) => shaping!.leftOut.includes(m.key)).map((m) => m.name) : [];
+        // Its question counts until a reply to that card got its answer.
+        const questionAnswered = current && outline?.question ? this.repliedAfterOutline(chat.id, goal!.outlineRevision, input.type === "message" ? input.messageId : undefined) : false;
         return outlineJob({
           goal: input.type === "outline" ? this.goalBrief(goal!) : goal!.title,
           outline,
           message: input.type === "message" || input.type === "outline" ? input.text : null,
           adding: input.type === "outline",
           told: current ? (outline?.reading ?? null) : null,
-          asked: current ? (outline?.question ?? null) : null,
+          asked: current && !questionAnswered ? (outline?.question ?? null) : null,
           leftOut,
         });
       }
@@ -3092,7 +3105,10 @@ export class Engine {
       // The subject names the goal, while the chat still has a title Lati gave it (read now: a rename during the turn stays).
       const title = this.repo.chat(ctx.chat.id)?.title;
       // (The sidebar hears of it with the rest of the step, once it's committed.)
-      if (title !== undefined && title !== outline.subject && (title === autoTitle(goal.title) || title === goal.outline?.subject)) this.repo.renameChat(ctx.chat.id, outline.subject);
+      // A subject another goal already goes by stays off, so two goals never read the same in the sidebar.
+      if (title !== undefined && title !== outline.subject && (title === autoTitle(goal.title) || title === goal.outline?.subject) && !this.repo.goalChatTitled(outline.subject, ctx.chat.id)) {
+        this.repo.renameChat(ctx.chat.id, outline.subject);
+      }
       return;
     }
     // After Start: new milestones join, materialised now; a dropped one named again comes back; the rest stay as they were.
@@ -3169,8 +3185,10 @@ export class Engine {
       for (const m of milestones) if (!m.dropped) m.claimId = this.materialise(goal, this.mustChat(goal.chatId), m, order++);
       const capstone = keys.size >= 2 ? outline.capstone : null;
       const capstoneClaimId = capstone ? this.materialise(goal, this.mustChat(goal.chatId), { ...capstone }, null) : null;
+      // What shaping settled, fixed now for every later job (written before the "Start:" message).
+      const brief = this.shapingBrief(goal);
       const now = nowIso();
-      this.repo.updateGoal(goal.id, { outline: { ...outline, capstone, milestones, startedAt: now, startedRevision: revision }, capstoneClaimId, stage: "teach", startDate: now });
+      this.repo.updateGoal(goal.id, { outline: { ...outline, capstone, milestones, startedAt: now, startedRevision: revision, brief }, capstoneClaimId, stage: "teach", startDate: now });
       const names = milestones.filter((m) => !m.dropped).map((m) => m.name);
       this.repo.insertMessage(goal.chatId, "user", [{ type: "text", text: `Start: ${names.join(", ")}.` }]);
       this.repo.retireFailedJobs(goal.chatId, "scope");

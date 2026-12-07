@@ -403,7 +403,8 @@ const MIGRATIONS: Migration[] = [
     `);
   },
   // 16: a tree goal is named by its outline's subject. Chats still titled with the cut-off first message take it
-  // (updated_at stays, so the sidebar order doesn't move); a title the learner set is kept.
+  // (updated_at stays, so the sidebar order doesn't move); a title the learner set is kept, and so is the old title
+  // when another goal already goes by that subject.
   (db) => {
     const rows = db.prepare("SELECT g.title AS goal_title, g.outline, c.id AS chat_id, c.title AS chat_title FROM goals g JOIN chats c ON c.id = g.chat_id WHERE g.outline IS NOT NULL").all() as {
       goal_title: string;
@@ -412,6 +413,8 @@ const MIGRATIONS: Migration[] = [
       chat_title: string;
     }[];
     const rename = db.prepare("UPDATE chats SET title = ? WHERE id = ?");
+    // As at commit: a subject another goal already goes by stays off.
+    const taken = db.prepare("SELECT 1 FROM chats WHERE kind = 'goal' AND title = ? AND id <> ? LIMIT 1");
     for (const r of rows) {
       let subject: unknown;
       try {
@@ -419,7 +422,8 @@ const MIGRATIONS: Migration[] = [
       } catch {
         continue;
       }
-      if (typeof subject === "string" && subject.trim() && r.chat_title === autoTitle(r.goal_title)) rename.run(subject.trim(), r.chat_id);
+      if (typeof subject !== "string" || !subject.trim() || r.chat_title !== autoTitle(r.goal_title)) continue;
+      if (taken.get(subject.trim(), r.chat_id) === undefined) rename.run(subject.trim(), r.chat_id);
     }
   },
 ];

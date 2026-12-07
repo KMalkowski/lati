@@ -56,8 +56,11 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   const key = draftKey(g?.id ?? "?", part.revision);
   const [ticked, setTickedState] = useState<Set<string>>(() => new Set(drafts.get(key) ?? milestones.filter((m) => !m.dropped).map((m) => m.key)));
   const [ask, setAsk] = useState<{ key: string; after: OutlineMilestone[] } | null>(null);
-  const [expanded, setExpanded] = useState(false);
   const listId = useId();
+  const [expanded, setExpanded] = useState(false);
+  // An older draft collapses its list (expandable) and its intro; the started card and the live one show them.
+  const collapsed = !current && !expanded;
+  const collapsedKey = `${collapsed}:${milestones.length}`;
   // How many milestones sit below the list's fold, so a cut-off list says so.
   const listRef = useRef<HTMLUListElement>(null);
   const [hidden, setHidden] = useState(0);
@@ -67,14 +70,21 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
     const bottom = ul.scrollTop + ul.clientHeight;
     setHidden([...ul.children].filter((li) => (li as HTMLElement).offsetTop + (li as HTMLElement).offsetHeight / 2 > bottom).length);
   };
+  // Measured when the list mounts and whenever its size changes (not on every render: the chat re-renders per token).
   useEffect(() => {
-    measure();
     const ul = listRef.current;
-    if (!ul) return;
-    const ro = new ResizeObserver(measure);
+    if (!ul) {
+      setHidden(0);
+      return;
+    }
+    const ro = new ResizeObserver(() => {
+      const bottom = ul.scrollTop + ul.clientHeight;
+      setHidden([...ul.children].filter((li) => (li as HTMLElement).offsetTop + (li as HTMLElement).offsetHeight / 2 > bottom).length);
+    });
     ro.observe(ul);
+    for (const li of ul.children) ro.observe(li);
     return () => ro.disconnect();
-  });
+  }, [collapsedKey]);
   const busy = shaping?.busy ?? false;
 
   // Written at once (not in an effect), so a message sent right after a tick carries it.
@@ -125,10 +135,9 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   };
 
   const count = keptKeys.size;
-  const title = goal?.name ?? outline.subject;
+  // The current card goes by the goal's name; an older draft by the subject it had then.
+  const title = current ? (goal?.name ?? outline.subject) : part.outline.subject;
   const startTitle = busy ? "Wait for the tutor to finish" : count === 0 ? "Tick at least one milestone" : undefined;
-  // An older draft collapses its list (expandable) and its intro; the started card and the live one show them.
-  const collapsed = !current && !expanded;
   const showChips = live && !!question && !!replies?.length && !(shaping?.repliedAfter(messageId) ?? false);
   const draftLabel = `${part.revision <= 1 ? "First draft" : `Draft ${part.revision}`} · ${plural(milestones.filter((m) => !m.dropped).length, "milestone")}`;
 
@@ -272,7 +281,11 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
               {r}
             </button>
           ))}
-          <button type="button" onClick={() => shaping?.focusComposer()} className="px-1.5 py-1 text-[12.5px] text-ink-2 underline-offset-2 transition hover:text-ink hover:underline">
+          <button
+            type="button"
+            onClick={() => shaping?.focusComposer()}
+            className="rounded-full border border-dashed border-line-strong px-3 py-1 text-[12.5px] text-ink-2 transition hover:border-accent hover:text-ink"
+          >
             Something else…
           </button>
         </div>

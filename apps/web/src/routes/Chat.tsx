@@ -149,8 +149,9 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
   useEffect(() => {
     if (sendingFrom === null) inFlight.current = false;
   }, [sendingFrom]);
+  // A second press while one is in flight does nothing (the first is on its way): no error, nothing put back.
   const run = async (action: () => Promise<unknown>) => {
-    if (inFlight.current) throw new Error("Still sending: wait a moment.");
+    if (inFlight.current) return;
     inFlight.current = true;
     setSendingFrom(userCount);
     try {
@@ -171,9 +172,9 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
       }),
     );
   const [focusSignal, setFocusSignal] = useState(0);
-  // A reply Stop dropped before the tutor saw it doesn't count: the card's answers stay.
-  const notSent = new Set(view.notSent);
-  const lastUserIndex = messages.findLastIndex((m) => m.role === "user" && !notSent.has(m.id));
+  // A reply that was stopped or failed got no answer: the card's answers come back.
+  const undone = new Set(view.undone);
+  const lastUserIndex = messages.findLastIndex((m) => m.role === "user" && !undone.has(m.id));
   const shapingValue: Shaping = {
     busy: Boolean(job) || view.queued > 0 || sendingFrom !== null,
     send,

@@ -96,13 +96,15 @@ function formatOutline(outline: GoalOutline): string {
 /**
  * Write a new goal's outline, or act on the learner's message while they shape it (answer it, or write it again). After
  * Start, `adding`: write it again with the milestones they asked for added (the started ones stay as they are).
- * `asked`: the question on the card they replied to. `leftOut`: the milestones they had unticked on it.
+ * `told`, `asked`: the tutor's words on the card they replied to (only while it's the current one). `leftOut`: the
+ * milestones they had unticked on it.
  */
 export function outlineJob(input: {
   goal: string;
   outline: GoalOutline | null;
   message: string | null;
   adding?: boolean;
+  told?: string | null;
   asked?: string | null;
   leftOut?: readonly string[];
 }): string {
@@ -124,7 +126,7 @@ export function outlineJob(input: {
   return job([
     `Goal, in the learner's words: ${input.goal}`,
     `The outline they're shaping:\n${formatOutline(input.outline)}`,
-    input.outline.reading ? `You told them: ${input.outline.reading}` : "",
+    input.told ? `You told them: ${input.told}` : "",
     input.asked ? `You asked: "${input.asked}". Their message may answer it.` : "",
     input.leftOut?.length ? `They unticked: ${input.leftOut.join(", ")}. If you rewrite the outline, drop those unless their message asks for them back.` : "",
     `Their message: ${input.message ?? ""}`,

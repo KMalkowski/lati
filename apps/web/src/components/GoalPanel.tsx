@@ -202,7 +202,7 @@ function TreePanel({ view, overlay, onClose, onOpenPlan }: { view: GoalView; ove
         <p className="text-[11px] font-medium tracking-wide text-ink-3 uppercase">Shaping</p>
         <p className="mt-1.5 text-[15px] font-semibold text-ink">{view.name}</p>
         <p className="mt-1 text-[12.5px] leading-relaxed text-ink-2">
-          {plural(n, "milestone")} so far. Answer the tutor's question or say what to change in the chat, untick what you don't want, then Start. Nothing is learned until you start.
+          {plural(n, "milestone")} so far. {outline.question ? "Answer the tutor's question or say what to change in the chat" : "Say what to change in the chat"}, untick what you don't want, then Start. Nothing is learned until you start.
         </p>
       </PanelShell>
     );

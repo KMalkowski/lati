@@ -341,6 +341,7 @@ export function chatView(repo: Repo, engine: Engine, chatId: string): ChatView {
     resume: engine.resumable(chatId)?.kind ?? null,
     openCardId: engine.openCardId(chatId),
     ended: engine.practiceEnded(chatId),
+    notSent: [...repo.droppedMessageIds(chatId)],
   };
 }
 

@@ -375,9 +375,10 @@ export class Engine {
 
   send(chatId: string, text: string, shaping?: { revision: number; leftOut: string[] }): void {
     const chat = this.mustChat(chatId);
-    // What the outline card looked like goes with the message only while the goal is still being shaped.
-    const goal = shaping && chat.goalId ? this.repo.goal(chat.goalId) : null;
-    const withShaping = goal?.outline && !goal.outline.startedAt ? shaping : undefined;
+    // While a goal is being shaped, a message says which outline it was written against (none yet: revision 0) and
+    // what was unticked on it; the tutor reads its question and unticks only while that outline is still the current one.
+    const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
+    const withShaping = goal && !goal.outline?.startedAt && goal.stage === "draft" ? (shaping ?? { revision: goal.outlineRevision, leftOut: [] }) : undefined;
     // The message and its queued job are written together, so a quit can't strand one without the other.
     transaction(this.repo.db, () => {
       const message = this.repo.insertMessage(chatId, "user", [{ type: "text", text }]);
@@ -2239,31 +2240,28 @@ export class Engine {
     const startedAt = goal.outline?.startedAt;
     if (!startedAt) return goal.title;
     const unsettled = this.repo.unsettledUserMessageIds(goal.chatId);
+    const messages = this.repo.visibleMessages(goal.chatId);
+    // The first message is the goal itself. A goal from before trees, redone as an outline, starts from its rescope.
+    const firstId = messages.find((m) => m.role === "user")?.id;
+    const from = goal.measureFrom ?? "";
+    const clip = (t: string) => (t.length > 300 ? `${t.slice(0, 299)}…` : t);
     const lines: string[] = [];
-    let first = true;
-    for (const m of this.repo.visibleMessages(goal.chatId)) {
+    for (const m of messages) {
       if (m.createdAt >= startedAt) break;
-      if (m.role === "user") {
-        // The first message is the goal itself.
-        if (first) {
-          first = false;
-          continue;
-        }
-        if (unsettled.has(m.id)) continue;
-      }
+      if (m.createdAt < from || m.id === firstId || m.role === "system" || (m.role === "user" && unsettled.has(m.id))) continue;
       for (const p of m.parts) {
-        if (p.type === "text" && m.role !== "system") lines.push(`${m.role === "user" ? "They" : "You"}: ${p.text.trim()}`);
+        if (p.type === "text") lines.push(`${m.role === "user" ? "They" : "You"}: ${clip(p.text.trim())}`);
         if (p.type === "outline" && m.role === "tutor") {
           const words = [p.outline.reading, p.outline.question].filter(Boolean).join(" ");
-          if (words) lines.push(`You: ${words}`);
+          if (words) lines.push(`You: ${clip(words)}`);
         }
       }
     }
-    if (lines.length === 0) return goal.title;
+    // The latest within the budget; a line that doesn't fit is skipped, never the rest with it.
     const kept: string[] = [];
     let budget = 900;
     for (const line of lines.toReversed()) {
-      if (line.length > budget) break;
+      if (line.length > budget) continue;
       kept.unshift(line);
       budget -= line.length;
     }
@@ -2279,13 +2277,14 @@ export class Engine {
         const outline = goal!.outline;
         // What the card they replied to said and showed, while it's still the current one.
         const shaping = input.type === "message" && outline && !outline.startedAt ? input.shaping : undefined;
-        const current = shaping ? shaping.revision === goal!.outlineRevision : input.type === "message" && !!outline && !outline.startedAt;
-        const leftOut = current && shaping ? outline!.milestones.filter((m) => shaping.leftOut.includes(m.key)).map((m) => m.name) : [];
+        const current = !!shaping && shaping.revision === goal!.outlineRevision;
+        const leftOut = current ? outline!.milestones.filter((m) => shaping!.leftOut.includes(m.key)).map((m) => m.name) : [];
         return outlineJob({
           goal: input.type === "outline" ? this.goalBrief(goal!) : goal!.title,
           outline,
           message: input.type === "message" || input.type === "outline" ? input.text : null,
           adding: input.type === "outline",
+          told: current ? (outline?.reading ?? null) : null,
           asked: current ? (outline?.question ?? null) : null,
           leftOut,
         });
@@ -3092,10 +3091,8 @@ export class Engine {
       this.repo.insertMessage(ctx.chat.id, "tutor", [{ type: "outline", revision, outline }]);
       // The subject names the goal, while the chat still has a title Lati gave it (read now: a rename during the turn stays).
       const title = this.repo.chat(ctx.chat.id)?.title;
-      if (title !== undefined && title !== outline.subject && (title === autoTitle(goal.title) || title === goal.outline?.subject)) {
-        this.repo.renameChat(ctx.chat.id, outline.subject);
-        this.deps.emit({ type: "chats.changed" });
-      }
+      // (The sidebar hears of it with the rest of the step, once it's committed.)
+      if (title !== undefined && title !== outline.subject && (title === autoTitle(goal.title) || title === goal.outline?.subject)) this.repo.renameChat(ctx.chat.id, outline.subject);
       return;
     }
     // After Start: new milestones join, materialised now; a dropped one named again comes back; the rest stay as they were.

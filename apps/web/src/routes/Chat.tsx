@@ -144,11 +144,19 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
     const t = setTimeout(() => setSendingFrom(null), 8000);
     return () => clearTimeout(t);
   }, [sendingFrom, userCount]);
+  // Taken at once, before React re-renders: a double click or a chip and Start in one frame can't both go.
+  const inFlight = useRef(false);
+  useEffect(() => {
+    if (sendingFrom === null) inFlight.current = false;
+  }, [sendingFrom]);
   const run = async (action: () => Promise<unknown>) => {
+    if (inFlight.current) throw new Error("Still sending: wait a moment.");
+    inFlight.current = true;
     setSendingFrom(userCount);
     try {
       return await action();
     } catch (e) {
+      inFlight.current = false;
       setSendingFrom(null);
       throw e;
     }
@@ -163,7 +171,9 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
       }),
     );
   const [focusSignal, setFocusSignal] = useState(0);
-  const lastUserIndex = messages.findLastIndex((m) => m.role === "user");
+  // A reply Stop dropped before the tutor saw it doesn't count: the card's answers stay.
+  const notSent = new Set(view.notSent);
+  const lastUserIndex = messages.findLastIndex((m) => m.role === "user" && !notSent.has(m.id));
   const shapingValue: Shaping = {
     busy: Boolean(job) || view.queued > 0 || sendingFrom !== null,
     send,
@@ -370,7 +380,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                 {showPausedBar && tree && <PausedBar tree={tree} actions={treeActions} blocked={blocked} onOpenPlan={() => openPlan()} />}
                 <Composer
                   placeholder={placeholder}
-                  running={Boolean(job)}
+                  running={Boolean(job) || view.queued > 0}
                   sending={sendingFrom !== null}
                   focusSignal={focusSignal}
                   onStop={() => void rpc("chats.cancel", { chatId: chat.id })}

@@ -465,6 +465,8 @@ export interface ChatView {
   openCardId: string | null;
   /** A practice session whose ideas were all deleted from the map: it's over (no next problem, no Retry). */
   ended: boolean;
+  /** The learner's messages Stop dropped before the tutor saw them. */
+  notSent: string[];
 }
 
 export interface ChatSummary {

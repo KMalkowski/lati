@@ -4841,6 +4841,45 @@ describe("shaping a goal: the tutor's reading and question, replies, one name", 
     expect(expandPrompt).not.toContain("They: Start:");
   });
 
+  it("keeps the rest of the shaping when one reply is very long (clipped, never the whole brief lost)", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith(WORDS));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    const goalId = app.repo.chat(chatId)!.goalId!;
+    provider.scripts.push(async () => "Noted: the list already fits that.");
+    app.engine.send(chatId, `Here is my job description: ${"x".repeat(1200)}`, { revision: 1, leftOut: [] });
+    await idle(app, chatId);
+    let expandPrompt = "";
+    provider.scripts.push(async ({ input }) => {
+      expandPrompt = input.prompt;
+      return "";
+    });
+    app.engine.startOutline(goalId, 1, ["a", "b"]);
+    await idle(app, chatId);
+    expect(expandPrompt).toContain("They: Here is my job description: xxx");
+    expect(expandPrompt).toContain("…");
+    expect(expandPrompt).toContain(`You: ${WORDS.reading} ${WORDS.question}`);
+    expect(expandPrompt).toContain("You: Noted: the list already fits that.");
+  });
+
+  it("never tells the tutor a message answered a question its writer hadn't seen yet", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith(WORDS));
+    const chatId = app.engine.createGoal("Learn S");
+    // Typed while the first outline is still being written: no card yet.
+    app.engine.send(chatId, "Actually I use Python");
+    let prompt = "";
+    provider.scripts.push(async ({ input }) => {
+      prompt = input.prompt;
+      return "Python examples it is.";
+    });
+    await idle(app, chatId);
+    expect(prompt).toContain("Their message: Actually I use Python");
+    expect(prompt).not.toContain("You asked");
+    expect(prompt).not.toContain("You told them");
+  });
+
   it("counts a failed reply once its retry succeeds", async () => {
     const { app, provider } = setup();
     provider.scripts.push(outlineWith(WORDS));

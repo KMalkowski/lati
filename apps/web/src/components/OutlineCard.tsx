@@ -1,6 +1,6 @@
 import type { GoalView, MessagePart, OutlineMilestone } from "@lati/contracts";
 import { Check, ChevronDown, ChevronRight, Play } from "lucide-react";
-import { createContext, useContext, useId, useState } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState } from "react";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { rpc } from "../lib/rpc.ts";
@@ -58,6 +58,23 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   const [ask, setAsk] = useState<{ key: string; after: OutlineMilestone[] } | null>(null);
   const [expanded, setExpanded] = useState(false);
   const listId = useId();
+  // How many milestones sit below the list's fold, so a cut-off list says so.
+  const listRef = useRef<HTMLUListElement>(null);
+  const [hidden, setHidden] = useState(0);
+  const measure = () => {
+    const ul = listRef.current;
+    if (!ul) return setHidden(0);
+    const bottom = ul.scrollTop + ul.clientHeight;
+    setHidden([...ul.children].filter((li) => (li as HTMLElement).offsetTop + (li as HTMLElement).offsetHeight / 2 > bottom).length);
+  };
+  useEffect(() => {
+    measure();
+    const ul = listRef.current;
+    if (!ul) return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(ul);
+    return () => ro.disconnect();
+  });
   const busy = shaping?.busy ?? false;
 
   // Written at once (not in an effect), so a message sent right after a tick carries it.
@@ -164,10 +181,13 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
 
       {/* The list scrolls inside the card, so the question, Start and the chat box stay in view. */}
       {!collapsed && (
+        <div>
         <ul
           id={`${listId}-list`}
+          ref={listRef}
+          onScroll={measure}
           className={cx(
-            "mt-3 overflow-y-auto border-b border-line",
+            "relative mt-3 overflow-y-auto border-b border-line",
             live ? (reading ? "max-h-[min(34vh,310px)]" : "max-h-[min(46vh,430px)]") : "max-h-[min(30vh,260px)] opacity-75",
           )}
         >
@@ -218,20 +238,32 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
             );
           })}
         </ul>
+          {hidden > 0 && (
+            <div className="mt-1 flex justify-end">
+              <button
+                type="button"
+                onClick={() => listRef.current?.scrollBy({ top: listRef.current.clientHeight * 0.8, behavior: "smooth" })}
+                className="text-[11.5px] text-ink-2 transition hover:text-ink"
+              >
+                {hidden} more below ↓
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       {/* The tutor's words: how it read the goal and its question, before Start so they're read first. */}
       {(reading || question) && (
         <div className={cx("mt-3", !live && "opacity-90")}>
           {reading && <Markdown text={reading} className={live ? undefined : "text-ink-2"} />}
-          {question && <p className={cx("text-[14.5px] leading-relaxed font-medium", reading && "mt-1.5", live ? "text-ink" : "text-ink-2")}>{question}</p>}
+          {question && <p className={cx("text-[14.5px] leading-relaxed font-semibold", reading && "mt-1.5", live ? "text-ink" : "text-ink-2")}>{question}</p>}
         </div>
       )}
       {showChips && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5" role="group" aria-label="Answer the tutor">
-          {replies!.map((r) => (
+          {replies!.map((r, i) => (
             <button
-              key={r}
+              key={i}
               type="button"
               disabled={busy}
               onClick={() => reply(r)}

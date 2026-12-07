@@ -1212,6 +1212,14 @@ export class Repo {
     this.db.prepare("UPDATE messages SET job_id = ? WHERE id = ?").run(jobId, messageId);
   }
 
+  /** User messages whose step didn't finish: still waiting or running, stopped, failed, never sent, or retired. */
+  unsettledUserMessageIds(chatId: string): Set<string> {
+    const rows = this.db
+      .prepare("SELECT m.id FROM messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = ? AND m.role = 'user' AND j.status <> 'done'")
+      .all(chatId) as Row[];
+    return new Set(rows.map((r) => str(r.id)));
+  }
+
   /** User messages whose job Stop dropped before it ran. */
   droppedMessageIds(chatId: string): Set<string> {
     const rows = this.db

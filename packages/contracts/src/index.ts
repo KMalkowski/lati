@@ -127,6 +127,10 @@ export interface GoalOutline {
   /** What the learner can do at the end: the final task's claim. Null for a narrow goal (one milestone). */
   capstone: { name: string; statement: string; canDo: string } | null;
   milestones: OutlineMilestone[];
+  /** The tutor's words with this outline: the assumption that shaped it, its question about that, and answers to tap. */
+  reading?: string;
+  question?: string;
+  replies?: string[];
   /** When Start materialised it, and the revision of the card that was started (later additions don't post a card). */
   startedAt: string | null;
   startedRevision?: number;
@@ -352,6 +356,8 @@ export interface BurndownView {
 
 export interface GoalView {
   goal: Goal;
+  /** What the goal is called: its chat's title (a tree goal's subject, unless the learner renamed it). */
+  name: string;
   /** Plan claims in teaching order (premises first). Includes known/parked for context. */
   plan: PlanItem[];
   counts: { known: number; unknown: number; parked: number; total: number };
@@ -645,7 +651,12 @@ export const RpcInputs = {
     topicId: z.string().max(2_000).optional(),
     title: z.string().trim().max(120).optional(),
   }),
-  "chats.send": z.object({ chatId: Id, text: z.string().trim().min(1).max(20_000) }),
+  /** `shaping`: sent while shaping an outline: the card's revision and the milestones unticked on it. */
+  "chats.send": z.object({
+    chatId: Id,
+    text: z.string().trim().min(1).max(20_000),
+    shaping: z.object({ revision: z.number().int().min(0), leftOut: z.array(Slug).max(30) }).optional(),
+  }),
   "chats.answerCard": z.object({ chatId: Id, cardId: Id, answer: CardAnswer }),
   "chats.nextProblem": z.object({ chatId: Id }),
   "chats.cancel": z.object({ chatId: Id }),

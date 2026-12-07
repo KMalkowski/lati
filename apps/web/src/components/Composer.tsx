@@ -12,6 +12,10 @@ export function Composer(props: {
   hint?: string;
   /** Puts text in the box to edit before sending (say, an example); a new `n` puts it in again. */
   seed?: { text: string; n: number };
+  /** Something was just sent (here or by a tap elsewhere): Enter waits, and what's typed stays in the box. */
+  sending?: boolean;
+  /** A new value puts the cursor in the box ("Something else…" on an outline). */
+  focusSignal?: number;
 }) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -24,6 +28,10 @@ export function Composer(props: {
     el.focus();
     requestAnimationFrame(() => el.setSelectionRange(el.value.length, el.value.length));
   }, [props.seed?.n]);
+
+  useEffect(() => {
+    if (props.focusSignal) ref.current?.focus();
+  }, [props.focusSignal]);
 
   useEffect(() => {
     const el = ref.current;
@@ -42,7 +50,7 @@ export function Composer(props: {
 
   const send = async () => {
     const value = text.trim();
-    if (!value) return;
+    if (!value || props.sending) return;
     setText("");
     try {
       await props.onSend(value);
@@ -93,7 +101,7 @@ export function Composer(props: {
             <button
               type="button"
               onClick={() => void send()}
-              disabled={!text.trim()}
+              disabled={!text.trim() || props.sending}
               className="grid size-8 place-items-center rounded-full bg-accent text-accent-ink transition enabled:hover:opacity-90 disabled:bg-sunken disabled:text-ink-3"
               title="Send (Enter)"
             >

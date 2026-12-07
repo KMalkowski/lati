@@ -43,6 +43,20 @@ export const ToolInputs = {
       )
       .min(1)
       .max(MAX_MILESTONES),
+    reading: z
+      .string()
+      .trim()
+      .min(10)
+      .max(400)
+      .optional()
+      .describe("To the learner, 1–2 sentences: the assumption about them that most shaped the list and that you're least sure of. On a revision: what you changed and why, in terms of what they told you."),
+    question: z.string().trim().min(5).max(200).optional().describe("Your one question about that assumption. Omit it on a revision unless a real fork remains."),
+    replies: z
+      .array(z.string().trim().min(1).max(40))
+      .min(1)
+      .max(3)
+      .optional()
+      .describe("Only with a question: up to 3 short answers they might tap, in their voice, each a real answer to it that differs from what you assumed. Never 'as it is' or 'looks good' (Start means that), never a plain yes."),
   },
   add_draft_tree: {
     targets: z.array(z.string().min(1)).min(1).max(3).describe("The target's key: the milestone itself, as Lati says."),

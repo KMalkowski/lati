@@ -20,7 +20,7 @@ const HOW: Record<SkillHow, string> = {
  * shown, as of when it closed.
  */
 export function DoneCard({ view, actions }: { view: GoalView; actions?: TreeActions }) {
-  const { goal, outcome } = view;
+  const { outcome } = view;
   if (!outcome) return null;
   if (outcome.tree) return <TreeDone view={view} tree={outcome.tree} actions={actions} />;
 
@@ -46,7 +46,7 @@ export function DoneCard({ view, actions }: { view: GoalView; actions?: TreeActi
       )}
       {view.practicable > 0 && (
         <div className="mt-3 max-w-[260px]">
-          <PracticeGoal goalTitle={goal.title} claimIds={view.plan.map((p) => p.claim.id)} />
+          <PracticeGoal goalTitle={view.name} claimIds={view.plan.map((p) => p.claim.id)} />
         </div>
       )}
     </div>
@@ -56,11 +56,10 @@ export function DoneCard({ view, actions }: { view: GoalView; actions?: TreeActi
 const day = (iso: string) => shortDay(localDay(new Date(iso)));
 
 function TreeDone({ view, tree, actions }: { view: GoalView; tree: NonNullable<GoalOutcome["tree"]>; actions?: TreeActions | undefined }) {
-  const { goal } = view;
   const wrapped = tree.closedReason === "wrapped";
   const reached = tree.milestones.filter((m) => m.reachedAt);
   const span = spanLabel(tree.startedAt, tree.closedAt);
-  const title = tree.capstone?.name ?? goal.title;
+  const title = view.name;
   return (
     <section className={cx("rise my-4 rounded-xl border p-4", wrapped ? "border-line bg-surface" : "border-known/35 bg-known-soft/45")}>
       <p className={cx("flex items-center gap-1.5 text-[11px] font-medium tracking-wide uppercase", wrapped ? "text-ink-2" : "text-known")}>
@@ -115,7 +114,7 @@ function TreeDone({ view, tree, actions }: { view: GoalView; tree: NonNullable<G
         )}
         {view.practicable > 0 && (
           <div className="w-[220px] [&>button]:mt-0">
-            <PracticeGoal goalTitle={goal.title} claimIds={view.plan.map((p) => p.claim.id)} />
+            <PracticeGoal goalTitle={view.name} claimIds={view.plan.map((p) => p.claim.id)} />
           </div>
         )}
       </div>

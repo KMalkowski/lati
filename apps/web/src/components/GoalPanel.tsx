@@ -71,7 +71,7 @@ export function GoalPanel({ view, overlay = false, onClose, onOpenPlan }: { view
 
         {view.burndown && <BurndownCard key={goal.id} goal={goal} burndown={view.burndown} />}
         {/* A finished goal's ideas can be practiced on their own, not only mixed into the whole graph. */}
-        {finished && view.practicable > 0 && <PracticeGoal goalTitle={goal.title} claimIds={plan.map((p) => p.claim.id)} />}
+        {finished && view.practicable > 0 && <PracticeGoal goalTitle={view.name} claimIds={plan.map((p) => p.claim.id)} />}
 
         {/* While teaching, the progress card already says what's left and what's set aside. */}
         {!hidden && plan.length > 0 && !view.burndown && (
@@ -200,9 +200,9 @@ function TreePanel({ view, overlay, onClose, onOpenPlan }: { view: GoalView; ove
     return (
       <PanelShell overlay={overlay} onClose={onClose}>
         <p className="text-[11px] font-medium tracking-wide text-ink-3 uppercase">Shaping</p>
-        <p className="mt-1.5 text-[15px] font-semibold text-ink">{outline.capstone?.name ?? goal.title}</p>
+        <p className="mt-1.5 text-[15px] font-semibold text-ink">{view.name}</p>
         <p className="mt-1 text-[12.5px] leading-relaxed text-ink-2">
-          {plural(n, "milestone")} so far. Keep or leave out milestones in the chat, or type what to change, then Start. Nothing is learned until you start.
+          {plural(n, "milestone")} so far. Answer the tutor's question or say what to change in the chat, untick what you don't want, then Start. Nothing is learned until you start.
         </p>
       </PanelShell>
     );
@@ -211,7 +211,7 @@ function TreePanel({ view, overlay, onClose, onOpenPlan }: { view: GoalView; ove
   const finished = goal.stage === "done";
   return (
     <PanelShell overlay={overlay} onClose={onClose}>
-      <p className="text-[11px] font-medium tracking-wide text-ink-3 uppercase">{tree.subject}</p>
+      <p className="text-[11px] font-medium tracking-wide text-ink-3 uppercase">{view.name}</p>
       {kept.length === 0 ? (
         // Every milestone dropped: no count, no bar, no final task waiting on "all 0".
         <p className="mt-1.5 text-[13px] leading-relaxed text-ink-2">{allDropped(finished)}</p>
@@ -257,7 +257,7 @@ function TreePanel({ view, overlay, onClose, onOpenPlan }: { view: GoalView; ove
       </ol>
         </>
       )}
-      {finished && view.practicable > 0 && <PracticeGoal goalTitle={goal.title} claimIds={view.plan.map((p) => p.claim.id)} />}
+      {finished && view.practicable > 0 && <PracticeGoal goalTitle={view.name} claimIds={view.plan.map((p) => p.claim.id)} />}
       {view.plan.length > 0 && (
         <Link to="/graph" search={{ goal: goal.id }} className="mt-6 inline-flex items-center gap-1.5 text-[12.5px] text-ink-2 transition hover:text-ink">
           <Network size={13} /> See this goal in the graph

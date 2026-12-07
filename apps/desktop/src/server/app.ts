@@ -275,8 +275,8 @@ export class LatiApp {
         return { chatId: engine.createPractice({ claimIds: topicId ? topicClaimIds(repo, topicId) : claimIds, title }) };
       }
       case "chats.send": {
-        const { chatId, text } = input as RpcInput<"chats.send">;
-        engine.send(chatId, text);
+        const { chatId, text, shaping } = input as RpcInput<"chats.send">;
+        engine.send(chatId, text, shaping);
         return { ok: true };
       }
       case "chats.answerCard": {

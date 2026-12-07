@@ -96,8 +96,16 @@ function formatOutline(outline: GoalOutline): string {
 /**
  * Write a new goal's outline, or act on the learner's message while they shape it (answer it, or write it again). After
  * Start, `adding`: write it again with the milestones they asked for added (the started ones stay as they are).
+ * `asked`: the question on the card they replied to. `leftOut`: the milestones they had unticked on it.
  */
-export function outlineJob(input: { goal: string; outline: GoalOutline | null; message: string | null; adding?: boolean }): string {
+export function outlineJob(input: {
+  goal: string;
+  outline: GoalOutline | null;
+  message: string | null;
+  adding?: boolean;
+  asked?: string | null;
+  leftOut?: readonly string[];
+}): string {
   if (input.adding && input.outline) {
     return job([
       `Goal: ${input.goal}`,
@@ -116,8 +124,11 @@ export function outlineJob(input: { goal: string; outline: GoalOutline | null; m
   return job([
     `Goal, in the learner's words: ${input.goal}`,
     `The outline they're shaping:\n${formatOutline(input.outline)}`,
+    input.outline.reading ? `You told them: ${input.outline.reading}` : "",
+    input.asked ? `You asked: "${input.asked}". Their message may answer it.` : "",
+    input.leftOut?.length ? `They unticked: ${input.leftOut.join(", ")}. If you rewrite the outline, drop those unless their message asks for them back.` : "",
     `Their message: ${input.message ?? ""}`,
-    "If it asks to change the outline (add, drop, reorder, start elsewhere, a different focus), call set_outline with the whole new outline, keeping the keys of milestones that stay. If it asks to start with a milestone that comes after others, say in one sentence what it waits on and keep the order. Otherwise just answer in a sentence or two; the card stays open.",
+    "If it changes the outline (an answer that moves it, or a request to add, drop, reorder, start elsewhere, a different focus), call set_outline with the whole new outline, keeping the keys of milestones that stay; in reading, say what you changed and why, and ask again only if a real fork remains. If it asks to start with a milestone that comes after others, say in one sentence what it waits on and keep the order, unless they ask to drop those. If it leaves the list as it is, don't call set_outline: say so in a sentence or two; the card stays open.",
   ]);
 }
 
@@ -133,7 +144,8 @@ export function expandJob(input: {
 }): string {
   const m = input.milestone;
   return job([
-    `Goal: ${input.goal} (subject: ${input.subject})`,
+    `Goal: ${input.goal}`,
+    `Subject: ${input.subject}`,
     `The milestone to build now:\n[${m.id}] ${m.name}: ${m.statement}\nCan do: ${m.canDo}\nCovers: ${m.preview.join("; ")}`,
     input.others.length > 0 ? `The goal's other milestones (leave their material to them): ${input.others.join("; ")}` : "",
     input.existing.length > 0 ? `Ideas this goal already has (reuse by existingId where this branch rests on them; never add premises under them):\n${formatClaims(input.existing)}` : "",

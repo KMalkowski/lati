@@ -10,7 +10,7 @@ import { burndownStatus } from "../components/Burndown.tsx";
 import { GoalPanel } from "../components/GoalPanel.tsx";
 import { DoneCard } from "../components/DoneCard.tsx";
 import { MilestoneCard, PausedBar } from "../components/MilestoneCard.tsx";
-import { OutlineCard } from "../components/OutlineCard.tsx";
+import { leftOutFor, OutlineCard, ShapingContext, type Shaping } from "../components/OutlineCard.tsx";
 import { PlanCard } from "../components/PlanCard.tsx";
 import { startBlocked, useTreeActions, type TreeActions } from "../components/TreeActions.tsx";
 import { TreePlan } from "../components/TreePlan.tsx";
@@ -130,6 +130,51 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
   };
 
   const answer = (cardId: string) => (a: CardAnswer) => rpc("chats.answerCard", { chatId: chat.id, cardId, answer: a });
+
+  // Sending: from a send (or Start) until the learner's new message shows, so nothing is sent twice in between. A
+  // failure clears it at once; a missed refresh, after a few seconds.
+  const userCount = useMemo(() => messages.filter((m) => m.role === "user").length, [messages]);
+  const [sendingFrom, setSendingFrom] = useState<number | null>(null);
+  useEffect(() => {
+    if (sendingFrom === null) return;
+    if (userCount > sendingFrom) {
+      setSendingFrom(null);
+      return;
+    }
+    const t = setTimeout(() => setSendingFrom(null), 8000);
+    return () => clearTimeout(t);
+  }, [sendingFrom, userCount]);
+  const run = async (action: () => Promise<unknown>) => {
+    setSendingFrom(userCount);
+    try {
+      return await action();
+    } catch (e) {
+      setSendingFrom(null);
+      throw e;
+    }
+  };
+  const send = (text: string) =>
+    run(() =>
+      rpc("chats.send", {
+        chatId: chat.id,
+        text,
+        // While shaping, the message says which card it answers and what was unticked on it.
+        ...(shaping && goal ? { shaping: { revision: goal.goal.outlineRevision, leftOut: leftOutFor(goal.goal.id, goal.goal.outlineRevision, outline!.milestones) } } : {}),
+      }),
+    );
+  const [focusSignal, setFocusSignal] = useState(0);
+  const lastUserIndex = messages.findLastIndex((m) => m.role === "user");
+  const shapingValue: Shaping = {
+    busy: Boolean(job) || view.queued > 0 || sendingFrom !== null,
+    send,
+    run,
+    focusComposer: () => setFocusSignal((n) => n + 1),
+    repliedAfter: (messageId) => messages.findIndex((m) => m.id === messageId) < lastUserIndex,
+    keysOf: (revision) => {
+      for (const m of messages) for (const p of m.parts) if (p.type === "outline" && p.revision === revision) return new Set(p.outline.milestones.map((x) => x.key));
+      return null;
+    },
+  };
   // Paused, a tree goal waits for the learner to pick what's next: never a Continue.
   const resume = job || (paused && view.resume === "continue") ? null : view.resume;
   // Only the latest milestone card can still offer the next step.
@@ -157,7 +202,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
         : goal?.goal.stage === "plan"
           ? "Ask about the plan…"
           : shaping
-            ? "Add or change something… (“add motion”, “start with Task flow”)"
+            ? "Reply to the tutor, or say what to change…"
             : "Message your tutor…";
 
   // The milestone the Plan shows (a dropped pick falls back to the same default), so Drop names what's on screen.
@@ -184,9 +229,10 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
           ...(finished && goal?.goal.closedReason === "wrapped" ? [{ label: "Keep going", icon: <Play size={13} />, onSelect: () => void treeActions.keepGoing() }] : []),
         ]
       : [];
-  const subtitle = started && tree ? (tree.kept === 0 ? tree.subject : `${tree.subject} · ${tree.reached} of ${plural(tree.kept, "milestone")} reached`) : shaping ? "Shaping · nothing is learned until you start" : null;
+  const subtitle = started && tree ? (tree.kept === 0 ? null : `${tree.reached} of ${plural(tree.kept, "milestone")} reached`) : shaping ? "Shaping · nothing is learned until you start" : null;
 
   return (
+    <ShapingContext.Provider value={shapingValue}>
     <div className="relative flex h-full min-h-0">
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="drag flex h-[52px] shrink-0 items-center gap-3 border-b border-line/70 px-5">
@@ -325,8 +371,10 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                 <Composer
                   placeholder={placeholder}
                   running={Boolean(job)}
+                  sending={sendingFrom !== null}
+                  focusSignal={focusSignal}
                   onStop={() => void rpc("chats.cancel", { chatId: chat.id })}
-                  onSend={(text) => rpc("chats.send", { chatId: chat.id, text })}
+                  onSend={send}
                   // The chat box takes focus only when there's nothing to answer and the tutor is idle; an open card
                   // takes it itself, so the card's keys (A–D, 1–5, ⌘↵) work at once.
                   autoFocus={!openCardId && !job}
@@ -339,6 +387,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
       </div>
       {goal && showPanel && <GoalPanel view={goal} overlay={narrow} onClose={narrow ? () => setPanelOpen(false) : undefined} onOpenPlan={started ? (key) => openPlan(key) : undefined} />}
     </div>
+    </ShapingContext.Provider>
   );
 }
 
@@ -498,6 +547,7 @@ function MessageRow(props: {
       {message.parts.map((p, i) => (
         <TutorPart
           key={i}
+          messageId={message.id}
           part={p}
           {...props}
           chatId={message.chatId}
@@ -513,6 +563,7 @@ function MessageRow(props: {
 
 function TutorPart(props: {
   part: MessagePart;
+  messageId: string;
   chatId: string;
   openCardId: string | null;
   lastCardId: string | null;
@@ -539,7 +590,7 @@ function TutorPart(props: {
   }
   // Retired: the areas picker of goals from before trees.
   if (part.type === "scope") return null;
-  if (part.type === "outline") return <OutlineCard part={part} goal={goal} running={props.running} />;
+  if (part.type === "outline") return <OutlineCard part={part} goal={goal} messageId={props.messageId} />;
   if (part.type === "milestone") {
     return <MilestoneCard part={part} goal={goal} latest={props.latest} actions={props.tree.actions} blocked={props.tree.blocked} onOpenPlan={props.tree.onOpenPlan} />;
   }

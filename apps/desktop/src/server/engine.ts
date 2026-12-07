@@ -70,7 +70,7 @@ import {
 } from "@lati/learning-core";
 import { ProviderFailure, USAGE_LIMIT, type ProviderEvent, type ProviderService, type ToolResult, type TurnTool } from "@lati/providers";
 import { Cause, Effect, Exit, Fiber, Option, Schedule, Stream } from "effect";
-import { newId, nowIso, transaction } from "./db.ts";
+import { autoTitle, newId, nowIso, transaction } from "./db.ts";
 import { deriveGoal, measureAsked, measureCards, measurePlan, teachingStart, type DerivedGoal, type MeasurePlan } from "./goal-state.ts";
 import type { Prompts } from "./prompts.ts";
 import { isTreeGoal, LoopError, type GoalClaimRow, type Repo } from "./repo.ts";
@@ -105,7 +105,11 @@ export const TURN_LIMIT_MS = 20 * 60 * 1000;
 export type JobInput =
   | { type: "start" }
   /** `fresh`: start a new provider session (a redraft: the old one remembers the deleted draft's claims). */
-  | { type: "message"; text: string; messageId?: string; fresh?: boolean }
+  /**
+   * `shaping`: sent while shaping an outline, from the card of that revision; `leftOut`, the milestones unticked on it.
+   * Read only while that revision is still the current one.
+   */
+  | { type: "message"; text: string; messageId?: string; fresh?: boolean; shaping?: { revision: number; leftOut: string[] } }
   | { type: "answer"; cardId: string }
   /** Measure: `after` says why the last card closed without a grade ("I don't know", or "I know this already" on `fromCard`). */
   | { type: "next"; after?: "dontKnow" | "known"; fromCard?: string }
@@ -205,6 +209,8 @@ interface JobCtx {
   parts: MessagePart[];
   /** Outline: what this turn wrote (saved, and shown as a card, when the job commits). */
   pendingOutline: OutlineInput | null;
+  /** An outline turn started by the goal itself (the learner has said nothing more): its outline must ask its question. */
+  fromStart: boolean;
   /** Teach: the milestone ran out of attempts (or a borrowed idea couldn't be held): it's stuck when the job commits. */
   stuck: boolean;
   /** The claim whose grade made it stuck: if that grade is undone at commit, it isn't. */
@@ -299,9 +305,8 @@ export class Engine {
   // ─── Public actions ────────────────────────────────────────────────────
 
   createGoal(text: string, endDate: string | null = null, noDate = false): string {
-    const title = text.length > 80 ? `${text.slice(0, 77)}…` : text;
     const chat = transaction(this.repo.db, () => {
-      const created = this.repo.insertChat("goal", title);
+      const created = this.repo.insertChat("goal", autoTitle(text));
       const goal = this.repo.insertGoal(created.id, text);
       // "By when" asked up front; teaching starts (and the line begins) when the plan is confirmed.
       if (endDate) this.repo.updateGoal(goal.id, { endDate });
@@ -368,15 +373,18 @@ export class Engine {
     return chat.id;
   }
 
-  send(chatId: string, text: string): void {
+  send(chatId: string, text: string, shaping?: { revision: number; leftOut: string[] }): void {
     const chat = this.mustChat(chatId);
+    // What the outline card looked like goes with the message only while the goal is still being shaped.
+    const goal = shaping && chat.goalId ? this.repo.goal(chat.goalId) : null;
+    const withShaping = goal?.outline && !goal.outline.startedAt ? shaping : undefined;
     // The message and its queued job are written together, so a quit can't strand one without the other.
     transaction(this.repo.db, () => {
       const message = this.repo.insertMessage(chatId, "user", [{ type: "text", text }]);
       if (chat.kind === "free" && chat.title === "New chat") {
         this.repo.renameChat(chatId, text.length > 60 ? `${text.slice(0, 57)}…` : text);
       }
-      const jobId = this.enqueue(chatId, { type: "message", text, messageId: message.id });
+      const jobId = this.enqueue(chatId, { type: "message", text, messageId: message.id, ...(withShaping ? { shaping: withShaping } : {}) });
       this.repo.setMessageJob(message.id, jobId);
     });
     this.deps.emit({ type: "chats.changed" });
@@ -1147,7 +1155,12 @@ export class Engine {
 
   retry(chatId: string): void {
     const next = this.resumable(chatId);
-    if (next) this.enqueue(chatId, next.input);
+    if (!next) return;
+    transaction(this.repo.db, () => {
+      const jobId = this.enqueue(chatId, next.input);
+      // A retried message belongs to the retry: what it settles counts once that job is done.
+      if (next.input.type === "message" && next.input.messageId) this.repo.setMessageJob(next.input.messageId, jobId);
+    });
   }
 
   /**
@@ -1439,6 +1452,7 @@ export class Engine {
       messageId: null,
       parts: [],
       pendingOutline: null,
+      fromStart: input.type === "start",
       stuck: false,
       stuckBy: null,
       capstoneRubric: null,
@@ -1959,6 +1973,11 @@ export class Engine {
     for (const m of messages.slice(-30)) {
       for (const p of m.parts) {
         if (p.type === "text") lines.push(`${m.role}: ${m.id === own ? p.text : p.text.slice(0, 1500)}`);
+        if (p.type === "outline") {
+          const o = p.outline;
+          const words = [o.reading, o.question].filter(Boolean).join(" ");
+          lines.push(`tutor outline: ${o.subject}: ${o.milestones.map((x) => x.name).join(", ")}.${words ? ` ${words}` : ""}`);
+        }
         if (p.type === "card") {
           const a = p.card.answer;
           const said = !a
@@ -2210,18 +2229,67 @@ export class Engine {
     return { kind: card.kind, question: card.question, choices: card.choices, ...(card.material ? { material: card.material } : {}), target };
   }
 
+  /**
+   * The goal as later jobs see it: the learner's first message, then what was said while shaping its outline before
+   * Start (the tutor's readings and questions, the learner's replies, the tutor's answers), oldest first, the latest
+   * kept within a budget. Only messages from steps that finished count: not a reply that was stopped, failed or never
+   * sent.
+   */
+  private goalBrief(goal: Goal): string {
+    const startedAt = goal.outline?.startedAt;
+    if (!startedAt) return goal.title;
+    const unsettled = this.repo.unsettledUserMessageIds(goal.chatId);
+    const lines: string[] = [];
+    let first = true;
+    for (const m of this.repo.visibleMessages(goal.chatId)) {
+      if (m.createdAt >= startedAt) break;
+      if (m.role === "user") {
+        // The first message is the goal itself.
+        if (first) {
+          first = false;
+          continue;
+        }
+        if (unsettled.has(m.id)) continue;
+      }
+      for (const p of m.parts) {
+        if (p.type === "text" && m.role !== "system") lines.push(`${m.role === "user" ? "They" : "You"}: ${p.text.trim()}`);
+        if (p.type === "outline" && m.role === "tutor") {
+          const words = [p.outline.reading, p.outline.question].filter(Boolean).join(" ");
+          if (words) lines.push(`You: ${words}`);
+        }
+      }
+    }
+    if (lines.length === 0) return goal.title;
+    const kept: string[] = [];
+    let budget = 900;
+    for (const line of lines.toReversed()) {
+      if (line.length > budget) break;
+      kept.unshift(line);
+      budget -= line.length;
+    }
+    return kept.length > 0 ? `${goal.title}\nWhile shaping it, before Start:\n${kept.join("\n")}` : goal.title;
+  }
+
   private jobText(ctx: JobCtx, input: JobInput): string {
     const chat = ctx.chat;
     const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
     const answered = this.toAnswered(chat.id, ctx.answered);
     switch (ctx.kind) {
-      case "scope":
+      case "scope": {
+        const outline = goal!.outline;
+        // What the card they replied to said and showed, while it's still the current one.
+        const shaping = input.type === "message" && outline && !outline.startedAt ? input.shaping : undefined;
+        const current = shaping ? shaping.revision === goal!.outlineRevision : input.type === "message" && !!outline && !outline.startedAt;
+        const leftOut = current && shaping ? outline!.milestones.filter((m) => shaping.leftOut.includes(m.key)).map((m) => m.name) : [];
         return outlineJob({
-          goal: goal!.title,
-          outline: goal!.outline,
+          goal: input.type === "outline" ? this.goalBrief(goal!) : goal!.title,
+          outline,
           message: input.type === "message" || input.type === "outline" ? input.text : null,
           adding: input.type === "outline",
+          asked: current ? (outline?.question ?? null) : null,
+          leftOut,
         });
+      }
       case "draft": {
         // A tree goal's current milestone: its branch.
         const id = goal!.currentMilestoneId!;
@@ -2232,7 +2300,7 @@ export class Engine {
         const status = this.repo.status(existing, goal!.id, ctx.jobId);
         const lines = this.repo.claims(existing).slice(0, 80).map((c) => ({ id: c.id, name: c.name, statement: c.statement, status: status.get(c.id) ?? "unknown" }));
         return expandJob({
-          goal: goal!.title,
+          goal: this.goalBrief(goal!),
           subject: goal!.outline!.subject,
           milestone: { id, name: m.name, statement: m.statement, canDo: m.canDo, preview: m.preview },
           others: goal!.outline!.milestones.filter((x) => !x.dropped && x.claimId !== id).map((x) => `${x.name} (${x.canDo})`),
@@ -2244,12 +2312,12 @@ export class Engine {
         const skippedLast = input.type === "next" && input.after !== "known";
         const knownCard = input.type === "next" && input.after === "known" && input.fromCard ? this.repo.findCard(chat.id, input.fromCard)?.card : null;
         const knownLast = knownCard ? lines.get(knownCard.claimIds[0]!)?.name : undefined;
-        return measureJob({ goal: goal!.title, claims: [...lines.values()], answered, skippedLast, knownLast, next: answered ? "" : this.measureNext(goal!.id, null, lines) });
+        return measureJob({ goal: this.goalBrief(goal!), claims: [...lines.values()], answered, skippedLast, knownLast, next: answered ? "" : this.measureNext(goal!.id, null, lines) });
       }
       case "teach": {
         const { lines } = this.goalState(goal!.id, null);
         const currentId = ctx.currentClaimId;
-        if (!currentId) return teachJob({ goal: goal!.title, current: [...lines.values()][0]!, premises: [], attempt: 1, answered, note: "Every claim is known or parked. Wrap up briefly." });
+        if (!currentId) return teachJob({ goal: this.goalBrief(goal!), current: [...lines.values()][0]!, premises: [], attempt: 1, answered, note: "Every claim is known or parked. Wrap up briefly." });
         const current = lines.get(currentId)!;
         const premises = (current.premiseIds ?? []).map((id) => lines.get(id)!).filter(Boolean);
         const attemptFrom = isTreeGoal(goal!) && goal!.currentMilestoneId ? (this.milestoneRow(goal!.id, goal!.currentMilestoneId)?.attemptFrom ?? null) : null;
@@ -2265,7 +2333,7 @@ export class Engine {
           if (name) note = `They marked ${name} as already known; go on.`;
         }
         if (ctx.stepReason === "easy" && !answered) note = [note, "They marked the last one too easy, so this idea tests out first."].filter(Boolean).join(" ");
-        return teachJob({ goal: goal!.title, current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone });
+        return teachJob({ goal: this.goalBrief(goal!), current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone });
       }
       case "practice": {
         const pools = this.practicePools(chat.id);
@@ -2972,6 +3040,12 @@ export class Engine {
       if (statements.has(n)) throw new ToolError(`"${statements.get(n)}" and "${m.name}" say the same thing. Reword one.`);
       statements.set(n, m.name);
     }
+    if (!started) {
+      if (input.subject.length > 48) throw new ToolError("Shorten the subject to 48 characters or fewer: it names the goal everywhere.");
+      if (!input.reading) throw new ToolError("Add reading: how you read their goal.");
+      if (ctx.fromStart && !input.question) throw new ToolError("Ask your question about that assumption.");
+      if (input.replies && !input.question) throw new ToolError("Replies answer a question; add the question or drop the replies.");
+    }
     if (started) {
       const fresh = input.milestones.filter((m) => !kept!.has(m.key));
       if (fresh.length === 0) throw new ToolError("Nothing new to add: include at least one new milestone, or just answer.");
@@ -3009,10 +3083,19 @@ export class Engine {
         subject: input.subject,
         capstone: input.milestones.length >= 2 ? input.capstone : null,
         milestones: input.milestones.map((m) => ({ key: m.key, name: m.name, statement: m.statement, canDo: m.canDo, preview: m.preview, after: m.after })),
+        ...(input.reading ? { reading: input.reading } : {}),
+        ...(input.question ? { question: input.question } : {}),
+        ...(input.question && input.replies ? { replies: input.replies } : {}),
         startedAt: null,
       };
       this.repo.updateGoal(goal.id, { outline, outlineRevision: revision });
       this.repo.insertMessage(ctx.chat.id, "tutor", [{ type: "outline", revision, outline }]);
+      // The subject names the goal, while the chat still has a title Lati gave it (read now: a rename during the turn stays).
+      const title = this.repo.chat(ctx.chat.id)?.title;
+      if (title !== undefined && title !== outline.subject && (title === autoTitle(goal.title) || title === goal.outline?.subject)) {
+        this.repo.renameChat(ctx.chat.id, outline.subject);
+        this.deps.emit({ type: "chats.changed" });
+      }
       return;
     }
     // After Start: new milestones join, materialised now; a dropped one named again comes back; the rest stay as they were.

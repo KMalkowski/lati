@@ -60,6 +60,7 @@ export function goalView(repo: Repo, goalId: string, capstoneMisses: (goal: Goal
   const tree = isTreeGoal(goal);
   return {
     goal,
+    name: repo.chat(goal.chatId)?.title ?? goal.title,
     plan,
     counts,
     // A tree goal shows milestones reached, not a burndown.

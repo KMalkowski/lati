@@ -10,6 +10,9 @@ import { monotonicFactory } from "ulid";
 
 export type Db = DatabaseSync;
 
+/** A goal chat's first title: the learner's first message, cut to fit. Lati renames a chat only while it still has it. */
+export const autoTitle = (text: string): string => (text.length > 80 ? `${text.slice(0, 77)}…` : text);
+
 const ulidFactory = monotonicFactory();
 export const newId = (): string => ulidFactory();
 let lastNow = 0;
@@ -398,6 +401,26 @@ const MIGRATIONS: Migration[] = [
     );
     CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id, at);
     `);
+  },
+  // 16: a tree goal is named by its outline's subject. Chats still titled with the cut-off first message take it
+  // (updated_at stays, so the sidebar order doesn't move); a title the learner set is kept.
+  (db) => {
+    const rows = db.prepare("SELECT g.title AS goal_title, g.outline, c.id AS chat_id, c.title AS chat_title FROM goals g JOIN chats c ON c.id = g.chat_id WHERE g.outline IS NOT NULL").all() as {
+      goal_title: string;
+      outline: string;
+      chat_id: string;
+      chat_title: string;
+    }[];
+    const rename = db.prepare("UPDATE chats SET title = ? WHERE id = ?");
+    for (const r of rows) {
+      let subject: unknown;
+      try {
+        subject = (JSON.parse(r.outline) as { subject?: unknown }).subject;
+      } catch {
+        continue;
+      }
+      if (typeof subject === "string" && subject.trim() && r.chat_title === autoTitle(r.goal_title)) rename.run(subject.trim(), r.chat_id);
+    }
   },
 ];
 

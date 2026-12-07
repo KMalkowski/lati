@@ -7,7 +7,7 @@ import { Effect, Layer, ManagedRuntime, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 import { Lati, LatiApp } from "./app.ts";
 import type { Timing } from "./engine.ts";
-import { nowIso } from "./db.ts";
+import { autoTitle, nowIso, openDb } from "./db.ts";
 import { planDelete } from "./graph-delete.ts";
 import { deriveGoal } from "./goal-state.ts";
 import { depthsFromTargets } from "@lati/learning-core";
@@ -195,13 +195,15 @@ const milestone = (key: string, name: string, after: string[] = []): MilestoneSp
   preview: [`${name}: one part`, `${name}: another part`],
   after,
 });
+/** The tutor's words a new outline needs before Start (ignored after). */
+const WORDS = { reading: "You want the whole picture, so it starts from the basics.", question: "How much do you know already?" };
 const CAPSTONE = { name: "The whole", statement: "The parts hold together as one.", canDo: "Do the whole thing" };
 
 /** The outline step, writing these milestones (and a capstone for two or more). */
 const outlineScript =
   (ms: MilestoneSpec[]): Script =>
   async ({ call }) => {
-    await call("set_outline", { subject: "The subject", capstone: ms.length >= 2 ? CAPSTONE : null, milestones: ms });
+    await call("set_outline", { ...WORDS, subject: "The subject", capstone: ms.length >= 2 ? CAPSTONE : null, milestones: ms });
     return "";
   };
 
@@ -1977,7 +1979,7 @@ describe("engine: the learning loop", () => {
     // An old goal redrafted is outlined afresh: the words go to the outline step.
     provider.scripts.push(async ({ input, call }) => {
       expect(input.prompt).toContain("Change of scope: just how packets move");
-      await call("set_outline", { subject: "How packets move", capstone: null, milestones: [milestone("packets", "Packets")] });
+      await call("set_outline", { ...WORDS, subject: "How packets move", capstone: null, milestones: [milestone("packets", "Packets")] });
       return "";
     });
     await app.handle("goals.rescope", { goalId, text: "just how packets move" });
@@ -3018,12 +3020,12 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
       await say("Notes the learner never sees.");
       const a = milestone("a", "Alpha", ["b"]);
       const b = milestone("b", "Beta", ["a"]);
-      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [a, b] })).rejects.toThrow(/"Alpha" can't come after "Beta": "Beta" already comes after "Alpha"/);
+      await expect(call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [a, b] })).rejects.toThrow(/"Alpha" can't come after "Beta": "Beta" already comes after "Alpha"/);
       const eleven = Array.from({ length: 11 }, (_, i) => milestone(`m${i}`, `M${i}`));
-      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: eleven })).rejects.toThrow(/at most 10/);
-      await expect(call("set_outline", { subject: "Subject S", capstone: null, milestones: [milestone("a", "Alpha"), milestone("b", "Beta")] })).rejects.toThrow(/add a capstone/);
-      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha")] })).rejects.toThrow(/one milestone has no capstone/);
-      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma")] });
+      await expect(call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: eleven })).rejects.toThrow(/at most 10/);
+      await expect(call("set_outline", { ...WORDS, subject: "Subject S", capstone: null, milestones: [milestone("a", "Alpha"), milestone("b", "Beta")] })).rejects.toThrow(/add a capstone/);
+      await expect(call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha")] })).rejects.toThrow(/one milestone has no capstone/);
+      await call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma")] });
       return "";
     });
     const chatId = app.engine.createGoal("Learn S, the whole of it");
@@ -3047,7 +3049,7 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
     provider.scripts.push(async ({ input, call }) => {
       expect(input.prompt).toContain("Their message: add gamma");
       expect(input.prompt).toContain("b: Beta");
-      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma")] });
+      await call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma")] });
       return "";
     });
     app.engine.send(chatId, "add gamma");
@@ -3418,8 +3420,8 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
     await expect(app.handle("goals.milestone", { goalId, key: "a", action: "drop" })).rejects.toThrow(/reached milestone|final task/);
     provider.scripts.push(async ({ call, input }) => {
       expect(input.prompt).toContain("The learner wants to add: gamma too");
-      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha")] })).rejects.toThrow(/Keep every milestone/);
-      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta"), milestone("c", "Gamma", ["a"])] });
+      await expect(call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha")] })).rejects.toThrow(/Keep every milestone/);
+      await call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("b", "Beta"), milestone("c", "Gamma", ["a"])] });
       return "";
     });
     await app.handle("goals.addMilestones", { goalId, text: "gamma too" });
@@ -3536,14 +3538,14 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
     provider.scripts.push(
       async ({ call, input }) => {
         expect(input.prompt).toContain("b: Beta [dropped");
-        await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma")] });
+        await call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma")] });
         return "";
       },
       async ({ call, input }) => {
         // The second request sees the first one's addition.
         expect(input.prompt).toContain("c: Gamma");
-        await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma"), { ...milestone("d", "Delta"), statement: "Alpha holds as stated." }] })).rejects.toThrow(/say the same thing/);
-        await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma"), milestone("b", "Beta")] });
+        await expect(call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma"), { ...milestone("d", "Delta"), statement: "Alpha holds as stated." }] })).rejects.toThrow(/say the same thing/);
+        await call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma"), milestone("b", "Beta")] });
         return "";
       },
     );
@@ -3727,7 +3729,7 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
     expect(app.goal(goalId)!.tree!.milestones.find((m) => m.key === "c")!.after).toEqual([]);
     provider.scripts.length = 0;
     provider.scripts.push(async ({ call }) => {
-      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma", ["b"]), milestone("b", "Beta")] });
+      await call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma", ["b"]), milestone("b", "Beta")] });
       return "";
     });
     await app.handle("goals.addMilestones", { goalId, text: "beta back" });
@@ -3764,7 +3766,7 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
     provider.scripts.push(async ({ call }) => {
       // Gamma comes back after Beta while Alpha takes it back as a prerequisite: Beta already comes after Alpha.
       await expect(
-        call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha", ["c"]), milestone("b", "Beta", ["a"]), milestone("c", "Gamma", ["b"])] }),
+        call("set_outline", { ...WORDS, subject: "Subject S", capstone: CAPSTONE, milestones: [milestone("a", "Alpha", ["c"]), milestone("b", "Beta", ["a"]), milestone("c", "Gamma", ["b"])] }),
       ).rejects.toThrow(/in the plan as it stands/);
       return "That order would loop.";
     });
@@ -4675,5 +4677,217 @@ describe("pace: too easy, too hard, and I know this already", () => {
     expect(app.engine.cardEvent(chatId, check.id, "returned")).toEqual({ cue: true });
     // Its own return just now makes it fresh again.
     expect(app.engine.cardEvent(chatId, check.id, "returned")).toEqual({ cue: false });
+  });
+});
+
+describe("shaping a goal: the tutor's reading and question, replies, one name", () => {
+  const parts = (app: LatiApp, chatId: string) => app.repo.messages(chatId).flatMap((m) => m.parts);
+  const twoMilestones = [milestone("a", "Alpha"), milestone("b", "Beta", ["a"])];
+  const outlineWith =
+    (extra: Record<string, unknown>, ms: MilestoneSpec[] = twoMilestones, subject = "Subject S"): Script =>
+    async ({ call }) => {
+      await call("set_outline", { subject, capstone: CAPSTONE, milestones: ms, ...extra });
+      return "";
+    };
+  const goalOf = (app: LatiApp, chatId: string) => app.repo.goal(app.repo.chat(chatId)!.goalId!)!;
+
+  it("asks for the tutor's words before Start: a reading, a question on the first outline, replies only with a question, a short subject", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(async ({ call }) => {
+      const base = { subject: "Subject S", capstone: CAPSTONE, milestones: twoMilestones };
+      await expect(call("set_outline", base)).rejects.toThrow(/Add reading/);
+      await expect(call("set_outline", { ...base, reading: WORDS.reading })).rejects.toThrow(/Ask your question/);
+      await expect(call("set_outline", { ...base, ...WORDS, subject: "A subject named in far more words than any goal title needs" })).rejects.toThrow(/48 characters/);
+      await call("set_outline", { ...base, ...WORDS, replies: ["Almost nothing", "Most of it"] });
+      return "";
+    });
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    const goal = goalOf(app, chatId);
+    expect(goal.outline).toMatchObject({ reading: WORDS.reading, question: WORDS.question, replies: ["Almost nothing", "Most of it"] });
+    expect(parts(app, chatId).find((p) => p.type === "outline")).toMatchObject({ outline: { reading: WORDS.reading, question: WORDS.question } });
+
+    // A revision may skip the question; replies still need one.
+    provider.scripts.push(async ({ call }) => {
+      await expect(call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: twoMilestones, reading: "Dropped nothing.", replies: ["Yes"] })).rejects.toThrow(/Replies answer a question/);
+      await call("set_outline", { subject: "Subject S", capstone: CAPSTONE, milestones: [...twoMilestones, milestone("c", "Gamma")], reading: "Added Gamma, as you asked." });
+      return "";
+    });
+    app.engine.send(chatId, "add gamma");
+    await idle(app, chatId);
+    expect(goalOf(app, chatId).outline).toMatchObject({ reading: "Added Gamma, as you asked." });
+    expect(goalOf(app, chatId).outline!.question).toBeUndefined();
+
+    // Start keeps the words.
+    app.engine.startOutline(goal.id, 2, ["a", "b", "c"]);
+    expect(goalOf(app, chatId).outline).toMatchObject({ reading: "Added Gamma, as you asked." });
+  });
+
+  it("doesn't force a second question after a clarifying one was answered", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(async () => "Which part of S do you mean?");
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    provider.scripts.push(outlineWith({ reading: "You meant the practical part, so it starts there." }));
+    app.engine.send(chatId, "the practical part");
+    await idle(app, chatId);
+    expect(goalOf(app, chatId).outline).toMatchObject({ reading: "You meant the practical part, so it starts there." });
+  });
+
+  it("names the goal by its subject while the chat keeps a title Lati gave it, never over the learner's own", async () => {
+    const { app, provider, events } = setup();
+    const long = "I want to learn S properly, from the ground up, because my job needs it and I keep running into it every week";
+    provider.scripts.push(outlineWith(WORDS));
+    const chatId = app.engine.createGoal(long);
+    expect(app.repo.chat(chatId)!.title).toBe(`${long.slice(0, 77)}…`);
+    await idle(app, chatId);
+    expect(app.repo.chat(chatId)!.title).toBe("Subject S");
+    expect(events.some((e) => e.type === "chats.changed")).toBe(true);
+    // A new subject follows while the title is still the old one.
+    provider.scripts.push(outlineWith({ reading: "Narrowed it." }, twoMilestones, "Subject S, narrowed"));
+    app.engine.send(chatId, "narrow it");
+    await idle(app, chatId);
+    expect(app.repo.chat(chatId)!.title).toBe("Subject S, narrowed");
+    // Renamed by the learner (even while the turn runs): kept.
+    provider.scripts.push(async ({ call }) => {
+      app.repo.renameChat(chatId, "My S");
+      await call("set_outline", { subject: "Subject T", capstone: CAPSTONE, milestones: twoMilestones, reading: "Changed the subject." });
+      return "";
+    });
+    app.engine.send(chatId, "make it T");
+    await idle(app, chatId);
+    expect(app.repo.chat(chatId)!.title).toBe("My S");
+    expect(goalOf(app, chatId).outline!.subject).toBe("Subject T");
+  });
+
+  it("never renames after Start: adding milestones keeps the name", async () => {
+    const { app, provider } = setup();
+    const { chatId, goalId } = await treeGoal(app, provider, "Learn S", twoMilestones);
+    expect(app.repo.chat(chatId)!.title).toBe("The subject");
+    app.repo.renameChat(chatId, "Learn S");
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call }) => {
+      await call("set_outline", { subject: "Another subject", capstone: CAPSTONE, milestones: [...twoMilestones, milestone("c", "Gamma")] });
+      return "";
+    });
+    app.engine.addMilestones(goalId, "add gamma");
+    await idle(app, chatId);
+    expect(app.repo.chat(chatId)!.title).toBe("Learn S");
+  });
+
+  it("tells the outline job what the card asked and what was unticked on it, while that card is current", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith({ ...WORDS, replies: ["Almost nothing", "Most of it"] }));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    let prompt = "";
+    provider.scripts.push(async ({ input }) => {
+      prompt = input.prompt;
+      return "Nothing changes: the basics stay as quick checks.";
+    });
+    app.engine.send(chatId, "Most of it", { revision: 1, leftOut: ["b", "zz"] });
+    await idle(app, chatId);
+    expect(prompt).toContain(`You asked: "${WORDS.question}"`);
+    expect(prompt).toContain(`You told them: ${WORDS.reading}`);
+    expect(prompt).toContain("They unticked: Beta. If you rewrite the outline, drop those");
+    expect(prompt).toContain("Their message: Most of it");
+    // The card's state is kept with the step, so a retry still has it.
+    const job = app.repo.db.prepare("SELECT input FROM jobs WHERE kind = 'scope' ORDER BY rowid DESC LIMIT 1").get() as { input: string };
+    expect(JSON.parse(job.input)).toMatchObject({ shaping: { revision: 1, leftOut: ["b", "zz"] } });
+
+    // From a card that's no longer current: neither.
+    provider.scripts.push(outlineWith({ reading: "Added Gamma." }, [...twoMilestones, milestone("c", "Gamma")]));
+    app.engine.send(chatId, "add gamma", { revision: 1, leftOut: [] });
+    await idle(app, chatId);
+    provider.scripts.push(async ({ input }) => {
+      prompt = input.prompt;
+      return "Fine.";
+    });
+    app.engine.send(chatId, "ok", { revision: 1, leftOut: ["a"] });
+    await idle(app, chatId);
+    expect(prompt).not.toContain("You asked");
+    expect(prompt).not.toContain("They unticked");
+  });
+
+  it("carries what was said while shaping into later jobs: the tutor's words and the learner's settled replies, not the first message twice or a failed one", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith({ ...WORDS, replies: ["Almost nothing", "Most of it"] }));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    const goalId = app.repo.chat(chatId)!.goalId!;
+    // A reply whose step fails doesn't count.
+    provider.scripts.push(async () => {
+      throw new Error("boom");
+    });
+    app.engine.send(chatId, "I only want the theory");
+    await idle(app, chatId);
+    provider.scripts.push(outlineWith({ reading: "You know most of it, so the basics are quick checks." }));
+    app.engine.send(chatId, "Most of it", { revision: 1, leftOut: [] });
+    await idle(app, chatId);
+    let expandPrompt = "";
+    provider.scripts.push(async ({ input }) => {
+      expandPrompt = input.prompt;
+      return "";
+    });
+    app.engine.startOutline(goalId, 2, ["a", "b"]);
+    await idle(app, chatId);
+    expect(expandPrompt).toContain("Goal: Learn S\nWhile shaping it, before Start:");
+    expect(expandPrompt).toContain(`You: ${WORDS.reading} ${WORDS.question}`);
+    expect(expandPrompt).toContain("They: Most of it");
+    expect(expandPrompt).toContain("You: You know most of it, so the basics are quick checks.");
+    expect(expandPrompt).toContain("Subject: Subject S");
+    expect(expandPrompt).not.toContain("only want the theory");
+    expect(expandPrompt).not.toContain("They: Learn S");
+    expect(expandPrompt).not.toContain("They: Start:");
+  });
+
+  it("counts a failed reply once its retry succeeds", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith(WORDS));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    const goalId = app.repo.chat(chatId)!.goalId!;
+    provider.scripts.push(async () => {
+      throw new Error("boom");
+    });
+    app.engine.send(chatId, "Mostly theory, please");
+    await idle(app, chatId);
+    provider.scripts.push(async () => "Theory it is: the list already leans that way.");
+    app.engine.retry(chatId);
+    await idle(app, chatId);
+    let expandPrompt = "";
+    provider.scripts.push(async ({ input }) => {
+      expandPrompt = input.prompt;
+      return "";
+    });
+    app.engine.startOutline(goalId, 1, ["a", "b"]);
+    await idle(app, chatId);
+    expect(expandPrompt).toContain("They: Mostly theory, please");
+    expect(expandPrompt).toContain("You: Theory it is");
+  });
+
+  it("names existing goals by their subject once (migration 16), keeping titles the learner set and the sidebar order", async () => {
+    const { app, provider, dir } = setup();
+    const a = await treeGoal(app, provider, "Learn S, the long way round");
+    await idle(app, a.chatId);
+    const b = await treeGoal(app, provider, "Learn T", [milestone("t", "Tee")]);
+    // As before this change: the chat still carries its cut-off first message; the other was renamed by the learner.
+    app.repo.db.prepare("UPDATE chats SET title = ?, updated_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(autoTitle("Learn S, the long way round"), a.chatId);
+    app.repo.renameChat(b.chatId, "My T");
+    app.repo.db.exec("PRAGMA user_version = 15");
+    const db = openDb(path.join(dir, "lati.db"));
+    const title = (id: string) => db.prepare("SELECT title, updated_at FROM chats WHERE id = ?").get(id) as { title: string; updated_at: string };
+    expect(title(a.chatId)).toEqual({ title: "The subject", updated_at: "2026-01-01T00:00:00.000Z" });
+    expect(title(b.chatId).title).toBe("My T");
+    db.close();
+  });
+
+  it("recaps outline cards, so a lost session still knows what it asked", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith(WORDS));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    const recap = app.engine["recap"](app.repo.visibleMessages(chatId)) as string;
+    expect(recap).toContain(`tutor outline: Subject S: Alpha, Beta. ${WORDS.reading} ${WORDS.question}`);
   });
 });

@@ -1123,12 +1123,12 @@ export class Repo {
     this.db.prepare("UPDATE chats SET updated_at = ? WHERE id = ?").run(nowIso(), chatId);
   }
 
-  /** Renames the chat only; the goal keeps the learner's own words, which every job uses. */
   /** Does another goal chat go by this title? */
   goalChatTitled(title: string, exceptChatId: string): boolean {
     return this.db.prepare("SELECT 1 FROM chats WHERE kind = 'goal' AND title = ? AND id <> ? LIMIT 1").get(title, exceptChatId) !== undefined;
   }
 
+  /** Renames the chat only; the goal keeps the learner's own words, which every job uses. */
   renameChat(chatId: string, title: string): void {
     this.db.prepare("UPDATE chats SET title = ?, updated_at = ? WHERE id = ?").run(title, nowIso(), chatId);
   }

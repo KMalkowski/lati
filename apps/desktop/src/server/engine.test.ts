@@ -4943,6 +4943,25 @@ describe("shaping a goal: the tutor's reading and question, replies, one name", 
     expect(brief).not.toContain("what about mobile");
   });
 
+  it("follows the subject past a draft whose subject another goal had taken", async () => {
+    const { app, provider } = setup();
+    provider.scripts.push(outlineWith(WORDS, twoMilestones, "Subject taken"));
+    const other = app.engine.createGoal("Learn the taken thing");
+    await idle(app, other);
+    provider.scripts.push(outlineWith(WORDS, twoMilestones, "Subject A"));
+    const chatId = app.engine.createGoal("Learn S");
+    await idle(app, chatId);
+    expect(app.repo.chat(chatId)!.title).toBe("Subject A");
+    provider.scripts.push(outlineWith({ reading: "Renamed." }, twoMilestones, "Subject taken"));
+    app.engine.send(chatId, "call it the taken thing");
+    await idle(app, chatId);
+    expect(app.repo.chat(chatId)!.title).toBe("Subject A");
+    provider.scripts.push(outlineWith({ reading: "Renamed again." }, twoMilestones, "Subject C"));
+    app.engine.send(chatId, "call it Subject C");
+    await idle(app, chatId);
+    expect(app.repo.chat(chatId)!.title).toBe("Subject C");
+  });
+
   it("counts a failed reply once its retry succeeds", async () => {
     const { app, provider } = setup();
     provider.scripts.push(outlineWith(WORDS));

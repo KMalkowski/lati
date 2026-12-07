@@ -23,8 +23,8 @@ export interface Shaping {
   busy: boolean;
   /** Send a reply as the learner's message (with the live card's unticked milestones). */
   send: (text: string) => Promise<unknown>;
-  /** Run Start (or another action that writes a learner message) under the same busy state. */
-  run: (action: () => Promise<unknown>) => Promise<unknown>;
+  /** Run Start (or another action that writes a learner message) under the same busy state; false if skipped. */
+  run: (action: () => Promise<unknown>) => Promise<boolean>;
   /** Put the cursor in the chat box. */
   focusComposer: () => void;
   /** Has the learner written anything after this message? */
@@ -34,6 +34,12 @@ export interface Shaping {
 }
 
 export const ShapingContext = createContext<Shaping | null>(null);
+
+/** Milestones whose middle is below the list's fold. */
+function countHidden(ul: HTMLElement): number {
+  const bottom = ul.scrollTop + ul.clientHeight;
+  return [...ul.children].filter((li) => (li as HTMLElement).offsetTop + (li as HTMLElement).offsetHeight / 2 > bottom).length;
+}
 
 /**
  * A tree goal's outline, to shape before Start: what you'll be able to do in the end, each milestone to keep or leave
@@ -64,12 +70,7 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   // How many milestones sit below the list's fold, so a cut-off list says so.
   const listRef = useRef<HTMLUListElement>(null);
   const [hidden, setHidden] = useState(0);
-  const measure = () => {
-    const ul = listRef.current;
-    if (!ul) return setHidden(0);
-    const bottom = ul.scrollTop + ul.clientHeight;
-    setHidden([...ul.children].filter((li) => (li as HTMLElement).offsetTop + (li as HTMLElement).offsetHeight / 2 > bottom).length);
-  };
+  const measure = () => setHidden(listRef.current ? countHidden(listRef.current) : 0);
   // Measured when the list mounts and whenever its size changes (not on every render: the chat re-renders per token).
   useEffect(() => {
     const ul = listRef.current;
@@ -77,10 +78,7 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
       setHidden(0);
       return;
     }
-    const ro = new ResizeObserver(() => {
-      const bottom = ul.scrollTop + ul.clientHeight;
-      setHidden([...ul.children].filter((li) => (li as HTMLElement).offsetTop + (li as HTMLElement).offsetHeight / 2 > bottom).length);
-    });
+    const ro = new ResizeObserver(() => setHidden(countHidden(ul)));
     ro.observe(ul);
     for (const li of ul.children) ro.observe(li);
     return () => ro.disconnect();
@@ -122,8 +120,8 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   const begin = async () => {
     if (!g || !shaping) return;
     try {
-      await shaping.run(() => rpc("goals.startOutline", { goalId: g.id, revision: part.revision, keep: milestones.filter((m) => ticked.has(m.key)).map((m) => m.key) }));
-      drafts.delete(key);
+      const ran = await shaping.run(() => rpc("goals.startOutline", { goalId: g.id, revision: part.revision, keep: milestones.filter((m) => ticked.has(m.key)).map((m) => m.key) }));
+      if (ran) drafts.delete(key);
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
@@ -195,6 +193,8 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
           id={`${listId}-list`}
           ref={listRef}
           onScroll={measure}
+          // Fades out at the fold while milestones sit below it, so no line looks sliced.
+          style={hidden > 0 ? { maskImage: "linear-gradient(to bottom, black calc(100% - 28px), transparent)" } : undefined}
           className={cx(
             "relative mt-3 overflow-y-auto border-b border-line",
             live ? (reading ? "max-h-[min(34vh,310px)]" : "max-h-[min(46vh,430px)]") : "max-h-[min(30vh,260px)] opacity-75",

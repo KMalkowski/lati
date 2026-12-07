@@ -406,7 +406,7 @@ const MIGRATIONS: Migration[] = [
   // (updated_at stays, so the sidebar order doesn't move); a title the learner set is kept, and so is the old title
   // when another goal already goes by that subject.
   (db) => {
-    const rows = db.prepare("SELECT g.title AS goal_title, g.outline, c.id AS chat_id, c.title AS chat_title FROM goals g JOIN chats c ON c.id = g.chat_id WHERE g.outline IS NOT NULL").all() as {
+    const rows = db.prepare("SELECT g.title AS goal_title, g.outline, c.id AS chat_id, c.title AS chat_title FROM goals g JOIN chats c ON c.id = g.chat_id WHERE g.outline IS NOT NULL ORDER BY c.id").all() as {
       goal_title: string;
       outline: string;
       chat_id: string;

@@ -149,13 +149,14 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
   useEffect(() => {
     if (sendingFrom === null) inFlight.current = false;
   }, [sendingFrom]);
-  // A second press while one is in flight does nothing (the first is on its way): no error, nothing put back.
-  const run = async (action: () => Promise<unknown>) => {
-    if (inFlight.current) return;
+  // A second press while one is in flight does nothing (the first is on its way) and says so: false.
+  const run = async (action: () => Promise<unknown>): Promise<boolean> => {
+    if (inFlight.current) return false;
     inFlight.current = true;
     setSendingFrom(userCount);
     try {
-      return await action();
+      await action();
+      return true;
     } catch (e) {
       inFlight.current = false;
       setSendingFrom(null);

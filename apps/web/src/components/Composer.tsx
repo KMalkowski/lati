@@ -4,6 +4,7 @@ import { cx } from "../lib/format.ts";
 
 export function Composer(props: {
   placeholder: string;
+  /** Resolves `false` when nothing was sent (another send was on its way): the text goes back in the box. */
   onSend: (text: string) => Promise<unknown> | void;
   running?: boolean;
   onStop?: () => void;
@@ -53,7 +54,7 @@ export function Composer(props: {
     if (!value || props.sending) return;
     setText("");
     try {
-      await props.onSend(value);
+      if ((await props.onSend(value)) === false) setText(value);
     } catch {
       setText(value); // nothing lost if it didn't go through; the caller shows why
     }

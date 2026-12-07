@@ -2268,11 +2268,11 @@ export class Engine {
         }
       }
     }
-    // The latest within the budget; a line that doesn't fit is skipped, never the rest with it.
+    // The latest lines that fit the budget, in one unbroken run (each is clipped, so the last few always fit).
     const kept: string[] = [];
     let budget = 900;
     for (const line of lines.toReversed()) {
-      if (line.length > budget) continue;
+      if (line.length > budget) break;
       kept.unshift(line);
       budget -= line.length;
     }
@@ -3106,7 +3106,8 @@ export class Engine {
       const title = this.repo.chat(ctx.chat.id)?.title;
       // (The sidebar hears of it with the rest of the step, once it's committed.)
       // A subject another goal already goes by stays off, so two goals never read the same in the sidebar.
-      if (title !== undefined && title !== outline.subject && (title === autoTitle(goal.title) || title === goal.outline?.subject) && !this.repo.goalChatTitled(outline.subject, ctx.chat.id)) {
+      const earlier = this.repo.messages(ctx.chat.id).flatMap((m) => m.parts.flatMap((p) => (p.type === "outline" ? [p.outline.subject] : [])));
+      if (title !== undefined && title !== outline.subject && (title === autoTitle(goal.title) || earlier.includes(title)) && !this.repo.goalChatTitled(outline.subject, ctx.chat.id)) {
         this.repo.renameChat(ctx.chat.id, outline.subject);
       }
       return;

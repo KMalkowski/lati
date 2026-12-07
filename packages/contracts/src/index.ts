@@ -206,6 +206,8 @@ export interface Card {
   feedback: string | null;
   /** Practice only: the tutor's committed solution, revealed after grading. */
   modelSolution: string | null;
+  /** What the question uses, shown in the card above it: a table, list, code or excerpt (Markdown). */
+  material?: string;
   /** Measure: the goal's target whose turn it was (the card counts towards it). */
   targetId?: string;
   /** Measure, from before clicks only placed ideas: picked right with no reason on a big idea. Shown, no longer set. */

@@ -63,6 +63,24 @@ describe("the answer the tutor grades", () => {
     expect(formatAnswer(answered)).not.toContain("quick helper");
     expect(formatAnswer({ ...answered, asked: ["What is a salt?"] })).toContain("- What is a salt?");
   });
+
+  it("shows the card's material, only when it has some", () => {
+    const answered = { id: "c1", kind: "check" as const, question: "Q", choices: null, answer: { text: "A", choice: null, confidence: 4 as const, reasoning: "", dontKnow: false }, answerKey: null };
+    expect(formatAnswer(answered)).not.toContain("Material");
+    expect(formatAnswer({ ...answered, material: "| a | b |\n|---|---|\n| 1 | 2 |" })).toContain("Material shown in the card:\n| a | b |");
+  });
+});
+
+describe("an open card in a side question", () => {
+  it("shows the card's material to the tutor", () => {
+    const text = chatJob({ stage: "teach", message: "Where's the table?", openCard: { kind: "check", question: "Which guideline?", choices: null, material: "| a | b |", target: false } });
+    expect(text).toContain("Material shown in the card:\n| a | b |");
+  });
+
+  it("shows the card's material to the quick helper too", () => {
+    const text = asideJob({ card: card("check", { material: "| a | b |" }), lesson: "", answered: null, history: [], question: "What's column b?" });
+    expect(text).toContain("Material shown in the card:\n| a | b |");
+  });
 });
 
 describe("prompts", () => {
@@ -70,7 +88,10 @@ describe("prompts", () => {
     const core = DEFAULT_PROMPTS.core.body;
     expect(core).toContain("A predict, check, probe or measure card asks one thing.");
     expect(core).toContain("Text after a card is never shown.");
-    expect(core).toContain("under ~250 words");
+    expect(core).toContain("Keep prose under ~200 words");
+    expect(core).toContain("Tables, lists and code don't count");
+    expect(core).toContain("not counting `material` or choices");
+    expect(core).not.toContain("A card is the last thing you write");
     expect(DEFAULT_PROMPTS.teach.body).toContain("Set up the case in a sentence or two above the card.");
     expect(DEFAULT_PROMPTS.teach.body).toContain("A turn has at most three parts");
   });

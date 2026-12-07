@@ -206,6 +206,7 @@ interface CardLike {
   id?: string;
   kind?: string;
   claimIds?: string[];
+  material?: string;
   question?: string;
   choices?: string[] | null;
   answer?: { text?: string; choice?: string | null; confidence?: number | null; reasoning?: string; dontKnow?: boolean; reveal?: boolean } | null;
@@ -235,7 +236,9 @@ function renderMessage(m: Row, nameOf: (id: string) => string): string {
 function renderCard(c: CardLike, nameOf: (id: string) => string): string {
   const bar = "    │    ";
   const on = (c.claimIds ?? []).map((id) => `${nameOf(id)} (${id})`).join("; ") || "no idea linked";
-  const lines = [`    ┌ CARD ${s(c.kind)} ${s(c.id)} on: ${on}`, `    │ Q: ${indent(s(c.question), bar)}`];
+  const lines = [`    ┌ CARD ${s(c.kind)} ${s(c.id)} on: ${on}`];
+  if (c.material) lines.push(`    │ material: ${indent(s(c.material), bar)}`);
+  lines.push(`    │ Q: ${indent(s(c.question), bar)}`);
   (c.choices ?? []).forEach((choice, i) => lines.push(`    │ ${String.fromCharCode(65 + i)}) ${indent(choice, bar)}`));
   if (c.modelSolution) lines.push(`    │ model solution: ${indent(c.modelSolution, bar)}`);
   const a = c.answer;

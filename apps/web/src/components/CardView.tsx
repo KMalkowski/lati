@@ -6,6 +6,7 @@ import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { carryMark, feltOnSubmit, KNOW_DESCRIPTION, KNOW_WAITING, MARK_DESCRIPTION, MARK_FOOTNOTE, MARK_LABEL, type PaceModel, paceModel, takeCarriedMark } from "../lib/pace.ts";
 import { rpc } from "../lib/rpc.ts";
+import { materialSummary } from "../lib/material.ts";
 import { unescapeNewlines } from "../lib/unescape.ts";
 import { AskDialog } from "./AskDialog.tsx";
 import { HelpPopover } from "./HelpPopover.tsx";
@@ -141,6 +142,7 @@ export function CardView(props: {
         {asking && props.chatId && <AskDialog chatId={props.chatId} card={card} open={open} onClose={() => setAsking(false)} />}
         <div className="px-4 pt-3 pb-4">
           {card.framing && <p className="mb-2 border-l-2 border-line pl-2.5 text-[12.5px] leading-snug text-ink-2">{card.framing}</p>}
+          {card.material && <MaterialBox text={card.material} open={open} />}
           <Markdown text={unescapeNewlines(card.question)} />
           {open ? (
             <>
@@ -775,4 +777,36 @@ function KeysHelp({ card }: { card: Card }) {
 
 function Kbd({ children }: { children: string }) {
   return <kbd className="rounded border border-line bg-raised px-1 font-sans text-[10.5px] text-ink-2">{children}</kbd>;
+}
+
+/** What the question uses (a table, list, code or excerpt), inside the card above it. Open while the card is open. */
+function MaterialBox(props: { text: string; open: boolean }) {
+  // Collapsed once the card closes (it stays mounted on submit); the learner can open it again.
+  const [showClosed, setShowClosed] = useState(false);
+  const expanded = props.open || showClosed;
+  const id = useId();
+  return (
+    <div role="group" aria-labelledby={`${id}-label`} className="mb-3 rounded-lg border border-line px-3 py-2.5">
+      {props.open ? (
+        <div id={`${id}-label`} className="mb-1 text-[11px] font-medium tracking-wide text-ink-2 uppercase">
+          For this question
+        </div>
+      ) : (
+        <button
+          id={`${id}-label`}
+          type="button"
+          onClick={() => setShowClosed((v) => !v)}
+          aria-expanded={expanded}
+          aria-controls={`${id}-body`}
+          className="flex w-full items-center gap-1 text-left text-[12px] text-ink-2 transition hover:text-ink"
+        >
+          <ChevronRight size={13} className={cx("shrink-0 transition-transform", expanded && "rotate-90")} />
+          <span className="truncate">{materialSummary(props.text)}</span>
+        </button>
+      )}
+      <div id={`${id}-body`} hidden={!expanded}>
+        <Markdown text={unescapeNewlines(props.text)} className={cx(!props.open && "mt-2")} />
+      </div>
+    </div>
+  );
 }

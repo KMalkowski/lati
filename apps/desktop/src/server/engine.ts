@@ -230,6 +230,10 @@ interface JobCtx {
   continueNote: "hard" | "known" | null;
   /** The first streamed text was logged (instruments). */
   firstText: boolean;
+  /** Which provider turn of this job is running (1 = the first; later ones are follow-ups for a missing tool). */
+  turn: number;
+  /** Teach, after a grade: the lesson is on screen and Lati is asking for its check (a prediction now would reverse the cycle). */
+  askingCheck: boolean;
 }
 
 export interface EngineDeps {
@@ -1449,6 +1453,8 @@ export class Engine {
       optInSources: [],
       continueNote: input.type === "continue" ? (input.note ?? null) : null,
       firstText: false,
+      turn: 1,
+      askingCheck: false,
     };
 
     if (kind === "teach" && chat.goalId) {
@@ -1480,6 +1486,7 @@ export class Engine {
       for (let turn = 1; turn <= MAX_TURNS_PER_JOB; turn++) {
         // Stopped (the interrupt lands on a later tick): no follow-up turn starts meanwhile.
         if (this.isStopping(ctx)) return yield* Effect.interrupt;
+        ctx.turn = turn;
         this.repo.updateJob(ctx.jobId, { turns: turn });
         yield* this.turn(ctx, systemPrompt, prompt);
         const missing = this.missingTools(ctx);
@@ -1490,7 +1497,7 @@ export class Engine {
             message: `The tutor didn't finish this step (it never called ${missing.join(", ")}). Retry, or rephrase in chat.`,
           });
         }
-        prompt = missingToolFollowUp(missing.join(" and "));
+        prompt = missingToolFollowUp(missing.join(" and "), this.followUpNotes(ctx, missing));
       }
     });
     return Effect.gen({ self: this }, function* () {
@@ -1708,6 +1715,39 @@ export class Engine {
     return ["core", kind as PromptId];
   }
 
+  /**
+   * Teach, turn 1 after a graded check or probe: the lesson's turn. Its check waits for the next turn, so it can't be
+   * asked before the lesson is on screen (the tutor's habit after a grade is to go straight to the next card).
+   */
+  private lessonTurn(ctx: JobCtx): boolean {
+    return ctx.kind === "teach" && ctx.turn === 1 && !ctx.checkStep && (ctx.answered?.kind === "check" || ctx.answered?.kind === "probe");
+  }
+
+  /** What a follow-up turn adds to "call it now": the claim, and after a post-grade lesson, how to ask its check. */
+  private followUpNotes(ctx: JobCtx, missing: string[]): string[] {
+    ctx.askingCheck = false;
+    if (ctx.kind !== "teach" || !ctx.goalId || !ctx.currentClaimId) return [];
+    // Before its grade, the step may still move to another claim: the grade's reply names it.
+    if (missing.includes("grade")) return [];
+    const line = this.goalState(ctx.goalId, ctx.jobId).lines.get(ctx.currentClaimId);
+    const claim = !line
+      ? ""
+      : ctx.checkStep
+        ? `The target to check (ask kind "check", no choices; put the facts the task needs in \`material\`):\n${formatClaims([line])}`
+        : ctx.stepKind === "probe"
+          ? `The claim to probe (ask kind "probe", with no teaching first):\n${formatClaims([line])}`
+          : `The claim being taught:\n${formatClaims([line])}`;
+    const postGrade = ctx.answered?.kind === "check" || ctx.answered?.kind === "probe";
+    if (postGrade && !ctx.checkStep && ctx.stepKind === "teach" && missing.length === 1 && missing[0] === "ask" && ctx.textSinceGrade >= 40) {
+      ctx.askingCheck = true;
+      return [
+        claim,
+        `Your lesson is on screen. Ask the check on ["${ctx.currentClaimId}"] now, with at most one line above it; don't repeat the lesson. Put any table, list or excerpt the question uses in \`material\`. If Lati moves you to a new claim, teach it first.`,
+      ];
+    }
+    return [claim];
+  }
+
   private missingTools(ctx: JobCtx): string[] {
     const missing: string[] = [];
     const answeredNeedsGrade = ctx.answered && ctx.answered.kind !== "predict" && ctx.kind !== "practice";
@@ -1907,16 +1947,18 @@ export class Engine {
 
   private withRecap(ctx: JobCtx, prompt: string): string {
     const dropped = this.repo.droppedMessageIds(ctx.chat.id);
-    const history = this.repo.visibleMessages(ctx.chat.id).filter((m) => m.id !== ctx.messageId && !dropped.has(m.id));
+    // A follow-up turn keeps what this job already wrote (say, the lesson before its check), in full.
+    const own = ctx.turn > 1 ? ctx.messageId : null;
+    const history = this.repo.visibleMessages(ctx.chat.id).filter((m) => (m.id !== ctx.messageId || own !== null) && !dropped.has(m.id));
     if (!history.some((m) => m.role === "tutor")) return prompt;
-    return `${this.recap(history)}\n\n${prompt}`;
+    return `${this.recap(history, own)}\n\n${prompt}`;
   }
 
-  private recap(messages: Message[]): string {
+  private recap(messages: Message[], own: string | null = null): string {
     const lines: string[] = [];
     for (const m of messages.slice(-30)) {
       for (const p of m.parts) {
-        if (p.type === "text") lines.push(`${m.role}: ${p.text.slice(0, 1500)}`);
+        if (p.type === "text") lines.push(`${m.role}: ${m.id === own ? p.text : p.text.slice(0, 1500)}`);
         if (p.type === "card") {
           const a = p.card.answer;
           const said = !a
@@ -1924,7 +1966,8 @@ export class Engine {
             : a.knownAlready
               ? ` — learner: said they already know this, so it was skipped${p.card.knownTap && !this.repo.evidenceStands(p.card.knownTap.evidenceId) ? " (then undid that)" : ""}`
               : ` — learner: ${a.text || a.choice || "(no text)"}`;
-          lines.push(`tutor card (${p.card.kind}): ${p.card.question.slice(0, 500)}${said}`);
+          const material = p.card.material ? ` [material: ${p.card.material.slice(0, 400)}]` : "";
+          lines.push(`tutor card (${p.card.kind}): ${p.card.question.slice(0, 500)}${material}${said}`);
         }
       }
     }
@@ -2155,6 +2198,7 @@ export class Engine {
       choices: card.choices,
       answer: card.answer,
       answerKey: card.modelSolution,
+      ...(card.material ? { material: card.material } : {}),
       ...(card.rubric ? { rubric: card.rubric } : {}),
       ...(asked.length > 0 ? { asked } : {}),
     };
@@ -2163,7 +2207,7 @@ export class Engine {
   /** An open card, as side questions and the quick helper see it. */
   private openCardInfo(chat: Chat, card: Card): OpenCardInfo {
     const target = card.kind === "check" && chat.goalId !== null && this.isTarget(chat.goalId, card.claimIds[0]!);
-    return { kind: card.kind, question: card.question, choices: card.choices, target };
+    return { kind: card.kind, question: card.question, choices: card.choices, ...(card.material ? { material: card.material } : {}), target };
   }
 
   private jobText(ctx: JobCtx, input: JobInput): string {
@@ -2483,6 +2527,7 @@ export class Engine {
         ctx.stepReason = next.reason ?? null;
         ctx.optInSource = next.source ?? null;
         ctx.textSinceGrade = 0; // the next claim needs its own explanation before a check
+        ctx.askingCheck = false;
         const line = this.repo.claim(next.claimId)!;
         throw new ToolError(
           `The learner just set this claim aside or marked it known. Move on to [${next.claimId}] ${line.name}: ${line.statement}${next.kind === "probe" ? ' (a written probe: ask kind "probe", no teaching first)' : ""}`,
@@ -2493,7 +2538,11 @@ export class Engine {
     if (input.kind === "predict" && ctx.repairOf !== null && ctx.repairOf === ctx.currentClaimId) {
       throw new ToolError(
         `This is a repair, so no prediction. Write the repair in your reply (your thinking isn't shown to the learner), then ${
-          ctx.goalId && this.isTarget(ctx.goalId, ctx.currentClaimId) ? "end your turn with no card: Lati asks a new check next, in its own step." : "ask a new check."
+          ctx.goalId && this.isTarget(ctx.goalId, ctx.currentClaimId)
+            ? "end your turn with no card: Lati asks a new check next, in its own step."
+            : this.lessonTurn(ctx)
+              ? "end your turn: Lati asks you for the new check next."
+              : "ask a new check."
         }`,
       );
     }
@@ -2503,6 +2552,17 @@ export class Engine {
     }
     if (ctx.kind === "teach" && !ctx.checkStep && input.kind === "check" && ctx.goalId && ctx.currentClaimId && this.isTarget(ctx.goalId, ctx.currentClaimId)) {
       throw new ToolError("This is one of the goal's targets: end your turn after teaching (or repairing) it, with no card. Lati asks its check next, in its own step.");
+    }
+    // After a grade, the lesson comes in this turn and its check in the next, once the lesson is on screen.
+    if (input.kind === "check" && this.lessonTurn(ctx)) {
+      throw new ToolError(
+        ctx.textSinceGrade >= 40
+          ? "Your lesson is on screen: end your turn now. Lati asks you for the check next."
+          : "Write the explanation in your reply now (your thinking isn't shown), then end your turn. Lati asks you for the check next.",
+      );
+    }
+    if (input.kind === "predict" && ctx.askingCheck) {
+      throw new ToolError("After a grade, a prediction can only open the step. Ask the check, and explain it in your reply first if you haven't.");
     }
     if (input.kind === "predict" && ctx.textSinceGrade === 0) {
       throw new ToolError("Set up the new case in your reply first (a sentence or two; text after a card is never shown), then ask the prediction.");
@@ -2590,6 +2650,7 @@ export class Engine {
       verdict: null,
       feedback: null,
       modelSolution: input.modelSolution ?? null,
+      ...(input.material ? { material: input.material } : {}),
       ...(targetId ? { targetId } : {}),
       ...(rubric ? { rubric } : {}),
       ...(framing ? { framing } : {}),
@@ -2625,6 +2686,7 @@ export class Engine {
       if (card.claimIds.every((id) => parked.has(id) || selfReported.has(id))) {
         ctx.cardUpdates.set(card.id, { verdict: null, feedback: null });
         ctx.textSinceGrade = 0;
+        ctx.askingCheck = false;
         if (card.kind === "measure" || (card.kind === "probe" && ctx.kind !== "teach")) return this.afterMeasureGrade(ctx);
         ctx.currentClaimId = card.claimIds[0]!;
         return this.nextClaimInstruction(ctx, "The learner has just set this claim aside or marked it known, so this answer isn't graded.");
@@ -2688,6 +2750,7 @@ export class Engine {
     const overall = graded ? graded.card : results.every((r) => r.verdict === "correct") ? "correct" : results.some((r) => r.verdict !== "wrong") ? "partial" : "wrong";
     ctx.cardUpdates.set(card.id, { verdict: overall, feedback: input.feedback ?? null, ...(graded ? { rubric: graded.rubric } : {}) });
     ctx.textSinceGrade = 0;
+    ctx.askingCheck = false;
 
     if (card.kind === "problem") return "Graded; the learner now sees your model solution. In one line, credit a move they made or name where they got stuck, then end your turn.";
     if (card.kind === "measure" || (card.kind === "probe" && ctx.kind !== "teach")) return this.afterMeasureGrade(ctx);
@@ -2771,7 +2834,11 @@ export class Engine {
       case "recheck":
         ctx.repairOf = currentId;
         return `Not held yet (check ${decision.attempt - 1} of ${MAX_RECHECKS + 1} before Lati asks for a missing premise). Repair what their reasoning shows, in your reply (your thinking isn't shown to the learner), then ${
-          this.isTarget(goalId, currentId) ? "end your turn with no card: Lati asks a new check next, in its own step." : "ask a new check in a different form."
+          this.isTarget(goalId, currentId)
+            ? "end your turn with no card: Lati asks a new check next, in its own step."
+            : this.lessonTurn(ctx)
+              ? "end your turn: Lati asks you for the new check next, in a different form."
+              : "ask a new check in a different form."
         }`;
       case "propose_premise":
         ctx.requirePropose = true;
@@ -2802,10 +2869,15 @@ export class Engine {
     ctx.stepReason = next.reason ?? null;
     ctx.optInSource = next.source ?? null;
     ctx.textSinceGrade = 0;
+    ctx.askingCheck = false;
     return next.kind === "probe"
       ? `${lead}${next.reason === "easy" ? " They marked that one too easy, so the next idea tests out first." : ""} Next, probe this claim in writing before any teaching: one fresh case that needs it (ask, kind "probe", no choices, with a modelSolution).\n${formatClaims([lines.get(next.claimId)!])}`
       : `${lead} Next claim:\n${formatClaims([lines.get(next.claimId)!])}\nStart teaching it.${
-          this.isTarget(goalId, next.claimId) ? " It's one of the goal's targets: teach it, then end your turn with no card; Lati asks its check next, in its own step." : ""
+          this.isTarget(goalId, next.claimId)
+            ? " It's one of the goal's targets: teach it, then end your turn with no card; Lati asks its check next, in its own step."
+            : this.lessonTurn(ctx)
+              ? " Write the lesson, then end your turn (or open with a prediction): Lati asks you for the check next."
+              : ""
         }`;
   }
 
@@ -2834,12 +2906,19 @@ export class Engine {
     if (added) this.repo.logGoalChange(goalId, premiseId, "added", ctx.jobId);
     else throw new ToolError("That claim is already part of this goal. Propose a different missing idea.");
     const known = this.repo.knownSet([premiseId], ctx.jobId).has(premiseId);
+    // Either way the claim now taught needs its own visible lesson before any check.
+    ctx.textSinceGrade = 0;
+    ctx.askingCheck = false;
+    const then = this.lessonTurn(ctx) ? "then end your turn: Lati asks you for the check next." : "then check again.";
     if (known) {
-      return "That premise is already known. It still counts as a proposal. Re-explain the original claim building on it, then check again.";
+      if (this.isTarget(goalId, input.claimId)) {
+        return "That premise is already known. It still counts as a proposal. Re-explain the original claim building on it, then end your turn with no card: Lati asks its check next, in its own step.";
+      }
+      return `That premise is already known. It still counts as a proposal. Re-explain the original claim building on it, ${then}`;
     }
     ctx.currentClaimId = premiseId;
     const claim = this.repo.claim(premiseId)!;
-    return `Added. Teach it now, then Lati returns to the original claim:\n${formatClaims([{ id: claim.id, name: claim.name, statement: claim.statement, status: "unknown" }])}`;
+    return `Added. Teach it now, ${this.lessonTurn(ctx) ? "then end your turn: Lati asks you for its check next. After that, Lati returns to the original claim" : "then Lati returns to the original claim"}:\n${formatClaims([{ id: claim.id, name: claim.name, statement: claim.statement, status: "unknown" }])}`;
   }
 
   // ─── Tree goals: the outline, milestones one at a time, the final task ──
@@ -3310,7 +3389,7 @@ export class Engine {
       ctx.stepKind === "teach" &&
       !!ctx.goalId &&
       !!ctx.currentClaimId &&
-      !ctx.requirePropose &&
+      (!ctx.requirePropose || ctx.called.has("propose_premise")) &&
       ctx.textSinceGrade >= 40 &&
       this.isTarget(ctx.goalId, ctx.currentClaimId)
     );

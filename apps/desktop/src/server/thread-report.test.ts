@@ -49,6 +49,7 @@ function seed(app: LatiApp) {
         verdict: "wrong",
         feedback: "It's split into packets.",
         modelSolution: "In packets",
+        material: "| Layer | Unit |\n|---|---|\n| IP | packet |",
       },
     },
   ]);
@@ -114,6 +115,7 @@ describe("thread report", () => {
     expect(report).toContain("PLAN parked: Addresses");
     expect(report).toContain('prompts: {"measure":"abc123"}');
     expect(report).toContain("CARD measure 01M8W4DTVQG1CQDVY36XMN9QDA on: Packets (");
+    expect(report).toContain("material: | Layer | Unit |");
     expect(report).toContain("JOB measure → failed");
     expect(report).toContain("error: stalled: no reply for 3 minutes");
     expect(report).toContain("Q: How is an email sent?");

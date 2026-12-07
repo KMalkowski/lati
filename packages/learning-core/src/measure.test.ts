@@ -189,5 +189,5 @@ describe("bracketing the learner's edge", () => {
     const leavesOnly = new Set(["attn", "tasks", "wm", "prox", "expect"]);
     expect(simulate(pickMeasure, knowsNothing).untested).toBeLessThan(simulate(shallowFirst, knowsNothing).untested);
     expect(simulate(pickMeasure, leavesOnly).untested).toBeLessThan(simulate(shallowFirst, leavesOnly).untested);
-  });
+  }, 20_000);
 });

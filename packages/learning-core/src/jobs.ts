@@ -23,6 +23,8 @@ export interface AnsweredCard {
   choices: string[] | null;
   answer: CardAnswer;
   answerKey: string | null;
+  /** The table, list, code or excerpt shown in the card above the question. */
+  material?: string;
   /** A milestone's or the final task's criteria: graded one at a time. */
   rubric?: readonly { id: string; criterion: string }[];
   /** What the learner asked the quick helper ("Ask") about this card before answering. */
@@ -43,6 +45,7 @@ export function formatClaims(claims: readonly ClaimLine[]): string {
 export function formatAnswer(card: AnsweredCard): string {
   const a = card.answer;
   const lines = [`Card ${card.id} (${card.kind}): ${card.question}`];
+  if (card.material) lines.push(`Material shown in the card:\n${card.material}`);
   if (card.choices) lines.push(`Choices: ${card.choices.map((c, i) => `${String.fromCharCode(65 + i)}) ${c}`).join("  ")}`);
   if (a.reveal) {
     lines.push("Learner: stopped and asked to see the worked solution.");
@@ -74,7 +77,7 @@ export function formatAnswer(card: AnsweredCard): string {
 }
 
 /** A target's check step drops text outside the card. */
-const ONLY_THE_CARD = "Text outside the card isn't shown in this step: put every fact the case needs in the card.";
+const ONLY_THE_CARD = "Text outside the card isn't shown in this step: put the facts the task needs in `material`.";
 
 function job(body: string[]): string {
   return `<job>\n${body.filter((l) => l !== "").join("\n\n")}\n</job>`;
@@ -219,7 +222,7 @@ export function teachJob(input: {
     input.answered
       ? `The learner answered:\n${formatAnswer(input.answered)}\n\n${
           input.answered.kind === "check" || input.answered.kind === "probe"
-            ? "Grade it first."
+            ? "Grade it first. Don't repeat your grade feedback in your reply; it's on the card."
             : input.answered.answer.dontKnow
               ? input.target
                 ? "Explain it directly, then end your turn: Lati asks its check next, in its own step."
@@ -269,6 +272,8 @@ export interface OpenCardInfo {
   kind: CardKind;
   question: string;
   choices: readonly string[] | null;
+  /** The table, list, code or excerpt shown in the card above the question. */
+  material?: string;
   /** A goal target's check: settled in the learner's own words, so never taught here. */
   target: boolean;
 }
@@ -280,7 +285,8 @@ function testsUntaught(card: OpenCardInfo): boolean {
 
 function describeCard(card: OpenCardInfo): string {
   const choices = card.choices ? `\nChoices: ${card.choices.map((c, i) => `${String.fromCharCode(65 + i)}) ${c}`).join("  ")}` : "";
-  return `"${card.question}"${choices}`;
+  const material = card.material ? `\nMaterial shown in the card:\n${card.material}` : "";
+  return `"${card.question}"${choices}${material}`;
 }
 
 export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: OpenCardInfo | null }): string {
@@ -352,6 +358,6 @@ export function asideJob(input: {
     .join("\n\n");
 }
 
-export function missingToolFollowUp(missing: string): string {
-  return job([`You ended your turn without calling ${missing}. Call it now.`]);
+export function missingToolFollowUp(missing: string, extra: readonly string[] = []): string {
+  return job([`You ended your turn without calling ${missing}. Call it now.`, ...extra]);
 }

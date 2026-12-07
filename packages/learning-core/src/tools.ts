@@ -70,6 +70,13 @@ export const ToolInputs = {
   ask: {
     kind: CardKind.describe("measure: a \"Where you are\" click. probe: a written question to settle what they hold, asked when Lati says so. predict / check: Teach cycle. problem: Practice."),
     question: z.string().trim().min(3).max(8_000).describe("Markdown; LaTeX for math."),
+    material: z
+      .string()
+      .trim()
+      .min(1)
+      .max(3_000)
+      .optional()
+      .describe("Markdown shown in the card above the question: the table, list, code or excerpt the question uses. Up to 3,000 characters."),
     choices: z
       .array(z.string().trim().min(1).max(500))
       .min(2)

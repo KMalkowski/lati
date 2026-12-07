@@ -218,6 +218,13 @@ async function treeGoal(app: LatiApp, provider: FakeProvider, text: string, ms: 
 /** The current milestone's claim. */
 const current = (app: LatiApp, goalId: string) => app.repo.goal(goalId)!.currentMilestoneId!;
 
+/** After a grade, the check comes in its own follow-up turn, once the lesson is on screen. */
+const askCheck = (args: () => { question: string; claimIds: string[]; modelSolution?: string; material?: string }): Script => async ({ call, input }) => {
+  expect(input.prompt).toContain("Your lesson is on screen");
+  await call("ask", { kind: "check", ...args() });
+  return "";
+};
+
 const answer = (confidence: number, text = "because…") => ({
   text,
   choice: null,
@@ -304,7 +311,9 @@ describe("engine: the learning loop", () => {
     // Routing is the target: its lesson ends with no card, and its check comes in its own step.
     const checkStep = (question: string): Script => async ({ call, input }) => {
       expect(input.prompt).toContain("Ask its check now");
-      await call("ask", { kind: "check", question, claimIds: [id("Routing")], modelSolution: "hop by hop" });
+      // A check step shows nothing outside the card: what the task needs goes in its material.
+      expect(input.prompt).toContain("`material`");
+      await call("ask", { kind: "check", question, claimIds: [id("Routing")], modelSolution: "hop by hop", material: "| Router | Next hop |\n|---|---|\n| R1 | R2 |" });
       return "";
     };
     provider.scripts.push(async ({ call }) => {
@@ -364,7 +373,14 @@ describe("engine: the learning loop", () => {
       expect(res).toContain("propose_premise");
       await say("Something underneath is missing: how a router even knows where a packet is going.");
       await expect(call("ask", { kind: "check", question: "too early", claimIds: [id("Routing")] })).rejects.toThrow(/propose_premise first/);
-      await call("propose_premise", { claimId: id("Routing"), name: "Addresses", statement: "Every packet carries a destination address." });
+      expect(await call("propose_premise", { claimId: id("Routing"), name: "Addresses", statement: "Every packet carries a destination address." })).toContain("end your turn");
+      // The premise's lesson comes in this turn, its check in the next.
+      await expect(call("ask", { kind: "check", question: "What does a packet carry?", claimIds: [id("Addresses")] })).rejects.toThrow(/end your turn/);
+      await say("Every packet carries the address it is going to, the way a letter carries one on its envelope.");
+      return "";
+    }, async ({ call, input }) => {
+      expect(input.prompt).toContain("Your lesson is on screen");
+      expect(input.prompt).toContain(id("Addresses"));
       await call("ask", { kind: "check", question: "What does a packet carry?", claimIds: [id("Addresses")] });
       return "";
     });
@@ -649,9 +665,8 @@ describe("engine: the learning loop", () => {
       provider.scripts.push(async ({ call, say }) => {
         await call("grade", { cardId: lastCard(app, chatId).id, verdict: "wrong" });
         await say("A repair of the gap your reasoning shows, before the next check.");
-        await call("ask", { kind: "check", question: "Check X again", claimIds: [id.LeafX!] });
         return "";
-      });
+      }, askCheck(() => ({ question: "Check X again", claimIds: [id.LeafX!] })));
       app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
       await idle(app, chatId);
     }
@@ -661,9 +676,8 @@ describe("engine: the learning loop", () => {
       await call("propose_premise", { claimId: id.LeafX!, name: "PremiseP", statement: "Premise P holds." });
       pId = ids2(app, chatId).PremiseP!;
       await say("Underneath X there is P. Here is P, explained from the ground up.");
-      await call("ask", { kind: "check", question: "Check P", claimIds: [pId] });
       return "";
-    });
+    }, askCheck(() => ({ question: "Check P", claimIds: [pId] })));
     app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(5));
     await idle(app, chatId);
 
@@ -827,13 +841,351 @@ describe("engine: the learning loop", () => {
       await expect(call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] })).rejects.toThrow(/thinking isn't shown/);
       await expect(call("ask", { kind: "predict", question: "Guess what A does here?", claimIds: [a.id] })).rejects.toThrow(/This is a repair/);
       await say("You had the first half; the second half follows because A holds in every case like this.");
-      await call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] });
+      // The repair's check waits for the next turn, once the repair is on screen.
+      await expect(call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] })).rejects.toThrow(/end your turn/);
       return "";
-    });
+    }, askCheck(() => ({ question: "Check A again", claimIds: [a.id] })));
     app.engine.answerCard(chatId, check.id, answer(4));
     await idle(app, chatId);
     expect(app.repo.findCard(chatId, check.id)?.card.verdict).toBe("partial");
     expect(lastCard(app, chatId)).toMatchObject({ kind: "check", question: "Check A again" });
+  });
+
+  /** A goal teaching A, then B (both premises of the target T), its first check on A asked and waiting. */
+  async function checkOnAthenB(app: LatiApp, provider: FakeProvider) {
+    const a = app.repo.insertClaim({ name: "A", statement: "A holds here.", jobId: null });
+    const b = app.repo.insertClaim({ name: "B", statement: "B holds here.", jobId: null });
+    const t = app.repo.insertClaim({ name: "T", statement: "T holds here.", jobId: null });
+    app.repo.insertEdge(a.id, t.id, null);
+    app.repo.insertEdge(b.id, t.id, null);
+    const chat = app.repo.insertChat("goal", "Learn T");
+    const goal = app.repo.insertGoal(chat.id, "Learn T");
+    app.repo.setChatGoal(chat.id, goal.id);
+    for (const [id, role] of [[t.id, "target"], [a.id, "draft"], [b.id, "draft"]] as const) app.repo.addGoalClaim(goal.id, id, role, role === "target" ? 0 : 1, null);
+    for (const id of [t.id, a.id, b.id]) app.repo.insertEvidence({ claimId: id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    app.repo.updateGoal(goal.id, { stage: "plan" });
+    provider.scripts.push(async ({ call, say }) => {
+      await say("Here is A, explained from what you already hold, step by step.");
+      await call("ask", { kind: "check", question: "Check A", claimIds: [a.id] });
+      return "";
+    });
+    app.engine.startTeaching(goal.id, null);
+    await idle(app, chat.id);
+    return { chatId: chat.id, goalId: goal.id, a, b, t, check: lastCard(app, chat.id) };
+  }
+
+  it("after a grade, teaches in one turn and asks the check in the next, with the same tools, in one message", async () => {
+    const { app, provider } = setup();
+    const { chatId, b, check } = await checkOnAthenB(app, provider);
+    const table = "| Principle | Guideline |\n|---|---|\n| 1 Perceivable | 1.1 Text alternatives |";
+    provider.scripts.push(
+      async ({ call, say }) => {
+        const res = await call("grade", { cardId: check.id, verdict: "correct" });
+        expect(res).toContain("Next claim");
+        expect(res).toContain("Lati asks you for the check next");
+        await expect(call("ask", { kind: "check", question: "Use B.", claimIds: [b.id] })).rejects.toThrow(/end your turn/);
+        await say(`B follows from A in one move. Here is how the numbers line up:\n\n${table}`);
+        return "";
+      },
+      async ({ call, input }) => {
+        expect(input.prompt).toContain("Your lesson is on screen");
+        expect(input.prompt).toContain(`[${b.id}] B`);
+        // A prediction now would come after its lesson.
+        await expect(call("ask", { kind: "predict", question: "Guess?", claimIds: [b.id] })).rejects.toThrow(/can only open the step/);
+        await expect(call("ask", { kind: "check", question: "Too long", claimIds: [b.id], material: "x".repeat(3_001) })).rejects.toThrow(/3000|3,000/);
+        await call("ask", { kind: "check", question: "Which guideline covers alt text? One reason.", claimIds: [b.id], material: table });
+        return "";
+      },
+    );
+    app.engine.answerCard(chatId, check.id, answer(5));
+    await idle(app, chatId);
+    const [first, second] = provider.inputs.slice(-2);
+    expect(second!.tools.map((t) => t.name)).toEqual(first!.tools.map((t) => t.name));
+    const card = lastCard(app, chatId);
+    expect(card).toMatchObject({ kind: "check", claimIds: [b.id], material: table });
+    // The lesson and the card are one message, the lesson above the card.
+    const message = app.repo.messages(chatId).find((m) => m.parts.some((p) => p.type === "card" && p.card.id === card.id))!;
+    expect(message.parts.map((p) => p.type)).toEqual(["text", "card"]);
+    // Grading, side questions and a fresh session's recap all see the material.
+    const engine = app.engine as unknown as { recap: (m: unknown[]) => string; openCardInfo: (chat: unknown, card: Card) => { material?: string } };
+    expect(engine.recap(app.repo.visibleMessages(chatId))).toContain("[material: | Principle | Guideline |");
+    expect(engine.openCardInfo(app.repo.chat(chatId), card).material).toBe(table);
+    // And the grade of its answer.
+    provider.scripts.push(async ({ input }) => {
+      expect(input.prompt).toContain(`Material shown in the card:\n${table}`);
+      return "";
+    }, async () => "");
+    app.engine.answerCard(chatId, card.id, answer(5));
+    await idle(app, chatId);
+  });
+
+  it("lets a prediction open the step after a grade, with no second turn", async () => {
+    const { app, provider } = setup();
+    const { chatId, b, check } = await checkOnAthenB(app, provider);
+    provider.scripts.push(async ({ call, say }) => {
+      expect(await call("grade", { cardId: check.id, verdict: "correct" })).toContain("or open with a prediction");
+      await say("Here is a case where A alone doesn't settle it.");
+      await call("ask", { kind: "predict", question: "What happens here?", claimIds: [b.id] });
+      return "";
+    });
+    const prompts = provider.prompts.length;
+    app.engine.answerCard(chatId, check.id, answer(5));
+    await idle(app, chatId);
+    expect(provider.prompts.length).toBe(prompts + 1);
+    expect(lastCard(app, chatId).kind).toBe("predict");
+  });
+
+  it("asks for a grade still owed with the plain follow-up, and keeps today's wording after the first turn", async () => {
+    const { app, provider } = setup();
+    const { chatId, a, check } = await checkOnA(app, provider);
+    provider.scripts.push(
+      async () => "Let me look at your answer.",
+      async ({ call, say, input }) => {
+        expect(input.prompt).toContain("without calling grade and ask");
+        expect(input.prompt).not.toContain("Your lesson is on screen");
+        // Before its grade the step may move to another claim, so the follow-up names none.
+        expect(input.prompt).not.toContain("The claim being taught");
+        expect(await call("grade", { cardId: check.id, verdict: "partial" })).toContain("ask a new check in a different form");
+        await say("You had the first half; the second half follows because A holds in every case like this.");
+        await call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] });
+        return "";
+      },
+    );
+    app.engine.answerCard(chatId, check.id, answer(4));
+    await idle(app, chatId);
+    expect(lastCard(app, chatId).question).toBe("Check A again");
+  });
+
+  it("needs a lesson on a proposed premise before its check, even after prose written for the old claim", async () => {
+    const { app, provider } = setup();
+    const { chatId, a, check } = await checkOnA(app, provider);
+    const goalId = app.repo.chat(chatId)!.goalId!;
+    for (let i = 0; i < 2; i++) app.repo.insertEvidence({ claimId: a.id, type: "checked_wrong", confidence: 5, chatId, goalId, cardKind: "check", note: null, jobId: null });
+    provider.scripts.push(
+      async ({ call, say }) => {
+        expect(await call("grade", { cardId: check.id, verdict: "wrong" })).toContain("propose_premise");
+        await say("Your answer shows a gap under A that more repair of A won't close.");
+        return "";
+      },
+      async ({ call, say }) => {
+        // Turn 2: the premise was owed. The prose above was about A, so the premise's check needs its own lesson.
+        expect(await call("propose_premise", { claimId: a.id, name: "P", statement: "P holds underneath A." })).toContain("Teach it now, then Lati returns");
+        const p = ids2(app, chatId).P!;
+        await expect(call("ask", { kind: "check", question: "Check P", claimIds: [p] })).rejects.toThrow(/Teach before you check/);
+        await say("Underneath A there is P. Here is P, explained from the ground up.");
+        await call("ask", { kind: "check", question: "Check P", claimIds: [p] });
+        return "";
+      },
+    );
+    app.engine.answerCard(chatId, check.id, answer(4));
+    await idle(app, chatId);
+    expect(outcome(app, chatId).status.status).toBe("done");
+    expect(lastCard(app, chatId).question).toBe("Check P");
+  });
+
+  it("ends a target's turn when the premise it proposes is already known, with no loop", async () => {
+    const { app, provider } = setup();
+    const t = app.repo.insertClaim({ name: "T", statement: "T holds here.", jobId: null });
+    const k = app.repo.insertClaim({ name: "K", statement: "K holds underneath T.", jobId: null });
+    app.repo.insertEvidence({ claimId: k.id, type: "self_reported", confidence: null, chatId: null, goalId: null, note: "I know this", jobId: null });
+    const chat = app.repo.insertChat("goal", "Learn T");
+    const goal = app.repo.insertGoal(chat.id, "Learn T");
+    app.repo.setChatGoal(chat.id, goal.id);
+    app.repo.addGoalClaim(goal.id, t.id, "target", 0, null);
+    app.repo.insertEvidence({ claimId: t.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
+    for (let i = 0; i < 2; i++) app.repo.insertEvidence({ claimId: t.id, type: "checked_wrong", confidence: 5, chatId: chat.id, goalId: goal.id, cardKind: "check", note: null, jobId: null });
+    app.repo.updateGoal(goal.id, { stage: "plan", checkDue: t.id });
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "check", question: "Check T", claimIds: [t.id] });
+      return "";
+    });
+    app.engine.startTeaching(goal.id, null);
+    await idle(app, chat.id);
+    const card = lastCard(app, chat.id);
+    provider.scripts.push(async ({ call, say }) => {
+      expect(await call("grade", { cardId: card.id, verdict: "wrong" })).toContain("propose_premise");
+      const res = await call("propose_premise", { claimId: t.id, name: "K", statement: "K holds underneath T." });
+      expect(res).toContain("already known");
+      expect(res).toContain("end your turn with no card");
+      await say("You already hold K. T follows from K directly: whenever K holds, so does T, here and everywhere.");
+      return "";
+    }, async ({ call, input }) => {
+      // The lesson ended with no card, so the target's check comes in its own step.
+      expect(input.prompt).toContain("Ask its check now");
+      await call("ask", { kind: "check", question: "Check T again", claimIds: [t.id] });
+      return "";
+    });
+    const prompts = provider.prompts.length;
+    app.engine.answerCard(chat.id, card.id, answer(4));
+    await idle(app, chat.id);
+    expect(provider.prompts.length).toBe(prompts + 2);
+    expect(outcome(app, chat.id).status.status).toBe("done");
+    expect(lastCard(app, chat.id).question).toBe("Check T again");
+  });
+
+  it("discards the grade when the learner stops between the lesson and its check, and Retry runs the step again", async () => {
+    const { app, provider } = setup();
+    const { chatId, a, check } = await checkOnA(app, provider);
+    provider.scripts.push(async ({ call, say }) => {
+      await call("grade", { cardId: check.id, verdict: "partial" });
+      await say("You had the first half; the second half follows because A holds in every case like this.");
+      app.engine.cancel(chatId);
+      return "";
+    });
+    const prompts = provider.prompts.length;
+    app.engine.answerCard(chatId, check.id, answer(4));
+    await idle(app, chatId);
+    expect(provider.prompts.length).toBe(prompts + 1);
+    expect(app.repo.findCard(chatId, check.id)?.card.verdict).toBeNull();
+    expect(app.engine.resumable(chatId)).toMatchObject({ kind: "retry", input: { type: "answer", cardId: check.id } });
+    provider.scripts.push(
+      async ({ call, say }) => {
+        await call("grade", { cardId: check.id, verdict: "partial" });
+        await say("You had the first half; the second half follows because A holds in every case like this.");
+        return "";
+      },
+      askCheck(() => ({ question: "Check A again", claimIds: [a.id] })),
+    );
+    app.engine.retry(chatId);
+    await idle(app, chatId);
+    expect(app.repo.findCard(chatId, check.id)?.card.verdict).toBe("partial");
+    expect(lastCard(app, chatId).question).toBe("Check A again");
+  });
+
+  it("recaps the lesson this step already wrote when its session is lost before the check", async () => {
+    const { app, provider } = setup();
+    const { chatId, a, check } = await checkOnA(app, provider);
+    const lesson = `You had the first half; the second half follows because A holds in every case like this. ${"More detail. ".repeat(150)}End of lesson.`;
+    provider.scripts.push(
+      async ({ call, say }) => {
+        await call("grade", { cardId: check.id, verdict: "partial" });
+        await say(lesson);
+        return "";
+      },
+      async () => {
+        throw new Error("No conversation found with session ID: s1");
+      },
+      async ({ call, input }) => {
+        expect(input.resumeSessionId).toBeNull();
+        expect(input.prompt).toContain("End of lesson.");
+        expect(input.prompt).toContain(`[${a.id}] A`);
+        await call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] });
+        return "";
+      },
+    );
+    app.engine.answerCard(chatId, check.id, answer(4));
+    await idle(app, chatId);
+    expect(lastCard(app, chatId).question).toBe("Check A again");
+  });
+
+  it("tells a tutor whose lesson is already up to end the turn, and keeps the plain follow-up after a short first turn", async () => {
+    const { app, provider } = setup();
+    const { chatId, a, check } = await checkOnA(app, provider);
+    provider.scripts.push(
+      async ({ call, say }) => {
+        await call("grade", { cardId: check.id, verdict: "partial" });
+        await say("You had the first half; the second half follows because A holds in every case like this.");
+        await expect(call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] })).rejects.toThrow(/Your lesson is on screen: end your turn now/);
+        return "";
+      },
+      askCheck(() => ({ question: "Check A again", claimIds: [a.id] })),
+    );
+    app.engine.answerCard(chatId, check.id, answer(4));
+    await idle(app, chatId);
+    const again = lastCard(app, chatId);
+    // A first turn that wrote under 40 characters gets the plain follow-up, and the floor still wants a lesson.
+    provider.scripts.push(
+      async ({ call }) => {
+        await call("grade", { cardId: again.id, verdict: "partial" });
+        return "Close.";
+      },
+      async ({ call, say, input }) => {
+        expect(input.prompt).not.toContain("Your lesson is on screen");
+        expect(input.prompt).toContain(`The claim being taught:\n- [${a.id}] A`);
+        await expect(call("ask", { kind: "check", question: "Check A, third", claimIds: [a.id] })).rejects.toThrow(/Teach before you check/);
+        await say("The half you missed: A holds in every case like this one, so the second step follows.");
+        await call("ask", { kind: "check", question: "Check A, third", claimIds: [a.id] });
+        return "";
+      },
+    );
+    app.engine.answerCard(chatId, again.id, answer(4));
+    await idle(app, chatId);
+    expect(lastCard(app, chatId).question).toBe("Check A, third");
+  });
+
+  it("lets a claim the learner moves to in the check turn open with a prediction, after its own setup", async () => {
+    const { app, provider } = setup();
+    const { chatId, goalId, b, t, check } = await checkOnAthenB(app, provider);
+    provider.scripts.push(
+      async ({ call, say }) => {
+        await call("grade", { cardId: check.id, verdict: "correct" });
+        await say("B follows from A in one move: whatever A gives you here, B adds the one step after it.");
+        return "";
+      },
+      async ({ call, say }) => {
+        // The learner sets B aside while its check is being written: the step moves on to T, which needs its own lesson.
+        await app.handle("goals.planAction", { goalId, claimId: b.id, action: "park" });
+        await expect(call("ask", { kind: "check", question: "Use B.", claimIds: [b.id] })).rejects.toThrow(/Move on to/);
+        // The claim it moved to has had no lesson yet.
+        await expect(call("ask", { kind: "predict", question: "What does T say here?", claimIds: [t.id] })).rejects.toThrow(/Set up the new case/);
+        await say("Here is a case where A alone doesn't settle T.");
+        await call("ask", { kind: "predict", question: "What does T say here?", claimIds: [t.id] });
+        return "";
+      },
+    );
+    app.engine.answerCard(chatId, check.id, answer(5));
+    await idle(app, chatId);
+    expect(lastCard(app, chatId)).toMatchObject({ kind: "predict", claimIds: [t.id] });
+  });
+
+  it("fails a step that hangs after its lesson, before the check, and Retry runs it again", async () => {
+    const { app, provider } = setup({ stallMs: 80, tickMs: 10 });
+    const { chatId, a, check } = await checkOnA(app, provider);
+    provider.scripts.push(async ({ call, say, signal }) => {
+      await call("grade", { cardId: check.id, verdict: "partial" });
+      await say("You had the first half; the second half follows because A holds in every case like this.");
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    });
+    app.engine.answerCard(chatId, check.id, answer(4));
+    await idle(app, chatId);
+    expect(outcome(app, chatId).status.status).toBe("failed");
+    expect(app.repo.findCard(chatId, check.id)?.card.verdict).toBeNull();
+    expect(app.engine.resumable(chatId)).toMatchObject({ kind: "retry" });
+    provider.scripts.push(
+      async ({ call, say }) => {
+        await call("grade", { cardId: check.id, verdict: "partial" });
+        await say("You had the first half; the second half follows because A holds in every case like this.");
+        return "";
+      },
+      askCheck(() => ({ question: "Check A again", claimIds: [a.id] })),
+    );
+    app.engine.retry(chatId);
+    await idle(app, chatId);
+    expect(lastCard(app, chatId).question).toBe("Check A again");
+  });
+
+  it("drops the lesson and the grade when the learner moves on during the check turn", async () => {
+    const { app, provider } = setup();
+    const { chatId, check } = await checkOnA(app, provider);
+    provider.scripts.push(
+      async ({ call, say }) => {
+        await call("grade", { cardId: check.id, verdict: "partial" });
+        await say("A lesson the learner moves on from before its check.");
+        return "";
+      },
+      async ({ signal }) => {
+        app.engine["supersede"](chatId);
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+        return "";
+      },
+    );
+    app.engine.answerCard(chatId, check.id, answer(4));
+    await idle(app, chatId);
+    expect(outcome(app, chatId).status).toMatchObject({ status: "cancelled", error: "superseded" });
+    expect(app.repo.findCard(chatId, check.id)?.card.verdict).toBeNull();
+    const texts = app.repo.visibleMessages(chatId).flatMap((m) => m.parts).flatMap((p) => (p.type === "text" ? [p.text] : []));
+    expect(texts.some((x) => x.includes("moves on from"))).toBe(false);
   });
 
   it("points a repair whose claim the learner just set aside to the next claim, not to the repair", async () => {
@@ -892,9 +1244,11 @@ describe("engine: the learning loop", () => {
     const { app, provider } = setup({ stallMs: 80, tickMs: 10 });
     const { chatId, a, t, check } = await checkOnA(app, provider);
     const activity: (string | null | undefined)[] = [];
-    provider.scripts.push(async ({ call, say, emit, signal }) => {
+    provider.scripts.push(async ({ call, say }) => {
       await call("grade", { cardId: check.id, verdict: "partial" });
       await say("You had the first half; the second half follows because A holds in every case like this.");
+      return "";
+    }, async ({ call, emit, signal }) => {
       await call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] });
       activity.push(app.engine.jobState(chatId)?.activity);
       // The ask's own label can arrive after its result; then Claude starts the request that ends the turn, and no
@@ -938,22 +1292,25 @@ describe("engine: the learning loop", () => {
     expect(lastCard(app, chatId).question).toBe("Check T");
   });
 
-  /** The learner's answer to A's check graded partial, a repair and a new check shown; then the turn hangs. */
-  const hangsAfterCard =
-    (app: LatiApp, chatId: string, a: { id: string }, check: Card, shown: () => void): Script =>
-    async ({ call, say, signal }) => {
+  /** A's check graded partial and repaired; the next turn shows a new check, then hangs. */
+  const hangsAfterCard = (app: LatiApp, chatId: string, a: { id: string }, check: Card, shown: () => void): Script[] => [
+    async ({ call, say }) => {
       await call("grade", { cardId: check.id, verdict: "partial" });
       await say("You had the first half; the second half follows because A holds in every case like this.");
+      return "";
+    },
+    async ({ call, signal }) => {
       await call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] });
       shown();
       await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
       return "";
-    };
+    },
+  ];
 
   it("keeps a step whose card was shown when the learner stops the hung turn, but not when they move on", async () => {
     const { app, provider } = setup();
     const one = await checkOnA(app, provider);
-    provider.scripts.push(hangsAfterCard(app, one.chatId, one.a, one.check, () => app.engine.cancel(one.chatId)));
+    provider.scripts.push(...hangsAfterCard(app, one.chatId, one.a, one.check, () => app.engine.cancel(one.chatId)));
     app.engine.answerCard(one.chatId, one.check.id, answer(4));
     await idle(app, one.chatId);
     expect(outcome(app, one.chatId).status.status).toBe("done");
@@ -967,6 +1324,8 @@ describe("engine: the learning loop", () => {
     provider.scripts.push(async ({ call, say }) => {
       await call("grade", { cardId: race.check.id, verdict: "partial" });
       await say("You had the first half; the second half follows because A holds in every case like this.");
+      return "";
+    }, async ({ call }) => {
       await call("ask", { kind: "check", question: "Check A again", claimIds: [race.a.id] });
       app.engine.cancel(race.chatId);
       throw new Error("API Error: socket closed");
@@ -981,7 +1340,7 @@ describe("engine: the learning loop", () => {
     const parkedGoal = app.repo.chat(parked.chatId)!.goalId!;
     let parking: Promise<unknown> = Promise.resolve();
     provider.scripts.push(
-      hangsAfterCard(app, parked.chatId, parked.a, parked.check, () => {
+      ...hangsAfterCard(app, parked.chatId, parked.a, parked.check, () => {
         parking = app.handle("goals.planAction", { goalId: parkedGoal, claimId: parked.a.id, action: "park" }).then(() => app.engine.cancel(parked.chatId));
       }),
     );
@@ -991,12 +1350,12 @@ describe("engine: the learning loop", () => {
     await parking;
     await idle(app, parked.chatId);
     expect(outcome(app, parked.chatId).status.status).toBe("done");
-    expect(provider.prompts.length).toBe(prompts + 1);
+    expect(provider.prompts.length).toBe(prompts + 2);
     expect(app.engine.resumable(parked.chatId)).toMatchObject({ kind: "continue" });
 
     // Moving on still drops what the step wrote.
     const two = await checkOnA(app, provider);
-    provider.scripts.push(hangsAfterCard(app, two.chatId, two.a, two.check, () => app.engine["supersede"](two.chatId)));
+    provider.scripts.push(...hangsAfterCard(app, two.chatId, two.a, two.check, () => app.engine["supersede"](two.chatId)));
     app.engine.answerCard(two.chatId, two.check.id, answer(4));
     await idle(app, two.chatId);
     expect(outcome(app, two.chatId).status).toMatchObject({ status: "cancelled", error: "superseded" });
@@ -1008,7 +1367,7 @@ describe("engine: the learning loop", () => {
     const { app, provider } = setup();
     const { chatId, a, check } = await checkOnA(app, provider);
     let quit: Promise<boolean> = Promise.resolve(true);
-    provider.scripts.push(hangsAfterCard(app, chatId, a, check, () => (quit = app.engine.shutdown())));
+    provider.scripts.push(...hangsAfterCard(app, chatId, a, check, () => (quit = app.engine.shutdown())));
     app.engine.answerCard(chatId, check.id, answer(4));
     await idle(app, chatId);
     expect(await quit).toBe(true);
@@ -1024,13 +1383,15 @@ describe("engine: the learning loop", () => {
     provider.scripts.push(async ({ call, say }) => {
       await call("grade", { cardId: check.id, verdict: "partial" });
       await say("You had the first half; the second half follows because A holds in every case like this.");
+      return "";
+    }, async ({ call }) => {
       await call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] });
       throw new Error("No conversation found with session ID: s1");
     });
     const prompts = provider.prompts.length;
     app.engine.answerCard(chatId, check.id, answer(4));
     await idle(app, chatId);
-    expect(provider.prompts.length).toBe(prompts + 1);
+    expect(provider.prompts.length).toBe(prompts + 2);
     expect(outcome(app, chatId).status.status).toBe("done");
     expect(app.repo.findCard(chatId, check.id)?.card.verdict).toBe("partial");
     expect(lastCard(app, chatId).question).toBe("Check A again");
@@ -1246,8 +1607,10 @@ describe("engine: the learning loop", () => {
     provider.scripts.push(async ({ call, say }) => {
       expect(await call("grade", { cardId: card.id, verdict: "wrong" })).toContain("propose_premise");
       await call("propose_premise", { claimId: x.id, name: "P", statement: "P holds underneath X." });
-      const pId = app.repo.goalClaims(goal.id).find((r) => r.role === "remediation")!.claimId;
       await say("Underneath X there is P. Here is P, explained from the ground up.");
+      return "";
+    }, async ({ call }) => {
+      const pId = app.repo.goalClaims(goal.id).find((r) => r.role === "remediation")!.claimId;
       await call("ask", { kind: "check", question: "Check P", claimIds: [pId] });
       // Before this job commits, the learner taps "I know this" on X.
       await app.handle("goals.planAction", { goalId: goal.id, claimId: x.id, action: "know" });
@@ -1334,6 +1697,9 @@ describe("engine: the learning loop", () => {
       async ({ call, say }) => {
         await call("grade", { cardId: card.id, verdict: "wrong" });
         await say("A repair of the gap your reasoning shows, before the next check.");
+        return "";
+      },
+      async ({ call }) => {
         await call("ask", { kind: "check", question: "Check A again", claimIds: [a.id] });
         // The learner sets A aside before this job commits: its new card is stale the moment it lands.
         await app.handle("goals.planAction", { goalId: goal.id, claimId: a.id, action: "park" });
@@ -1984,6 +2350,33 @@ describe("where you are: clicks place, written answers settle", () => {
     app.engine.answerCard(g.chat.id, probe.id, answer(4, "No idea really, a guess."));
     await idle(app, g.chat.id);
     expect(app.goal(g.goal.id)!.plan.find((p) => p.claim.id === g.a.id)!.placed).toBe(false);
+  });
+
+  it("teaches the part a missed probe opens in one turn and checks it in the next", async () => {
+    const { app, provider } = setup();
+    const g = goalWith(app, "teach");
+    g.ev(g.b.id, "checked_correct", "check", true);
+    g.ev(g.a.id, "checked_correct", "measure", false);
+    for (let i = 0; i < 3; i++) g.ev(g.t.id, "checked_wrong", "check", true);
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { kind: "probe", question: "Why does A hold here?", claimIds: [g.a.id], modelSolution: "Because." });
+      return "";
+    });
+    app.engine["enqueue"](g.chat.id, { type: "continue" });
+    await idle(app, g.chat.id);
+    const probe = lastCard(app, g.chat.id);
+    provider.scripts.push(
+      async ({ call, say }) => {
+        expect(await call("grade", { cardId: probe.id, verdict: "wrong" })).toContain("Lati asks you for the check next");
+        await expect(call("ask", { kind: "check", question: "Use A.", claimIds: [g.a.id] })).rejects.toThrow(/end your turn/);
+        await say("A holds here because the case gives you exactly what A needs, every time.");
+        return "";
+      },
+      askCheck(() => ({ question: "Use A. One reason.", claimIds: [g.a.id] })),
+    );
+    app.engine.answerCard(g.chat.id, probe.id, answer(4, "A guess."));
+    await idle(app, g.chat.id);
+    expect(lastCard(app, g.chat.id)).toMatchObject({ kind: "check", claimIds: [g.a.id] });
   });
 
   it("closes a ladder probe that stopped being the step: its idea un-placed by a written miss elsewhere", async () => {
@@ -3087,9 +3480,8 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
       expect(res).toContain("propose_premise");
       await call("propose_premise", { claimId: same.id, name: "Under", statement: "What Alpha rests on holds." });
       await say("Underneath Alpha there is one more idea; here it is, built up step by step.");
-      await call("ask", { kind: "check", question: "Does the part under it hold?", claimIds: [ids2(app, chatId).Under!] });
       return "";
-    });
+    }, askCheck(() => ({ question: "Does the part under it hold?", claimIds: [ids2(app, chatId).Under!] })));
     app.engine.answerCard(chatId, lastCard(app, chatId).id, answer(4, "An attempt."));
     await idle(app, chatId);
     expect(app.repo.parkedSet(goalId, null).has(same.id)).toBe(false);
@@ -3525,8 +3917,10 @@ describe("the runner on Effect", () => {
       closed = true;
       return "";
     });
+    const started = provider.prompts.length;
     app.engine.send(free, "A question");
-    while (!app.engine.jobState(free)) await new Promise((r) => setTimeout(r, 2));
+    // Wait for the turn itself (not just the job): a delete during setup never starts it, so nothing would close.
+    while (provider.prompts.length === started) await new Promise((r) => setTimeout(r, 2));
     await app.handle("chats.delete", { chatIds: [free] });
     await new Promise((r) => setTimeout(r, 30));
     expect(closed).toBe(true);
@@ -4068,6 +4462,27 @@ describe("pace: too easy, too hard, and I know this already", () => {
     await idle(app, chatId);
   });
 
+  it("reminds a step that moved to a probe, and forgot to ask it, to probe with no teaching first", async () => {
+    const t = await teachingTree();
+    const { app, provider, chatId, names } = t;
+    const check = await toFirstCheck(t);
+    app.engine.answerCard(chatId, check.id, { ...answer(5, "A, since…"), felt: "easy" });
+    provider.scripts.push(
+      async ({ call }) => {
+        expect(await call("grade", { cardId: check.id, verdict: "correct" })).toContain("tests out first");
+        return "Held.";
+      },
+      async ({ call, input }) => {
+        expect(input.prompt).toContain(`The claim to probe (ask kind "probe", with no teaching first):\n- [${names().B}]`);
+        expect(input.prompt).not.toContain("Your lesson is on screen");
+        await call("ask", { kind: "probe", question: "B, in your own words, here?", claimIds: [names().B!], modelSolution: "Because." });
+        return "";
+      },
+    );
+    await idle(app, chatId);
+    expect(lastCard(app, chatId).kind).toBe("probe");
+  });
+
   it("a too easy mark lapses when no new idea follows, and never wakes later", async () => {
     const t = await teachingTree();
     const { app, provider, goalId, chatId, names } = t;
@@ -4175,9 +4590,8 @@ describe("pace: too easy, too hard, and I know this already", () => {
       expect(res).toContain("Start teaching it");
       expect(res).not.toContain("probe this claim");
       await say("B, in smaller steps, with one worked example first.");
-      await call("ask", { kind: "check", question: "Use B. One reason.", claimIds: [names().B!] });
       return "";
-    });
+    }, askCheck(() => ({ question: "Use B. One reason.", claimIds: [names().B!] })));
     await idle(app, chatId);
     expect(app.repo.evidence(names().A!).find((e) => e.cardKind === "check")!.felt).toBe("hard");
     expect(lastCard(app, chatId).framing).toBe("Smaller steps for this one.");

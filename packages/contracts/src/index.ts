@@ -545,8 +545,8 @@ export interface ClaimDetail {
   practicable: boolean;
 }
 
-/** Providers Lati can drive. Codex and Antigravity (ACP) join this list later. */
-export const ProviderId = z.enum(["claude"]);
+/** Providers Lati can drive: Claude Code, and Google's Antigravity CLI over ACP. */
+export const ProviderId = z.enum(["claude", "antigravity"]);
 export type ProviderId = z.infer<typeof ProviderId>;
 
 export interface ProviderStatus {
@@ -561,6 +561,12 @@ export interface ProviderStatus {
   via?: "account" | "proxy" | null;
   /** The proxy's address, when that's the route. */
   proxyUrl?: string | null;
+  /** Antigravity: the models the plan offers (from the last sign-in check). */
+  models?: { value: string; name: string }[];
+  /** Antigravity: when the sign-in was last checked. */
+  checkedAt?: string | null;
+  /** Antigravity: a sign-in step in progress. */
+  signIn?: "idle" | "signIn" | "check" | "signOut";
 }
 
 export interface PromptView {
@@ -589,6 +595,11 @@ export const ClaudeConnection = z.enum(["auto", "account", "proxy"]);
 export type ClaudeConnection = z.infer<typeof ClaudeConnection>;
 
 export const Settings = z.object({
+  /** Which agent runs the tutor. */
+  provider: ProviderId,
+  /** Antigravity's models; null is agy's default. */
+  antigravityTutorModel: z.string().nullable(),
+  antigravityQuickModel: z.string().nullable(),
   /** The tutor: drafting, measuring, teaching, practice and grading. */
   tutorModel: TutorModel,
   tutorEffort: Effort,
@@ -716,7 +727,15 @@ export const RpcInputs = {
   "prompts.list": z.object({}),
   "prompts.save": z.object({ id: PromptId, body: z.string().min(1).max(100_000) }),
   "prompts.reset": z.object({ id: PromptId }),
+  "providers.signIn": z.object({}),
+  "providers.submitSignInCode": z.object({ code: z.string().trim().min(1).max(16_384) }),
+  "providers.cancelSignIn": z.object({}),
+  "providers.signOut": z.object({}),
+  "providers.checkSignIn": z.object({}),
   "settings.save": z.object({
+    provider: ProviderId.optional(),
+    antigravityTutorModel: z.string().max(200).nullable().optional(),
+    antigravityQuickModel: z.string().max(200).nullable().optional(),
     tutorModel: TutorModel.optional(),
     tutorEffort: Effort.optional(),
     quickModel: TutorModel.optional(),
@@ -751,6 +770,11 @@ export interface Bootstrap {
 export interface RpcOutputs {
   "app.bootstrap": Bootstrap;
   "providers.refresh": ProviderStatus[];
+  "providers.signIn": { url: string };
+  "providers.submitSignInCode": ProviderStatus[];
+  "providers.cancelSignIn": ProviderStatus[];
+  "providers.signOut": ProviderStatus[];
+  "providers.checkSignIn": ProviderStatus[];
   "chats.list": ChatSummary[];
   "chats.get": ChatView;
   "chats.createGoal": { chatId: string };

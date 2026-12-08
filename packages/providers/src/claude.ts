@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { createSdkMcpServer, query, tool, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { FailureClass, ProviderStatus } from "@lati/contracts";
 import { Effect, Layer, Option, Stream } from "effect";
+import { activityFor } from "./activity.ts";
 import { type ConnectionOptions, Provider, type ProviderEvent, ProviderFailure, type ProviderService, type TurnInput } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -186,7 +187,7 @@ export class ClaudeAdapter {
               prompt: input.prompt,
               options: {
                 cwd: input.cwd,
-                model: input.model,
+                ...(input.model ? { model: input.model } : {}),
                 ...(input.effort ? { effort: input.effort } : {}),
                 ...(input.resumeSessionId ? { resume: input.resumeSessionId } : {}),
                 systemPrompt: input.systemPrompt,
@@ -335,31 +336,6 @@ export class ClaudeAdapter {
       default:
         return [];
     }
-  }
-}
-
-function activityFor(toolName: string): string {
-  const name = toolName.replace(`mcp__${MCP_SERVER}__`, "");
-  switch (name) {
-    case "WebSearch":
-    case "web_search":
-      return "Searching the web";
-    case "WebFetch":
-    case "web_fetch":
-      return "Reading a page";
-    case "search_claims":
-    case "get_claim":
-      return "Reading your graph";
-    case "add_draft_tree":
-      return "Drafting claims";
-    case "ask":
-      return "Writing a question";
-    case "grade":
-      return "Grading";
-    case "propose_premise":
-      return "Finding the missing piece";
-    default:
-      return "Working";
   }
 }
 

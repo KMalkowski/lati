@@ -18,8 +18,10 @@ const refresh = (e: ServerEvent) => e.type === "chats.changed" || e.type === "pr
 export function HomePage() {
   const navigate = useNavigate();
   const { data } = useRpc("app.bootstrap", {}, refresh);
-  const claude = data?.providers.find((p) => p.id === "claude");
-  const needsSetup = claude && (!claude.installed || claude.authenticated === false);
+  // The provider the tutor runs on.
+  const chosen = data?.settings.provider ?? "claude";
+  const claude = data?.providers.find((p) => p.id === chosen);
+  const needsSetup = claude && (!claude.installed || claude.authenticated === false || (chosen === "antigravity" && claude.authenticated !== true));
 
   // An example goes into the box to edit, rather than starting a goal on a click.
   const [seed, setSeed] = useState<{ text: string; n: number } | undefined>(undefined);
@@ -55,7 +57,7 @@ export function HomePage() {
             <div className="mt-6 flex items-start gap-3 rounded-xl border border-parked/30 bg-parked-soft px-4 py-3">
               <TerminalSquare size={16} className="mt-0.5 shrink-0 text-parked" />
               <div className="text-[13px] text-ink">
-                <p className="font-medium">Connect Claude Code</p>
+                <p className="font-medium">{chosen === "antigravity" ? "Connect Antigravity" : "Connect Claude Code"}</p>
                 <p className="mt-0.5 text-ink-2">{claude?.message ?? "Install Claude Code and sign in with your Claude plan."}</p>
                 <Link to="/settings" className="mt-1.5 inline-flex items-center gap-1 text-[12.5px] font-medium text-parked hover:underline">
                   Open settings <ArrowRight size={12} />

@@ -27,7 +27,8 @@ export interface TurnInput {
   resumeSessionId: string | null;
   systemPrompt: string;
   prompt: string;
-  model: string;
+  /** null: the provider's default model. */
+  model: string | null;
   tools: TurnTool[];
   env: Record<string, string | undefined>;
   /** How hard the model thinks; unset leaves it to Claude Code's default for the model. */
@@ -36,6 +37,8 @@ export interface TurnInput {
   noWeb?: boolean;
   /** Asked right before the agent is launched: false (the step was stopped meanwhile) and nothing is launched. */
   shouldStart?: () => boolean;
+  /** A one-off turn (Ask, a sign-in check): never resumed, no session reported, its files cleaned up. */
+  ephemeral?: boolean;
 }
 
 export type ProviderEvent =
@@ -48,6 +51,11 @@ export type ProviderEvent =
   | { type: "retry"; attempt: number; maxRetries: number; message: string }
   /** Any other provider activity; keeps the stall watchdog from firing during long thinking or tool calls. */
   | { type: "heartbeat" }
+  /**
+   * Everything before it has to be handled before the provider goes on (a tool call waits on it). The engine calls
+   * `ack` once it has handled every earlier event, even while the turn is stopping.
+   */
+  | { type: "barrier"; ack: () => void }
   | { type: "done" };
 
 /** A turn that couldn't finish, classed the way T3 Code classes failures. */
@@ -56,6 +64,8 @@ export class ProviderFailure extends Schema.TaggedError<ProviderFailure>()("Prov
   message: Schema.String,
   /** A `--resume` whose session is gone: run again without it. */
   sessionLost: Schema.optional(Schema.Boolean),
+  /** What the turn streamed was the provider's error text, not the tutor's words: drop it. */
+  discardText: Schema.optional(Schema.Boolean),
 }) {}
 
 /** How to reach the provider, from the user's settings. */

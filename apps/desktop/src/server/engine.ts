@@ -80,6 +80,12 @@ export function effortOf(effort: Effort): { effort?: Exclude<Effort, "auto"> } {
   return effort === "auto" ? {} : { effort };
 }
 
+/** The model (and effort) a turn runs with, for the chosen provider. Antigravity takes no effort: agy's default. */
+export function turnModel(settings: Settings, role: "tutor" | "quick"): { model: string | null; effort?: Exclude<Effort, "auto"> } {
+  if (settings.provider === "antigravity") return { model: role === "tutor" ? settings.antigravityTutorModel : settings.antigravityQuickModel };
+  return role === "tutor" ? { model: settings.tutorModel, ...effortOf(settings.tutorEffort) } : { model: settings.quickModel, ...effortOf(settings.quickEffort) };
+}
+
 /** Longest a quick-helper answer may take. */
 const ASIDE_LIMIT = "3 minutes";
 
@@ -1067,7 +1073,7 @@ export class Engine {
       });
       yield* Effect.forkScoped(sendDelta.pipe(Effect.repeat(Schedule.spaced(DELTA_EVERY))));
       yield* this.deps.provider
-        .runTurn({ cwd, resumeSessionId: null, systemPrompt: HELPER_PROMPT, prompt, model: settings.quickModel, ...effortOf(settings.quickEffort), tools: [], env, noWeb: true })
+        .runTurn({ cwd, resumeSessionId: null, systemPrompt: HELPER_PROMPT, prompt, ...turnModel(settings, "quick"), tools: [], env, noWeb: true, ephemeral: true })
         .pipe(
           Stream.runForEach((event) =>
             Effect.sync(() => {
@@ -1078,6 +1084,8 @@ export class Engine {
                 blocks.push(event.text);
                 current = "";
                 unsent = true;
+              } else if (event.type === "barrier") {
+                event.ack();
               }
             }),
           ),
@@ -1135,8 +1143,14 @@ export class Engine {
     for (const chatId of this.runtimes.keys()) this.startWorker(chatId);
   }
 
+  /** A turn or an Ask running: quitting stops them first. */
   anyRunning(): boolean {
-    return [...this.runtimes.values()].some((rt) => rt.running);
+    return [...this.runtimes.values()].some((rt) => rt.running) || this.asideRuns.size > 0;
+  }
+
+  /** Anything running or queued anywhere, Asks included: the provider can't be switched or signed out under it. */
+  anyBusy(): boolean {
+    return [...this.runtimes.values()].some((rt) => rt.running || rt.queue.length > 0) || this.asideRuns.size > 0;
   }
 
   /**
@@ -1810,6 +1824,9 @@ export class Engine {
     const chatId = ctx.chat.id;
     const timing = { ...TIMING, ...this.deps.timing };
     const live: TurnState = { streaming: "", unsent: false, lastEventAt: Date.now(), retryingSince: null };
+    // Where this turn's text starts, so a provider error's text can be taken back.
+    const partsBefore = ctx.parts.length;
+    const heldBefore = ctx.heldText.length;
     // Everything the turn does, setup included (a hung environment or Keychain lookup is caught by the watchdog too).
     const work = Effect.gen({ self: this }, function* () {
       const cwd = path.join(this.deps.sessionsDir, chatId);
@@ -1827,13 +1844,16 @@ export class Engine {
       const shouldStart = () => !this.isStopping(ctx);
       const launch = (resume: string | null, text: string) =>
         shouldStart()
-          ? this.deps.provider.runTurn({ cwd, resumeSessionId: resume, systemPrompt, prompt: text, model: this.deps.settings().tutorModel, ...effortOf(this.deps.settings().tutorEffort), tools, env, shouldStart })
+          ? this.deps.provider.runTurn({ cwd, resumeSessionId: resume, systemPrompt, prompt: text, ...turnModel(this.deps.settings(), "tutor"), tools, env, shouldStart })
           : Stream.fromEffect(Effect.interrupt);
       const run = (resume: string | null, text: string) =>
         launch(resume, text).pipe(
             Stream.runForEach((event) =>
               Effect.sync(() => {
                 live.lastEventAt = Date.now();
+                // Everything before a barrier has been handled: the provider may go on (even while stopping, so it's
+                // never left waiting).
+                if (event.type === "barrier") return event.ack();
                 // Events that arrive between Stop and its interrupt are dropped.
                 if (!this.isStopping(ctx)) this.onProviderEvent(ctx, event, live);
               }),
@@ -1861,10 +1881,10 @@ export class Engine {
       while (true) {
         yield* Effect.sleep(timing.tickMs);
         if (Date.now() - live.lastEventAt > timing.stallMs) {
-          return yield* new ProviderFailure({ failure: "stalled", message: "The tutor stopped responding for 3 minutes. Retry, or check Claude Code." });
+          return yield* new ProviderFailure({ failure: "stalled", message: "The tutor stopped responding for 3 minutes. Retry, or check the provider in Settings." });
         }
         if (live.retryingSince !== null && Date.now() - live.retryingSince > timing.retryBudgetMs) {
-          return yield* new ProviderFailure({ failure: "provider_error", message: "Claude kept retrying for 10 minutes, so this step was stopped. Retry later." });
+          return yield* new ProviderFailure({ failure: "provider_error", message: "The provider kept retrying for 10 minutes, so this step was stopped. Retry later." });
         }
       }
     });
@@ -1873,10 +1893,13 @@ export class Engine {
         duration: timing.turnLimitMs,
         orElse: () => Effect.fail(new ProviderFailure({ failure: "stalled", message: "This step ran for 20 minutes without finishing, so it was stopped. Retry it." })),
       }),
-      // However the turn ended: text still streaming is kept (held, or shown), unless the learner moved on.
-      Effect.ensuring(
+      // However the turn ended: text still streaming is kept (held, or shown), unless the learner moved on, or the
+      // provider says it was its own error text (then what this turn showed goes).
+      Effect.onExit((exit) =>
         Effect.sync(() => {
           const superseded = this.runtimes.get(chatId)?.running?.stopping === "superseded";
+          const failed = Exit.isFailure(exit) ? Option.getOrUndefined(Exit.findErrorOption(exit)) : undefined;
+          if (failed?.discardText) return this.discardTurnText(ctx, live, partsBefore, heldBefore);
           if (live.streaming.trim() && !ctx.askedCard && !superseded && this.repo.chat(chatId)) {
             if (ctx.holdText) ctx.heldText.push(live.streaming);
             else this.appendPart(ctx, { type: "text", text: live.streaming });
@@ -1884,6 +1907,36 @@ export class Engine {
         }),
       ),
     );
+  }
+
+  /**
+   * The turn failed with the provider's own error text (Antigravity reports upstream errors as a chat message): what it
+   * streamed and the text parts it added go, and so does its message if nothing else is in it.
+   */
+  private discardTurnText(ctx: JobCtx, live: TurnState, partsBefore: number, heldBefore: number): void {
+    live.streaming = "";
+    live.unsent = false;
+    ctx.heldText.splice(heldBefore);
+    if (!ctx.messageId || !this.repo.chat(ctx.chat.id)) return;
+    const kept = ctx.parts.filter((part, i) => i < partsBefore || part.type !== "text");
+    if (kept.length === ctx.parts.length) {
+      // Only streamed text was showing: clear it.
+      this.deps.emit({ type: "chat.delta", chatId: ctx.chat.id, messageId: ctx.messageId, partIndex: ctx.parts.length, text: "" });
+      if (ctx.parts.length === 0) this.dropEmptyMessage(ctx);
+      return;
+    }
+    for (const part of ctx.parts.slice(partsBefore)) if (part.type === "text") ctx.textSinceGrade = Math.max(0, ctx.textSinceGrade - part.text.trim().length);
+    ctx.parts.splice(0, ctx.parts.length, ...kept);
+    if (ctx.parts.length === 0) this.dropEmptyMessage(ctx);
+    else this.repo.updateMessageParts(ctx.messageId, ctx.parts);
+    this.deps.emit({ type: "chat.changed", chatId: ctx.chat.id });
+  }
+
+  private dropEmptyMessage(ctx: JobCtx): void {
+    if (!ctx.messageId) return;
+    this.repo.deleteMessage(ctx.messageId);
+    ctx.messageId = null;
+    this.deps.emit({ type: "chat.changed", chatId: ctx.chat.id });
   }
 
   private onProviderEvent(ctx: JobCtx, event: ProviderEvent, s: TurnState): void {
@@ -1921,6 +1974,7 @@ export class Engine {
         return;
       case "tool-call":
       case "heartbeat":
+      case "barrier":
         return;
       case "activity":
         // The card is shown and the turn only has to end: it stays "Finishing up" (a tool's label can arrive after its

@@ -1,5 +1,5 @@
-import type { ClaudeConnection, Effort, ImportResult, PromptView, ServerEvent, Settings, TutorModel } from "@lati/contracts";
-import { CheckCircle2, CircleAlert, Download, FileJson, RefreshCw, RotateCcw } from "lucide-react";
+import type { ClaudeConnection, Effort, ImportResult, PromptView, ProviderId, ProviderStatus, ServerEvent, Settings, TutorModel } from "@lati/contracts";
+import { CheckCircle2, CircleAlert, Download, FileJson, LogIn, RefreshCw, RotateCcw } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { cx } from "../lib/format.ts";
 import { rpc, useAction, useRpc } from "../lib/rpc.ts";
@@ -32,7 +32,8 @@ export function SettingsPage() {
   const { data, reload } = useRpc("app.bootstrap", {}, refresh);
   const claude = data?.providers.find((p) => p.id === "claude");
   const refreshProviders = useAction(() => rpc("providers.refresh", {}));
-  const save = useAction((patch: Partial<Pick<Settings, "tutorModel" | "tutorEffort" | "quickModel" | "quickEffort">>) => rpc("settings.save", patch));
+  const agy = data?.providers.find((p) => p.id === "antigravity");
+  const save = useAction((patch: Partial<Pick<Settings, "tutorModel" | "tutorEffort" | "quickModel" | "quickEffort" | "provider" | "antigravityTutorModel" | "antigravityQuickModel">>) => rpc("settings.save", patch));
   const saveAndReload = async (patch: Parameters<typeof save.run>[0]) => {
     await save.run(patch);
     reload();
@@ -46,19 +47,19 @@ export function SettingsPage() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[760px] space-y-10 px-6 py-8">
           <Section
-            title="AI provider"
-            description="Lati runs the Claude Code you already have installed, either signed in to your Claude account or pointed at your own proxy (such as CLIProxyAPI). Usage counts against your plan, not Lati."
+            title="Tutor provider"
+            description="The agent that runs the tutor: Claude Code, or Google's Antigravity CLI. Lati drives the one you already have installed and signed in; usage counts against your plan, not Lati."
           >
-            <div className="flex items-start gap-3 rounded-xl border border-line bg-surface p-4">
-              {claude?.installed && claude.authenticated !== false ? (
-                <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-known" />
-              ) : (
-                <CircleAlert size={18} className="mt-0.5 shrink-0 text-parked" />
-              )}
-              <div className="min-w-0 flex-1 text-[13px]">
-                <div className="font-medium text-ink">Claude Code {claude?.version && <span className="font-normal text-ink-3">v{claude.version}</span>}</div>
-                <div className="mt-0.5 text-ink-2">
-                  {!claude
+            <div className="grid gap-2">
+              <ProviderCard
+                id="claude"
+                chosen={data?.settings.provider ?? "claude"}
+                onChoose={(provider) => void saveAndReload({ provider })}
+                busy={save.busy}
+                title={<>Claude Code {claude?.version && <span className="font-normal text-ink-3">v{claude.version}</span>}</>}
+                ok={Boolean(claude?.installed && claude.authenticated !== false)}
+                status={
+                  !claude
                     ? "Checking…"
                     : !claude.installed
                       ? claude.message
@@ -66,25 +67,46 @@ export function SettingsPage() {
                         ? claude.message
                         : claude.via === "proxy"
                           ? `Connected through your proxy · ${claude.proxyUrl ?? ""}`
-                          : `Connected through your Claude account${claude.authenticated === null ? " (sign-in not confirmed)" : ""}`}
-                </div>
-                {claude?.path && <div className="selectable mt-1 font-mono text-[11.5px] text-ink-3">{claude.path}</div>}
-              </div>
-              <button
-                type="button"
-                onClick={() => void refreshProviders.run()}
-                disabled={refreshProviders.busy}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[12.5px] text-ink-2 transition hover:text-ink"
-              >
-                <RefreshCw size={12} className={cx(refreshProviders.busy && "animate-spin")} /> Check again
-              </button>
+                          : `Connected through your Claude account${claude.authenticated === null ? " (sign-in not confirmed)" : ""}`
+                }
+                path={claude?.path ?? null}
+                actions={
+                  <button
+                    type="button"
+                    onClick={() => void refreshProviders.run()}
+                    disabled={refreshProviders.busy}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[12.5px] text-ink-2 transition hover:text-ink"
+                  >
+                    <RefreshCw size={12} className={cx(refreshProviders.busy && "animate-spin")} /> Check again
+                  </button>
+                }
+              />
+              {agy && (
+                <ProviderCard
+                  id="antigravity"
+                  chosen={data?.settings.provider ?? "claude"}
+                  onChoose={(provider) => void saveAndReload({ provider })}
+                  busy={save.busy}
+                  title={<>Antigravity {agy.version && <span className="font-normal text-ink-3">v{agy.version}</span>}</>}
+                  ok={Boolean(agy.installed && agy.authenticated === true && !agy.message)}
+                  status={agyStatus(agy)}
+                  path={agy.path}
+                  actions={null}
+                >
+                  <AntigravitySignIn status={agy} onChanged={reload} />
+                </ProviderCard>
+              )}
             </div>
-            {data && <Connection settings={data.settings} onSaved={reload} />}
-            <p className="mt-2 text-[12px] text-ink-3">Codex and Antigravity come next. The tutor runs in an empty folder with file and command tools turned off. It can search and read the web, and use Lati's graph tools.</p>
+            {save.error && <p className="mt-2 text-[12.5px] text-warn">{save.error}</p>}
+            {data && data.settings.provider === "claude" && <Connection settings={data.settings} onSaved={reload} />}
+            <p className="mt-2 text-[12px] text-ink-3">The tutor runs in an empty folder with file and command tools turned off. It can search and read the web, and use Lati's graph tools.</p>
           </Section>
 
           <Section title="Tutor" description="Drafts goals, finds where you are, teaches, runs practice and grades. Higher reasoning thinks longer before each reply and uses your limits faster.">
-            {data && (
+            {data?.settings.provider === "antigravity" && agy && (
+              <GeminiPicker name="tutor" models={agy.models ?? []} model={data.settings.antigravityTutorModel} onModel={(antigravityTutorModel) => void saveAndReload({ antigravityTutorModel })} />
+            )}
+            {data && data.settings.provider === "claude" && (
               <ModelPicker
                 name="tutor"
                 model={data.settings.tutorModel}
@@ -96,7 +118,10 @@ export function SettingsPage() {
           </Section>
 
           <Section title="Quick questions" description="Answers “Ask” on a card: a small, separate chat about that question. A fast model keeps it snappy; the tutor's lesson isn't touched.">
-            {data && (
+            {data?.settings.provider === "antigravity" && agy && (
+              <GeminiPicker name="quick" models={agy.models ?? []} model={data.settings.antigravityQuickModel} onModel={(antigravityQuickModel) => void saveAndReload({ antigravityQuickModel })} />
+            )}
+            {data && data.settings.provider === "claude" && (
               <ModelPicker
                 name="quick"
                 notes={QUICK_NOTES}
@@ -167,6 +192,188 @@ function ModelPicker(props: { name: string; notes?: Record<TutorModel, string>; 
         </div>
         <span className="text-[11.5px] text-ink-3">Auto uses Claude Code's default for the model.</span>
       </div>
+    </div>
+  );
+}
+
+function agyStatus(agy: ProviderStatus): string {
+  if (!agy.installed) return agy.message ?? "Not installed.";
+  if (agy.signIn === "signIn") return "Signing in…";
+  if (agy.signIn === "check") return "Checking the sign-in…";
+  if (agy.signIn === "signOut") return "Signing out…";
+  if (agy.message) return agy.message;
+  return `Signed in with your Google account${agy.checkedAt ? ` · checked ${new Date(agy.checkedAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : ""}`;
+}
+
+/** One provider, chosen with its radio; its status, path and actions. */
+function ProviderCard(props: {
+  id: ProviderId;
+  chosen: ProviderId;
+  onChoose: (id: ProviderId) => void;
+  busy: boolean;
+  title: ReactNode;
+  ok: boolean;
+  status: string | null;
+  path: string | null;
+  actions: ReactNode;
+  children?: ReactNode;
+}) {
+  const selected = props.chosen === props.id;
+  return (
+    <div className={cx("min-w-0 rounded-xl border bg-surface p-4 transition", selected ? "border-accent ring-2 ring-accent/15" : "border-line")}>
+      <div className="flex items-start gap-3">
+        <input
+          type="radio"
+          name="tutor-provider"
+          aria-label={props.id === "claude" ? "Use Claude Code" : "Use Antigravity"}
+          checked={selected}
+          disabled={props.busy}
+          onChange={() => props.onChoose(props.id)}
+          className="mt-1 accent-[var(--color-accent)]"
+        />
+        {props.ok ? <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-known" /> : <CircleAlert size={18} className="mt-0.5 shrink-0 text-parked" />}
+        <div className="min-w-0 flex-1 text-[13px]">
+          <div className="font-medium text-ink">{props.title}</div>
+          <div className="mt-0.5 text-ink-2">{props.status}</div>
+          {props.path && <div className="selectable mt-1 truncate font-mono text-[11.5px] text-ink-3">{props.path}</div>}
+        </div>
+        {props.actions}
+      </div>
+      {props.children}
+    </div>
+  );
+}
+
+/** Sign in to Antigravity with a Google account: Lati opens Google's page, the learner pastes the code it shows. */
+function AntigravitySignIn({ status, onChanged }: { status: ProviderStatus; onChanged: () => void }) {
+  const [code, setCode] = useState("");
+  const [waiting, setWaiting] = useState(false);
+  const start = useAction(async () => {
+    await rpc("providers.signIn", {});
+    setWaiting(true);
+  });
+  const submit = useAction(async () => {
+    try {
+      await rpc("providers.submitSignInCode", { code: code.trim() });
+    } finally {
+      setWaiting(false);
+      setCode("");
+      onChanged();
+    }
+  });
+  const cancel = useAction(async () => {
+    await rpc("providers.cancelSignIn", {});
+    setWaiting(false);
+    setCode("");
+    onChanged();
+  });
+  const check = useAction(async () => {
+    await rpc("providers.checkSignIn", {});
+    onChanged();
+  });
+  useEffect(() => {
+    if (status.signIn !== "signIn") setWaiting(false);
+  }, [status.signIn]);
+  if (!status.installed) return null;
+  const error = start.error ?? submit.error ?? cancel.error ?? check.error;
+  const busy = start.busy || submit.busy || check.busy;
+  return (
+    <div className="mt-3 border-t border-line pt-3 pl-[52px]">
+      {waiting && status.signIn === "signIn" ? (
+        <div className="space-y-2">
+          <label className="block">
+            <span className="text-[12px] text-ink-2">Paste the code from the Antigravity page</span>
+            <input
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && code.trim() && !submit.busy) void submit.run();
+              }}
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+              className="mt-1 block w-full rounded-lg border border-line bg-canvas px-3 py-1.5 font-mono text-[12.5px] outline-none placeholder:text-ink-3 focus:border-line-strong"
+            />
+          </label>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!code.trim() || submit.busy}
+              onClick={() => void submit.run()}
+              className="rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-ink transition disabled:opacity-40"
+            >
+              {submit.busy ? "Signing in…" : "Sign in"}
+            </button>
+            <button type="button" disabled={submit.busy} onClick={() => void cancel.run()} className="rounded-lg px-2.5 py-1.5 text-[12.5px] text-ink-3 hover:text-ink">
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          {status.authenticated === true ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void check.run()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[12.5px] text-ink-2 transition hover:text-ink disabled:opacity-50"
+              >
+                <RefreshCw size={12} className={cx(check.busy && "animate-spin")} /> Check sign-in
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void start.run()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-50"
+            >
+              <LogIn size={13} /> {start.busy ? "Opening Google…" : "Sign in with Google"}
+            </button>
+          )}
+          {status.authenticated !== true && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void check.run()}
+              title="Antigravity may already be signed in on this Mac"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[12.5px] text-ink-2 transition hover:text-ink disabled:opacity-50"
+            >
+              <RefreshCw size={12} className={cx(check.busy && "animate-spin")} /> {check.busy ? "Checking…" : "Check sign-in"}
+            </button>
+          )}
+        </div>
+      )}
+      {error && <p className="mt-2 text-[12px] text-warn">{error}</p>}
+      <p className="mt-2 text-[11.5px] leading-snug text-ink-3">Lati runs Google's Antigravity CLI, unmodified, with your Google sign-in. Recent versions share that sign-in with Antigravity on this Mac. Usage counts against your Google plan.</p>
+    </div>
+  );
+}
+
+/** Antigravity's models, as the last sign-in check listed them; "Default" leaves it to agy. */
+function GeminiPicker(props: { name: string; models: { value: string; name: string }[]; model: string | null; onModel: (m: string | null) => void }) {
+  const options = [{ value: null as string | null, name: "Default", note: "Antigravity's default model" }, ...props.models.map((m) => ({ value: m.value as string | null, name: m.name, note: m.value }))];
+  return (
+    <div className="space-y-2">
+      <div className="grid gap-2">
+        {options.map((m) => (
+          <label
+            key={m.value ?? "default"}
+            className={cx(
+              "flex cursor-pointer items-center gap-3 rounded-xl border bg-surface px-4 py-3 transition",
+              props.model === m.value ? "border-accent ring-2 ring-accent/15" : "border-line hover:border-line-strong",
+            )}
+          >
+            <input type="radio" name={`${props.name}-gemini`} checked={props.model === m.value} onChange={() => props.onModel(m.value)} className="accent-[var(--color-accent)]" />
+            <div>
+              <div className="text-[13px] font-medium text-ink">{m.name}</div>
+              <div className="font-mono text-[11.5px] text-ink-3">{m.note}</div>
+            </div>
+          </label>
+        ))}
+      </div>
+      {props.models.length === 0 && <p className="text-[11.5px] text-ink-3">Sign in (or Check sign-in) to list the models your plan offers.</p>}
     </div>
   );
 }

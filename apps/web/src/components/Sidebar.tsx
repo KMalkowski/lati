@@ -23,8 +23,10 @@ export function Sidebar() {
     setShowFinished(!showFinished);
   };
   const others = chats.filter((c) => c.kind !== "goal");
-  const claude = data?.providers.find((p) => p.id === "claude");
-  const claudeOk = claude?.installed && claude.authenticated !== false;
+  // The provider the tutor runs on.
+  const chosen = data?.settings.provider ?? "claude";
+  const claude = data?.providers.find((p) => p.id === chosen);
+  const claudeOk = claude?.installed && (chosen === "antigravity" ? claude.authenticated === true && !claude.message : claude.authenticated !== false);
   const actions = useChatActions();
   const row = (c: ChatSummary) => <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} actions={actions} />;
   const due = data?.practice.due ?? 0;
@@ -120,7 +122,7 @@ export function Sidebar() {
           Settings
           <span className="ml-auto flex items-center gap-1.5 text-[11.5px] text-ink-3" title={claude?.message ?? undefined}>
             <span className={cx("size-1.5 rounded-full", claudeOk ? "bg-known" : "bg-parked")} />
-            {claudeOk ? "Claude" : "Set up"}
+            {claudeOk ? (chosen === "antigravity" ? "Antigravity" : "Claude") : "Set up"}
           </span>
         </Link>
       </div>

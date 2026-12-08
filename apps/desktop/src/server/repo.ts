@@ -1067,6 +1067,11 @@ export class Repo {
     this.db.prepare("UPDATE chats SET provider_session_id = ? WHERE id = ?").run(sessionId, chatId);
   }
 
+  /** Every chat starts its next turn in a fresh session (with a recap): the provider changed, or signed out. */
+  clearProviderSessions(): void {
+    this.db.prepare("UPDATE chats SET provider_session_id = NULL").run();
+  }
+
   insertChat(kind: ChatKind, title: string, focus: string[] | null = null): Chat {
     const now = nowIso();
     const id = newId();

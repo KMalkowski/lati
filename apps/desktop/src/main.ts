@@ -2,7 +2,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeTheme, safeStorage, session, shell } from "electron";
 import { IPC_EVENT, IPC_INVOKE, type RpcMethod, type ServerEvent } from "@lati/contracts";
-import { ClaudeProvider } from "@lati/providers";
+import { Antigravity, ClaudeProvider } from "@lati/providers";
 import { Effect, Layer, ManagedRuntime } from "effect";
 import { Lati, type LatiApp, RpcError } from "./server/app.ts";
 import { loadShellEnv } from "./server/shell-env.ts";
@@ -187,6 +187,11 @@ if (isPrimary) app.whenReady().then(async () => {
       host: {
         homeDir: app.getPath("home"),
         copyText: (text) => clipboard.writeText(text),
+        // Only Google's sign-in page (the Antigravity sign-in), only over https.
+        openExternal: async (url) => {
+          if (!url.startsWith("https://accounts.google.com/")) throw new Error("Lati only opens Google's sign-in page here.");
+          await shell.openExternal(url);
+        },
         // The proxy token is kept encrypted with the macOS Keychain.
         secrets: {
           encrypt: async (plain) => {
@@ -209,6 +214,7 @@ if (isPrimary) app.whenReady().then(async () => {
         },
       },
       emit,
+      antigravity: new Antigravity(dataDir),
     }).pipe(Layer.provide(ClaudeProvider.layer)),
   );
   lati = await runtime.runPromise(Lati.use((server) => Effect.succeed(server)));

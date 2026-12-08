@@ -11,7 +11,7 @@ import {
   type Settings,
 } from "@lati/contracts";
 import { firstSchedule } from "@lati/learning-core";
-import { Provider, type ProviderService } from "@lati/providers";
+import { ANTIGRAVITY_BUSY_MESSAGE, type Antigravity, AntigravityAuth, Provider, type ProviderService, SIGN_IN_BUSY_MESSAGE } from "@lati/providers";
 import { Context, Effect, Layer, Option, Schedule, type Scope, Schema } from "effect";
 import { openDb, transaction } from "./db.ts";
 import { Engine, type Timing } from "./engine.ts";
@@ -22,6 +22,9 @@ import { planDelete, runDelete } from "./graph-delete.ts";
 import { chatView, claimDetail, goalView, graphView, topicClaimIds } from "./views.ts";
 
 export const DEFAULT_SETTINGS: Settings = {
+  provider: "claude",
+  antigravityTutorModel: null,
+  antigravityQuickModel: null,
   tutorModel: "claude-sonnet-5-5",
   tutorEffort: "auto",
   quickModel: "claude-haiku-5-5",
@@ -44,6 +47,8 @@ export interface AppHost {
   copyText?(text: string): void;
   /** Encrypts and decrypts secrets at rest (Electron safeStorage, backed by the Keychain). Absent in tests. */
   secrets?: { encrypt(plain: string): Promise<string>; decrypt(cipher: string): Promise<string> };
+  /** Opens an https link in the browser (the Antigravity sign-in). Absent in tests. */
+  openExternal?(url: string): Promise<void>;
 }
 
 /** A goal's date: from today, and no later than three years out. */
@@ -62,6 +67,8 @@ export interface LatiOptions {
   env: Promise<Record<string, string | undefined>>;
   host: AppHost;
   emit: (event: ServerEvent) => void;
+  /** Antigravity, when the app offers it. */
+  antigravity?: Antigravity;
 }
 
 /**
@@ -75,7 +82,7 @@ export class Lati extends Context.Service<Lati, LatiApp>()("lati/desktop/Lati") 
       Effect.gen(function* () {
         const provider = yield* Provider;
         const server = yield* Effect.acquireRelease(
-          Effect.sync(() => new LatiApp(options.dataDir, provider, options.env, options.host, options.emit)),
+          Effect.sync(() => new LatiApp(options.dataDir, provider, options.env, options.host, options.emit, options.antigravity ? { antigravity: options.antigravity } : {})),
           (opened) => opened.close(),
         );
         yield* server.boot();
@@ -95,6 +102,9 @@ export class LatiApp {
   readonly prompts: Prompts;
   readonly engine: Engine;
   private providers: ProviderStatus[] = [];
+  /** Antigravity and its sign-in, when offered. */
+  private readonly antigravity: Antigravity | null;
+  private readonly agyAuth: AntigravityAuth | null;
 
   constructor(
     readonly dataDir: string,
@@ -103,14 +113,24 @@ export class LatiApp {
     private readonly host: AppHost,
     private readonly emit: (event: ServerEvent) => void,
     /** Tests shorten the turn watchdogs. */
-    options: { timing?: Partial<Timing> } = {},
+    options: { timing?: Partial<Timing>; antigravity?: Antigravity } = {},
   ) {
     mkdirSync(dataDir, { recursive: true });
     this.repo = new Repo(openDb(path.join(dataDir, "lati.db")));
     this.prompts = new Prompts(this.repo);
+    this.antigravity = options.antigravity ?? null;
+    this.agyAuth = this.antigravity ? new AntigravityAuth(this.antigravity, () => this.engine.anyBusy(), () => this.emit({ type: "providers.changed" })) : null;
+    if (this.antigravity) this.antigravity.onChange = () => void this.refreshProviders();
+    // Turns go to the provider the settings choose, at the moment each starts.
+    const antigravity = this.antigravity?.service();
+    const routed: ProviderService = {
+      id: provider.id,
+      detect: (shellEnv, connection) => provider.detect(shellEnv, connection),
+      runTurn: (input) => (antigravity && this.settings().provider === "antigravity" ? antigravity : provider).runTurn(input),
+    };
     this.engine = new Engine({
       repo: this.repo,
-      provider,
+      provider: routed,
       prompts: this.prompts,
       sessionsDir: path.join(dataDir, "sessions"),
       emit,
@@ -144,6 +164,7 @@ export class LatiApp {
   close(): Effect.Effect<void> {
     return Effect.gen({ self: this }, function* () {
       this.closing = true;
+      this.agyAuth?.cancel();
       const drained = yield* Effect.promise(() => this.engine.shutdown());
       const quiet = yield* Effect.sync(() => this.inflight === 0).pipe(
         Effect.repeat({ until: (done) => done, schedule: Schedule.spaced("25 millis") }),
@@ -163,6 +184,9 @@ export class LatiApp {
   settings(): Settings {
     const raw = this.repo.settings(DEFAULT_SETTINGS) as Settings & Record<string, unknown>;
     return {
+      provider: raw.provider === "antigravity" && this.antigravity ? "antigravity" : "claude",
+      antigravityTutorModel: typeof raw.antigravityTutorModel === "string" ? raw.antigravityTutorModel : null,
+      antigravityQuickModel: typeof raw.antigravityQuickModel === "string" ? raw.antigravityQuickModel : null,
       tutorModel: raw.tutorModel,
       tutorEffort: raw.tutorEffort,
       quickModel: raw.quickModel,
@@ -190,7 +214,8 @@ export class LatiApp {
   private turnEnv(): Effect.Effect<Record<string, string | undefined>> {
     return Effect.gen({ self: this }, function* () {
       const env = yield* Effect.promise(() => this.env);
-      const proxy = this.providers[0]?.via === "proxy" ? yield* this.proxyEffect() : null;
+      const claude = this.providers.find((p) => p.id === "claude");
+      const proxy = this.settings().provider === "claude" && claude?.via === "proxy" ? yield* this.proxyEffect() : null;
       return proxy ? { ...env, ANTHROPIC_BASE_URL: proxy.url.replace(/\/+$/, ""), ANTHROPIC_AUTH_TOKEN: proxy.token } : env;
     });
   }
@@ -206,7 +231,8 @@ export class LatiApp {
       const env = yield* Effect.promise(() => this.env);
       const proxy = yield* this.proxyEffect();
       const status = yield* this.provider.detect(env, { mode: settings.claudeConnection, proxy });
-      this.providers = [status];
+      const agy = this.antigravity ? yield* this.antigravity.detect(env) : null;
+      this.providers = agy ? [status, agy] : [status];
       this.emit({ type: "providers.changed" });
       return this.providers;
     });
@@ -252,6 +278,29 @@ export class LatiApp {
         };
       case "providers.refresh":
         return this.refreshProviders();
+      case "providers.signIn": {
+        const auth = this.mustAgy();
+        const open = this.host.openExternal;
+        if (!open) throw new Error("Opening links isn't available here.");
+        return await auth.signIn(await this.env, open);
+      }
+      case "providers.submitSignInCode": {
+        await this.mustAgy().submitCode(await this.env, (input as RpcInput<"providers.submitSignInCode">).code);
+        return this.refreshProviders();
+      }
+      case "providers.cancelSignIn":
+        this.mustAgy().cancel();
+        return this.refreshProviders();
+      case "providers.checkSignIn": {
+        await this.mustAgy().check(await this.env).finally(() => this.refreshProviders());
+        return this.refreshProviders();
+      }
+      case "providers.signOut": {
+        await this.mustAgy().signOut();
+        // Every Antigravity session went with the profile: each chat starts afresh, with a recap.
+        if (this.settings().provider === "antigravity") repo.clearProviderSessions();
+        return this.refreshProviders();
+      }
       case "chats.list":
         return repo.listChats();
       case "chats.get": {
@@ -495,13 +544,20 @@ export class LatiApp {
           if (!this.host.secrets) throw new Error("Can't store the token securely on this system.");
           cipher = await this.host.secrets.encrypt(claudeProxyToken.trim());
         }
+        const switching = rest.provider !== undefined && rest.provider !== this.settings().provider;
+        if (rest.provider === "antigravity" && !this.antigravity) throw new Error("Antigravity isn't available in this build.");
+        // Checked right before the write (after the await above), so nothing starts in between.
+        if (switching && engine.anyBusy()) throw new Error("Wait for the tutor to finish, or stop it, then switch.");
+        if (switching && this.agyAuth && this.agyAuth.state !== "idle") throw new Error(SIGN_IN_BUSY_MESSAGE);
         transaction(repo.db, () => {
           for (const [k, v] of Object.entries(rest)) if (v !== undefined) repo.saveSetting(k, v);
+          // A session belongs to one provider: every chat starts its next turn afresh, with a recap.
+          if (switching) repo.clearProviderSessions();
           if (claudeProxyToken === null) repo.deleteSetting(PROXY_TOKEN_KEY);
           else if (cipher !== undefined) repo.saveSetting(PROXY_TOKEN_KEY, cipher);
         });
         // A connection change takes effect at once: re-check which route works.
-        if (rest.claudeConnection !== undefined || rest.claudeProxyUrl !== undefined || claudeProxyToken !== undefined) await this.refreshProviders();
+        if (switching || rest.claudeConnection !== undefined || rest.claudeProxyUrl !== undefined || claudeProxyToken !== undefined) await this.refreshProviders();
         return this.settings();
       }
       case "data.export": {
@@ -517,6 +573,12 @@ export class LatiApp {
         return { ok: true };
       }
     }
+  }
+
+  private mustAgy(): AntigravityAuth {
+    if (!this.agyAuth) throw new Error("Antigravity isn't available in this build.");
+    if (this.engine.anyBusy() && this.agyAuth.state === "idle") throw new Error(ANTIGRAVITY_BUSY_MESSAGE);
+    return this.agyAuth;
   }
 
   /** The deleted chats' tutor folders. One that won't go is only clutter, and must not make the delete look failed. */

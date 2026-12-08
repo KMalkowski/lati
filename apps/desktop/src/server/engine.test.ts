@@ -6,7 +6,7 @@ import { Provider, ProviderFailure, type ProviderEvent, type ProviderService, ty
 import { Effect, Layer, ManagedRuntime, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 import { Lati, LatiApp } from "./app.ts";
-import type { Timing } from "./engine.ts";
+import { turnModel, type Timing } from "./engine.ts";
 import { autoTitle, nowIso, openDb } from "./db.ts";
 import { planDelete } from "./graph-delete.ts";
 import { deriveGoal } from "./goal-state.ts";
@@ -48,6 +48,7 @@ class FakeProvider implements ProviderService {
         return Stream.fromAsyncIterable(
           this.events(input, controller.signal),
           (error) => {
+            if (error instanceof ProviderFailure) return error;
             const message = error instanceof Error ? error.message : String(error);
             return new ProviderFailure({ failure: "unknown", message, ...(/no conversation found/i.test(message) ? { sessionLost: true } : {}) });
           },
@@ -5010,5 +5011,88 @@ describe("shaping a goal: the tutor's reading and question, replies, one name", 
     await idle(app, chatId);
     const recap = app.engine["recap"](app.repo.visibleMessages(chatId)) as string;
     expect(recap).toContain(`tutor outline: Subject S: Alpha, Beta. ${WORDS.reading} ${WORDS.question}`);
+  });
+});
+
+describe("provider-neutral turns (Antigravity)", () => {
+  it("drops the text a turn streamed when the provider says it was its own error", async () => {
+    const { app, provider } = setup();
+    const chatId = app.engine.createFree();
+    provider.scripts.push(async ({ stream, say }) => {
+      await say("A real paragraph.");
+      await stream("Error 429: quota exhausted");
+      throw new ProviderFailure({ failure: "usage_limit", message: "You've reached your quota.", discardText: true });
+    });
+    app.engine.send(chatId, "hello");
+    await idle(app, chatId);
+    const texts = app.repo.messages(chatId).filter((m) => m.role === "tutor").flatMap((m) => m.parts).filter((p) => p.type === "text");
+    expect(texts).toEqual([]);
+    expect(JSON.stringify(app.repo.messages(chatId))).not.toContain("quota exhausted");
+  });
+
+  it("acknowledges a barrier only after the text before it is in the message", async () => {
+    const { app, provider } = setup();
+    const chatId = app.engine.createFree();
+    let partsAtAck = -1;
+    provider.scripts.push(async ({ say, emit }) => {
+      await say("Before the tool.");
+      await new Promise<void>((resolve) => {
+        void emit({
+          type: "barrier",
+          ack: () => {
+            partsAtAck = app.repo.messages(chatId).flatMap((m) => (m.role === "tutor" ? m.parts : [])).length;
+            resolve();
+          },
+        });
+      });
+      return "";
+    });
+    app.engine.send(chatId, "hello");
+    await idle(app, chatId);
+    expect(partsAtAck).toBe(1);
+  });
+
+  it("acknowledges a barrier that arrives while the turn is stopping", async () => {
+    const { app, provider } = setup();
+    const chatId = app.engine.createFree();
+    let acked = false;
+    provider.scripts.push(async ({ emit, signal }) => {
+      await emit({ type: "activity", label: "Working" });
+      app.engine.cancel(chatId);
+      void emit({ type: "barrier", ack: () => (acked = true) });
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      return "";
+    });
+    app.engine.send(chatId, "hello");
+    await idle(app, chatId);
+    expect(acked).toBe(true);
+  });
+
+  it("counts queued work and Asks as busy, and refuses a provider switch then", async () => {
+    const { app, provider } = setup();
+    const chatId = app.engine.createFree();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    provider.scripts.push(async () => {
+      await gate;
+      return "done";
+    });
+    app.engine.send(chatId, "first");
+    while (provider.prompts.length === 0) await new Promise((r) => setTimeout(r, 2));
+    expect(app.engine.anyBusy()).toBe(true);
+    // No Antigravity in this build: the switch is refused either way; Claude to Claude is fine.
+    await expect(app.handle("settings.save", { provider: "antigravity" })).rejects.toThrow();
+    release();
+    await idle(app, chatId);
+    expect(app.engine.anyBusy()).toBe(false);
+    expect((await app.handle("settings.save", { provider: "claude" })).provider).toBe("claude");
+  });
+
+  it("sends Claude's model and effort, and no model or effort for Antigravity", () => {
+    const base = { tutorModel: "claude-opus-5-5", tutorEffort: "high", quickModel: "claude-haiku-5-5", quickEffort: "auto", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false } as const;
+    expect(turnModel({ ...base, provider: "claude", antigravityTutorModel: "g", antigravityQuickModel: null }, "tutor")).toEqual({ model: "claude-opus-5-5", effort: "high" });
+    expect(turnModel({ ...base, provider: "claude", antigravityTutorModel: "g", antigravityQuickModel: null }, "quick")).toEqual({ model: "claude-haiku-5-5" });
+    expect(turnModel({ ...base, provider: "antigravity", antigravityTutorModel: "g", antigravityQuickModel: null }, "tutor")).toEqual({ model: "g" });
+    expect(turnModel({ ...base, provider: "antigravity", antigravityTutorModel: "g", antigravityQuickModel: null }, "quick")).toEqual({ model: null });
   });
 });

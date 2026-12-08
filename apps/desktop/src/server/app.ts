@@ -9,6 +9,7 @@ import {
   type RpcOutputs,
   type ServerEvent,
   type Settings,
+  ThoughtLevel,
 } from "@lati/contracts";
 import { firstSchedule } from "@lati/learning-core";
 import { ANTIGRAVITY_BUSY_MESSAGE, type Antigravity, AntigravityAuth, Provider, type ProviderService, SIGN_IN_BUSY_MESSAGE } from "@lati/providers";
@@ -25,6 +26,8 @@ export const DEFAULT_SETTINGS: Settings = {
   provider: "claude",
   antigravityTutorModel: null,
   antigravityQuickModel: null,
+  antigravityTutorThinking: "auto",
+  antigravityQuickThinking: "low",
   tutorModel: "claude-sonnet-5-5",
   tutorEffort: "auto",
   quickModel: "claude-haiku-5-5",
@@ -187,6 +190,8 @@ export class LatiApp {
       provider: raw.provider === "antigravity" && this.antigravity ? "antigravity" : "claude",
       antigravityTutorModel: typeof raw.antigravityTutorModel === "string" ? raw.antigravityTutorModel : null,
       antigravityQuickModel: typeof raw.antigravityQuickModel === "string" ? raw.antigravityQuickModel : null,
+      antigravityTutorThinking: ThoughtLevel.safeParse(raw.antigravityTutorThinking).data ?? DEFAULT_SETTINGS.antigravityTutorThinking,
+      antigravityQuickThinking: ThoughtLevel.safeParse(raw.antigravityQuickThinking).data ?? DEFAULT_SETTINGS.antigravityQuickThinking,
       tutorModel: raw.tutorModel,
       tutorEffort: raw.tutorEffort,
       quickModel: raw.quickModel,

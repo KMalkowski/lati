@@ -590,6 +590,10 @@ export type TutorModel = z.infer<typeof TutorModel>;
 export const Effort = z.enum(["auto", "low", "medium", "high", "xhigh", "max"]);
 export type Effort = z.infer<typeof Effort>;
 
+/** Antigravity's thinking level (agy's `thought_level`). "auto" leaves agy's default (High). */
+export const ThoughtLevel = z.enum(["auto", "low", "medium", "high", "xhigh"]);
+export type ThoughtLevel = z.infer<typeof ThoughtLevel>;
+
 /** How Lati reaches Claude: your Claude account login, a proxy (such as CLIProxyAPI), or account first then proxy. */
 export const ClaudeConnection = z.enum(["auto", "account", "proxy"]);
 export type ClaudeConnection = z.infer<typeof ClaudeConnection>;
@@ -600,6 +604,9 @@ export const Settings = z.object({
   /** Antigravity's models; null is agy's default. */
   antigravityTutorModel: z.string().nullable(),
   antigravityQuickModel: z.string().nullable(),
+  /** Antigravity's thinking levels, for the tutor and quick questions. */
+  antigravityTutorThinking: ThoughtLevel,
+  antigravityQuickThinking: ThoughtLevel,
   /** The tutor: drafting, measuring, teaching, practice and grading. */
   tutorModel: TutorModel,
   tutorEffort: Effort,
@@ -736,6 +743,8 @@ export const RpcInputs = {
     provider: ProviderId.optional(),
     antigravityTutorModel: z.string().max(200).nullable().optional(),
     antigravityQuickModel: z.string().max(200).nullable().optional(),
+    antigravityTutorThinking: ThoughtLevel.optional(),
+    antigravityQuickThinking: ThoughtLevel.optional(),
     tutorModel: TutorModel.optional(),
     tutorEffort: Effort.optional(),
     quickModel: TutorModel.optional(),

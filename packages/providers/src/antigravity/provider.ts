@@ -307,7 +307,7 @@ export class Antigravity {
     );
   }
 
-  /** Default (asking) mode, and the chosen model. */
+  /** Default (asking) mode, the chosen model, and its thinking level. */
   private prepare(session: AcpSession, input: TurnInput): Effect.Effect<void, ProviderFailure> {
     return Effect.gen({ self: this }, function* () {
       if (session.currentMode() !== "default") yield* session.setMode("default").pipe(Effect.mapError((e) => this.toFailure(e)));
@@ -316,6 +316,12 @@ export class Antigravity {
         const offered = selectValues(option).map((m) => m.value);
         if (offered.length > 0 && !offered.includes(input.model)) return yield* failure("validation_error", "That Gemini model isn't offered to your plan any more. Pick another in Settings.");
         if (option?.currentValue !== input.model) yield* session.setConfigOption("model", input.model).pipe(Effect.mapError((e) => this.toFailure(e)));
+      }
+      // After the model: the levels on offer depend on it (Carbon and Claude have no xhigh).
+      if (input.effort) {
+        const option = session.configOptions().find((o) => o.id === THOUGHT_LEVEL);
+        const level = thoughtLevel(input.effort, selectValues(option).map((l) => l.value));
+        if (level && option?.currentValue !== level) yield* session.setConfigOption(THOUGHT_LEVEL, level).pipe(Effect.mapError((e) => this.toFailure(e)));
       }
     });
   }
@@ -335,6 +341,17 @@ export class Antigravity {
   service(): ProviderService {
     return Provider.of({ id: "antigravity", detect: (env) => this.detect(env), runTurn: (input) => this.runTurn(input) });
   }
+}
+
+/** agy's thinking level option (checked on agy 1.5.17: low, medium, high, and xhigh on some models; default high). */
+const THOUGHT_LEVEL = "thought_level";
+const LEVELS = ["low", "medium", "high", "xhigh"];
+
+/** The level to ask agy for: the requested one, or the highest the model offers below it. Null when none fits. */
+export function thoughtLevel(effort: NonNullable<TurnInput["effort"]>, offered: string[]): string | null {
+  const wanted = LEVELS.indexOf(effort === "max" ? "xhigh" : effort);
+  for (let i = wanted; i >= 0; i--) if (offered.includes(LEVELS[i]!)) return LEVELS[i]!;
+  return null;
 }
 
 /** The no-web hook in the turn's folder when it's off the web; otherwise none left over. */

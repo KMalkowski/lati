@@ -36,6 +36,13 @@ function serve() {
       send({ id, method, params });
     });
   let mcp = null;
+  let model = "gemini-a";
+  let thought = "high";
+  const configOptions = () => [
+    { id: "model", name: "Model", type: "select", currentValue: model, options: [{ value: "gemini-a", name: "Gemini A" }, { value: "gemini-b", name: "Gemini B" }] },
+    // Like Gemini 4 Carbon, gemini-b offers no xhigh.
+    { id: "thought_level", name: "Thinking Level", type: "select", currentValue: thought, options: (model === "gemini-b" ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"]).map((value) => ({ value, name: value })) },
+  ];
   let sessionId = "sess-1";
   const update = (u) => send({ method: "session/update", params: { sessionId, update: u } });
   const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
@@ -158,16 +165,24 @@ function serve() {
             result: {
               ...(msg.method === "session/new" ? { sessionId } : {}),
               modes: { currentModeId: "auto", availableModes: [{ id: "default" }, { id: "auto" }] },
-              configOptions: [{ id: "model", name: "Model", type: "select", currentValue: "gemini-a", options: [{ value: "gemini-a", name: "Gemini A" }, { value: "gemini-b", name: "Gemini B" }] }],
+              configOptions: configOptions(),
             },
           });
           break;
         case "session/set_mode":
           send({ id: msg.id, result: {} });
           break;
-        case "session/set_config_option":
-          send({ id: msg.id, result: { configOptions: [] } });
+        case "session/set_config_option": {
+          const option = configOptions().find((o) => o.id === msg.params.configId);
+          if (!option?.options.some((o) => o.value === msg.params.value)) {
+            send({ id: msg.id, error: { code: -32602, message: `"${msg.params.value}" is not offered` } });
+            break;
+          }
+          if (msg.params.configId === "model") model = msg.params.value;
+          else thought = msg.params.value;
+          send({ id: msg.id, result: { configOptions: configOptions() } });
           break;
+        }
         case "session/prompt":
           void turn(msg.id);
           break;

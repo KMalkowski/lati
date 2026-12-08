@@ -1,4 +1,4 @@
-import type { ClaudeConnection, Effort, ImportResult, PromptView, ProviderId, ProviderStatus, ServerEvent, Settings, TutorModel } from "@lati/contracts";
+import type { ClaudeConnection, Effort, ImportResult, PromptView, ProviderId, ProviderStatus, ServerEvent, Settings, ThoughtLevel, TutorModel } from "@lati/contracts";
 import { CheckCircle2, CircleAlert, Download, FileJson, LogIn, RefreshCw, RotateCcw } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { cx } from "../lib/format.ts";
@@ -26,6 +26,14 @@ const EFFORTS: { id: Effort; label: string }[] = [
   { id: "max", label: "Max" },
 ];
 
+const THINKING: { id: ThoughtLevel; label: string }[] = [
+  { id: "auto", label: "Auto" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Extra" },
+];
+
 const refresh = (e: ServerEvent) => e.type === "providers.changed" || e.type === "graph.changed";
 
 export function SettingsPage() {
@@ -33,7 +41,7 @@ export function SettingsPage() {
   const claude = data?.providers.find((p) => p.id === "claude");
   const refreshProviders = useAction(() => rpc("providers.refresh", {}));
   const agy = data?.providers.find((p) => p.id === "antigravity");
-  const save = useAction((patch: Partial<Pick<Settings, "tutorModel" | "tutorEffort" | "quickModel" | "quickEffort" | "provider" | "antigravityTutorModel" | "antigravityQuickModel">>) => rpc("settings.save", patch));
+  const save = useAction((patch: Partial<Pick<Settings, "tutorModel" | "tutorEffort" | "quickModel" | "quickEffort" | "provider" | "antigravityTutorModel" | "antigravityQuickModel" | "antigravityTutorThinking" | "antigravityQuickThinking">>) => rpc("settings.save", patch));
   const saveAndReload = async (patch: Parameters<typeof save.run>[0]) => {
     await save.run(patch);
     reload();
@@ -104,7 +112,14 @@ export function SettingsPage() {
 
           <Section title="Tutor" description="Drafts goals, finds where you are, teaches, runs practice and grades. Higher reasoning thinks longer before each reply and uses your limits faster.">
             {data?.settings.provider === "antigravity" && agy && (
-              <GeminiPicker name="tutor" models={agy.models ?? []} model={data.settings.antigravityTutorModel} onModel={(antigravityTutorModel) => void saveAndReload({ antigravityTutorModel })} />
+              <GeminiPicker
+                name="tutor"
+                models={agy.models ?? []}
+                model={data.settings.antigravityTutorModel}
+                thinking={data.settings.antigravityTutorThinking}
+                onModel={(antigravityTutorModel) => void saveAndReload({ antigravityTutorModel })}
+                onThinking={(antigravityTutorThinking) => void saveAndReload({ antigravityTutorThinking })}
+              />
             )}
             {data && data.settings.provider === "claude" && (
               <ModelPicker
@@ -119,7 +134,14 @@ export function SettingsPage() {
 
           <Section title="Quick questions" description="Answers “Ask” on a card: a small, separate chat about that question. A fast model keeps it snappy; the tutor's lesson isn't touched.">
             {data?.settings.provider === "antigravity" && agy && (
-              <GeminiPicker name="quick" models={agy.models ?? []} model={data.settings.antigravityQuickModel} onModel={(antigravityQuickModel) => void saveAndReload({ antigravityQuickModel })} />
+              <GeminiPicker
+                name="quick"
+                models={agy.models ?? []}
+                model={data.settings.antigravityQuickModel}
+                thinking={data.settings.antigravityQuickThinking}
+                onModel={(antigravityQuickModel) => void saveAndReload({ antigravityQuickModel })}
+                onThinking={(antigravityQuickThinking) => void saveAndReload({ antigravityQuickThinking })}
+              />
             )}
             {data && data.settings.provider === "claude" && (
               <ModelPicker
@@ -352,7 +374,14 @@ function AntigravitySignIn({ status, onChanged }: { status: ProviderStatus; onCh
 }
 
 /** Antigravity's models, as the last sign-in check listed them; "Default" leaves it to agy. */
-function GeminiPicker(props: { name: string; models: { value: string; name: string }[]; model: string | null; onModel: (m: string | null) => void }) {
+function GeminiPicker(props: {
+  name: string;
+  models: { value: string; name: string }[];
+  model: string | null;
+  thinking: ThoughtLevel;
+  onModel: (m: string | null) => void;
+  onThinking: (t: ThoughtLevel) => void;
+}) {
   const options = [{ value: null as string | null, name: "Default", note: "Antigravity's default model" }, ...props.models.map((m) => ({ value: m.value as string | null, name: m.name, note: m.value }))];
   return (
     <div className="space-y-2">
@@ -374,6 +403,30 @@ function GeminiPicker(props: { name: string; models: { value: string; name: stri
         ))}
       </div>
       {props.models.length === 0 && <p className="text-[11.5px] text-ink-3">Sign in (or Check sign-in) to list the models your plan offers.</p>}
+      <div className="flex flex-wrap items-center gap-3 pt-1">
+        <span id={`${props.name}-thinking`} className="text-[12.5px] text-ink-2">
+          Thinking
+        </span>
+        <div role="radiogroup" aria-labelledby={`${props.name}-thinking`} className="flex overflow-hidden rounded-lg border border-line-strong">
+          {THINKING.map((t, i) => (
+            <button
+              key={t.id}
+              type="button"
+              role="radio"
+              aria-checked={props.thinking === t.id}
+              onClick={() => props.onThinking(t.id)}
+              className={cx(
+                "px-2.5 py-1 text-[12px] transition",
+                i > 0 && "border-l border-line",
+                props.thinking === t.id ? "bg-accent text-accent-ink" : "text-ink-2 hover:bg-raised hover:text-ink",
+              )}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <span className="text-[11.5px] text-ink-3">Auto is Antigravity's default (High). Models without Extra use High.</span>
+      </div>
     </div>
   );
 }

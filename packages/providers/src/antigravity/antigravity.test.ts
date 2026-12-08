@@ -10,7 +10,7 @@ import { meetsFloor } from "./installation.ts";
 import { classify } from "./outcome.ts";
 import { decide, latiTool } from "./policy.ts";
 import { agyEnv } from "./profile.ts";
-import { Antigravity } from "./provider.ts";
+import { Antigravity, thoughtLevel } from "./provider.ts";
 
 const FAKE = path.join(import.meta.dirname, "..", "..", "test", "fake-agy.mjs");
 chmodSync(FAKE, 0o755);
@@ -67,6 +67,25 @@ describe("Antigravity provider (fake agy)", () => {
     expect(log.some((l) => l.in === "session/set_mode" && (l.params as { modeId: string }).modeId === "default")).toBe(true);
     expect(log.some((l) => l.in === "session/set_config_option" && (l.params as { value: string }).value === "gemini-b")).toBe(true);
     expect(log.find((l) => l.in === "initialize")!.params).toMatchObject({ clientCapabilities: { fs: { readTextFile: true, writeTextFile: false }, terminal: false } });
+  });
+
+  it("sets the thinking level after the model, capped at what that model offers", async () => {
+    const sets = async (extra: Partial<TurnInput>) => {
+      const { cwd, agy, env, logged } = setup("plain");
+      const { exit } = await run(agy.runTurn(input(env, cwd, extra)));
+      expect(Exit.isSuccess(exit)).toBe(true);
+      return logged()
+        .filter((l) => l.in === "session/set_config_option")
+        .map((l) => l.params as { configId: string; value: string })
+        .map((p) => `${p.configId}=${p.value}`);
+    };
+    expect(await sets({ effort: "low" })).toEqual(["thought_level=low"]);
+    expect(await sets({ effort: "xhigh" })).toEqual(["thought_level=xhigh"]);
+    // gemini-b has no xhigh: High instead, which is agy's level already.
+    expect(await sets({ model: "gemini-b", effort: "xhigh" })).toEqual(["model=gemini-b"]);
+    // Already agy's level: nothing sent. No effort: agy's default.
+    expect(await sets({ effort: "high" })).toEqual([]);
+    expect(await sets({})).toEqual([]);
   });
 
   it("delivers the lesson text before a tool runs, and allows the tool once", async () => {
@@ -160,6 +179,13 @@ describe("Antigravity pieces", () => {
     { optionId: "aa", kind: "allow_always" },
     { optionId: "r", kind: "reject_once" },
   ];
+
+  it("thinking level", () => {
+    expect(thoughtLevel("medium", ["low", "medium", "high"])).toBe("medium");
+    expect(thoughtLevel("xhigh", ["low", "medium", "high"])).toBe("high");
+    expect(thoughtLevel("max", ["low", "medium", "high", "xhigh"])).toBe("xhigh");
+    expect(thoughtLevel("low", [])).toBeNull();
+  });
 
   it("permission answers", () => {
     const ask = (title: string, rawInput: unknown = {}, toolCallId = "c1") => decide({ toolCall: { toolCallId, title, rawInput }, options }, tools);

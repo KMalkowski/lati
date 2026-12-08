@@ -80,9 +80,12 @@ export function effortOf(effort: Effort): { effort?: Exclude<Effort, "auto"> } {
   return effort === "auto" ? {} : { effort };
 }
 
-/** The model (and effort) a turn runs with, for the chosen provider. Antigravity takes no effort: agy's default. */
+/** The model (and effort) a turn runs with, for the chosen provider. Antigravity's effort is its thinking level. */
 export function turnModel(settings: Settings, role: "tutor" | "quick"): { model: string | null; effort?: Exclude<Effort, "auto"> } {
-  if (settings.provider === "antigravity") return { model: role === "tutor" ? settings.antigravityTutorModel : settings.antigravityQuickModel };
+  if (settings.provider === "antigravity") {
+    const thinking = role === "tutor" ? settings.antigravityTutorThinking : settings.antigravityQuickThinking;
+    return { model: role === "tutor" ? settings.antigravityTutorModel : settings.antigravityQuickModel, ...(thinking === "auto" ? {} : { effort: thinking }) };
+  }
   return role === "tutor" ? { model: settings.tutorModel, ...effortOf(settings.tutorEffort) } : { model: settings.quickModel, ...effortOf(settings.quickEffort) };
 }
 
@@ -103,6 +106,15 @@ export const FINISHING = "Finishing up";
 
 /** No provider events for this long interrupts the turn (spec: stall watchdog). */
 export const STALL_MS = 3 * 60 * 1000;
+/**
+ * Antigravity's quiet allowance: agy sends Gemini's thinking only as occasional summaries, so a long think (High
+ * thinking on a hard question) is silent for minutes (chat 01M9BPC452G6FVZ7V4GWTQ1CW6: over 3).
+ */
+export const SLOW_STALL_MS = 15 * 60 * 1000;
+/** Antigravity's wall-clock limit for one turn, with room for several long thinks. */
+export const SLOW_TURN_LIMIT_MS = 60 * 60 * 1000;
+/** Antigravity's limit for one quick question. */
+const SLOW_ASIDE_LIMIT = "15 minutes";
 /** A turn that keeps retrying longer than this is stopped (T3's PROVIDER_RETRY_BUDGET_MS). */
 export const RETRY_BUDGET_MS = 10 * 60 * 1000;
 /** Hard wall-clock limit for one provider turn. */
@@ -183,9 +195,17 @@ export interface Timing {
   stallMs: number;
   retryBudgetMs: number;
   turnLimitMs: number;
+  /** The same two for Antigravity. */
+  slowStallMs: number;
+  slowTurnLimitMs: number;
   tickMs: number;
 }
-const TIMING: Timing = { stallMs: STALL_MS, retryBudgetMs: RETRY_BUDGET_MS, turnLimitMs: TURN_LIMIT_MS, tickMs: 5_000 };
+const TIMING: Timing = { stallMs: STALL_MS, retryBudgetMs: RETRY_BUDGET_MS, turnLimitMs: TURN_LIMIT_MS, slowStallMs: SLOW_STALL_MS, slowTurnLimitMs: SLOW_TURN_LIMIT_MS, tickMs: 5_000 };
+
+const minutes = (ms: number) => {
+  const n = Math.round(ms / 60_000);
+  return n === 1 ? "1 minute" : `${n} minutes`;
+};
 
 interface JobCtx {
   jobId: string;
@@ -1092,7 +1112,7 @@ export class Engine {
         );
     });
     const program = Effect.scoped(work).pipe(
-      Effect.timeoutOrElse({ duration: ASIDE_LIMIT, orElse: () => Effect.fail(new ProviderFailure({ failure: "stalled", message: "The helper took too long to answer. Ask again." })) }),
+      Effect.timeoutOrElse({ duration: settings.provider === "antigravity" ? SLOW_ASIDE_LIMIT : ASIDE_LIMIT, orElse: () => Effect.fail(new ProviderFailure({ failure: "stalled", message: "The helper took too long to answer. Ask again." })) }),
       Effect.exit,
       Effect.flatMap((exit) =>
         Effect.sync(() => {
@@ -1822,7 +1842,9 @@ export class Engine {
    */
   private turn(ctx: JobCtx, systemPrompt: string, prompt: string): Effect.Effect<void, ProviderFailure> {
     const chatId = ctx.chat.id;
-    const timing = { ...TIMING, ...this.deps.timing };
+    const all = { ...TIMING, ...this.deps.timing };
+    const slow = this.deps.settings().provider === "antigravity";
+    const timing = { ...all, stallMs: slow ? all.slowStallMs : all.stallMs, turnLimitMs: slow ? all.slowTurnLimitMs : all.turnLimitMs };
     const live: TurnState = { streaming: "", unsent: false, lastEventAt: Date.now(), retryingSince: null };
     // Where this turn's text starts, so a provider error's text can be taken back.
     const partsBefore = ctx.parts.length;
@@ -1881,7 +1903,7 @@ export class Engine {
       while (true) {
         yield* Effect.sleep(timing.tickMs);
         if (Date.now() - live.lastEventAt > timing.stallMs) {
-          return yield* new ProviderFailure({ failure: "stalled", message: "The tutor stopped responding for 3 minutes. Retry, or check the provider in Settings." });
+          return yield* new ProviderFailure({ failure: "stalled", message: `The tutor stopped responding for ${minutes(timing.stallMs)}. Retry, or check the provider in Settings.` });
         }
         if (live.retryingSince !== null && Date.now() - live.retryingSince > timing.retryBudgetMs) {
           return yield* new ProviderFailure({ failure: "provider_error", message: "The provider kept retrying for 10 minutes, so this step was stopped. Retry later." });
@@ -1891,7 +1913,7 @@ export class Engine {
     return Effect.raceFirst(Effect.scoped(work), watchdog).pipe(
       Effect.timeoutOrElse({
         duration: timing.turnLimitMs,
-        orElse: () => Effect.fail(new ProviderFailure({ failure: "stalled", message: "This step ran for 20 minutes without finishing, so it was stopped. Retry it." })),
+        orElse: () => Effect.fail(new ProviderFailure({ failure: "stalled", message: `This step ran for ${minutes(timing.turnLimitMs)} without finishing, so it was stopped. Retry it.` })),
       }),
       // However the turn ended: text still streaming is kept (held, or shown), unless the learner moved on, or the
       // provider says it was its own error text (then what this turn showed goes).

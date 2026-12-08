@@ -3874,7 +3874,7 @@ describe("the runner on Effect", () => {
     });
     limit.app.engine.send(two, "Go on.");
     await idle(limit.app, two);
-    expect(outcome(limit.app, two).notice).toMatchObject({ text: expect.stringContaining("20 minutes") });
+    expect(outcome(limit.app, two).notice).toMatchObject({ text: expect.stringContaining("without finishing") });
     expect(outcome(limit.app, two).status.status).toBe("failed");
   });
 
@@ -5089,10 +5089,11 @@ describe("provider-neutral turns (Antigravity)", () => {
   });
 
   it("sends Claude's model and effort, and no model or effort for Antigravity", () => {
-    const base = { tutorModel: "claude-opus-5-5", tutorEffort: "high", quickModel: "claude-haiku-5-5", quickEffort: "auto", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false } as const;
+    const base = { tutorModel: "claude-opus-5-5", tutorEffort: "high", quickModel: "claude-haiku-5-5", quickEffort: "auto", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false, antigravityTutorThinking: "auto", antigravityQuickThinking: "low" } as const;
     expect(turnModel({ ...base, provider: "claude", antigravityTutorModel: "g", antigravityQuickModel: null }, "tutor")).toEqual({ model: "claude-opus-5-5", effort: "high" });
     expect(turnModel({ ...base, provider: "claude", antigravityTutorModel: "g", antigravityQuickModel: null }, "quick")).toEqual({ model: "claude-haiku-5-5" });
     expect(turnModel({ ...base, provider: "antigravity", antigravityTutorModel: "g", antigravityQuickModel: null }, "tutor")).toEqual({ model: "g" });
-    expect(turnModel({ ...base, provider: "antigravity", antigravityTutorModel: "g", antigravityQuickModel: null }, "quick")).toEqual({ model: null });
+    expect(turnModel({ ...base, provider: "antigravity", antigravityTutorModel: "g", antigravityQuickModel: null }, "quick")).toEqual({ model: null, effort: "low" });
+    expect(turnModel({ ...base, provider: "antigravity", antigravityTutorModel: null, antigravityQuickModel: null, antigravityTutorThinking: "medium" }, "tutor")).toEqual({ model: null, effort: "medium" });
   });
 });

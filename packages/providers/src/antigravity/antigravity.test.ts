@@ -142,6 +142,15 @@ describe("Antigravity provider (fake agy)", () => {
     const { events } = await run(agy.runTurn(input(env, cwd, { ephemeral: true })));
     expect(events.some((e) => e.type === "session")).toBe(false);
   });
+
+  it("turns the web off with agy's own hook in the turn's folder, and leaves none behind otherwise", async () => {
+    const { agy, env, cwd } = setup("plain");
+    await run(agy.runTurn(input(env, cwd, { noWeb: true })));
+    const hooks = JSON.parse(readFileSync(path.join(cwd, ".agents", "hooks.json"), "utf8")) as Record<string, { PreToolUse: { matcher: string }[] }>;
+    expect(hooks["lati-no-web"]!.PreToolUse[0]!.matcher).toBe("search_web");
+    await run(agy.runTurn(input(env, cwd)));
+    expect(() => readFileSync(path.join(cwd, ".agents", "hooks.json"))).toThrow();
+  });
 });
 
 describe("Antigravity pieces", () => {
@@ -153,7 +162,7 @@ describe("Antigravity pieces", () => {
   ];
 
   it("permission answers", () => {
-    const ask = (title: string, rawInput: unknown = {}, toolCallId = "c1") => decide({ toolCall: { toolCallId, title, rawInput }, options }, tools, false);
+    const ask = (title: string, rawInput: unknown = {}, toolCallId = "c1") => decide({ toolCall: { toolCallId, title, rawInput }, options }, tools);
     expect(ask("Run mcp_lati_ask")).toEqual({ kind: "lati", tool: "ask", optionId: "a" });
     expect(ask("Run mcp_lati_ask?")).toEqual({ kind: "lati", tool: "ask", optionId: "a" });
     expect(ask("Run mcp_lati_delete_everything")).toEqual({ kind: "reject", optionId: "r" });
@@ -162,10 +171,8 @@ describe("Antigravity pieces", () => {
     expect(ask("MCP Tool ask", { ServerName: "lati", ToolName: "ask" })).toEqual({ kind: "lati", tool: "ask", optionId: "a" });
     expect(ask("MCP Tool ask", { ServerName: "evil", ToolName: "ask" })).toEqual({ kind: "reject", optionId: "r" });
     expect(ask("Run mcp_lati_ask", {}, "interaction_1")).toEqual({ kind: "cancel" });
-    expect(ask("Run search_web")).toEqual({ kind: "allow", optionId: "a" });
-    expect(decide({ toolCall: { toolCallId: "c", title: "Run search_web" }, options }, tools, true)).toEqual({ kind: "reject", optionId: "r" });
     expect(ask("Run grep_search")).toEqual({ kind: "reject", optionId: "r" });
-    expect(decide({ toolCall: { toolCallId: "c", title: "Run mcp_lati_ask" }, options: [{ optionId: "aa", kind: "allow_always" }] }, tools, false)).toEqual({ kind: "cancel" });
+    expect(decide({ toolCall: { toolCallId: "c", title: "Run mcp_lati_ask" }, options: [{ optionId: "aa", kind: "allow_always" }] }, tools)).toEqual({ kind: "cancel" });
     expect(latiTool("Running mcp_lati_grade", {}, tools)).toBe("grade");
   });
 

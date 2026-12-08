@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { FailureClass, ProviderStatus } from "@lati/contracts";
@@ -10,7 +10,7 @@ import { bridgeServer, serveMcpEndpoint } from "../mcp-endpoint.ts";
 import { Provider, type ProviderEvent, ProviderFailure, type ProviderService, type TurnInput } from "../types.ts";
 import { INSTALL_MESSAGE, meetsFloor, resolveAgy, UPDATE_MESSAGE, type AgyInstall } from "./installation.ts";
 import { outcome, baseline } from "./outcome.ts";
-import { decide, latiTool, appendsSystemPrompt, SERVER, sessionMeta } from "./policy.ts";
+import { decide, latiTool, appendsSystemPrompt, isWebSearch, NO_WEB_HOOKS, SERVER, sessionMeta } from "./policy.ts";
 import { acpArgs, agyEnv, isSignInLine, isSignInRequired, prepareProfile, profileDir, readState, removeSessionFiles, updateState } from "./profile.ts";
 
 /**
@@ -212,6 +212,8 @@ export class Antigravity {
         }
 
         const cwd = input.ephemeral ? yield* tempDir : input.cwd;
+        // Web search runs without asking, so a turn without the web gets agy's own hook against it, in its folder.
+        yield* Effect.promise(() => webHooks(cwd, input.noWeb === true));
         const tools = new Set(input.tools.map((t) => t.name));
         const grants = new Grants();
         const endpoint = input.tools.length > 0 ? yield* serveMcpEndpoint({ tools: input.tools, beforeCall: (name) => grants.take(name, GRANT_WAIT_MS).then(() => null) }) : null;
@@ -263,7 +265,7 @@ export class Antigravity {
               thinking = true;
               return Stream.make({ type: "activity", label: "Thinking" });
             case "permission": {
-              const decision = decide(event.request, tools, input.noWeb === true);
+              const decision = decide(event.request, tools);
               const cancel = () => event.reply({ outcome: "cancelled" });
               if (decision.kind === "lati") {
                 open.add(cancel);
@@ -281,7 +283,7 @@ export class Antigravity {
             case "tool": {
               if (!event.isNew) return Stream.make(event.status === "completed" || event.status === "failed" ? { type: "activity", label: "Thinking" } : { type: "heartbeat" });
               const tool = latiTool(event.title, event.rawInput, tools);
-              const name = tool ?? event.title.replace(/^(?:Run|Running)\s+/, "").replace(/\?$/, "");
+              const name = tool ?? (isWebSearch(event.kind, event.title) ? "search_web" : event.title.replace(/^(?:Run|Running)\s+/, "").replace(/\?$/, ""));
               const out: ProviderEvent[] = tool ? barrier(tool, event.id) : flush();
               out.push({ type: "tool-call", name }, { type: "activity", label: activityFor(name) });
               return Stream.fromIterable(out);
@@ -333,6 +335,18 @@ export class Antigravity {
   service(): ProviderService {
     return Provider.of({ id: "antigravity", detect: (env) => this.detect(env), runTurn: (input) => this.runTurn(input) });
   }
+}
+
+/** The no-web hook in the turn's folder when it's off the web; otherwise none left over. */
+async function webHooks(cwd: string, noWeb: boolean): Promise<void> {
+  const dir = path.join(cwd, ".agents");
+  const file = path.join(dir, "hooks.json");
+  if (!noWeb) {
+    await rm(file, { force: true }).catch(() => {});
+    return;
+  }
+  await mkdir(dir, { recursive: true });
+  await writeFile(file, NO_WEB_HOOKS);
 }
 
 /** A temp folder for the caller's scope. */

@@ -9,7 +9,12 @@ What the build changed from this text, after a probe of agy 1.5.14 (mac14) and a
 - **Version floor 1.5.8**, and T3 Code's managed copy (`~/.t3/tools/antigravity-acp/…/antigravity`) is found after `LATI_AGY_PATH` and `agy` on PATH.
 - **agy 1.5.17 ignores `SSH_CONNECTION`** and signs in through the Keychain entry every profile shares (its log: "authenticated via keyring"). So Lati uses the Mac's Antigravity login when there is one, and **never sends ACP `logout`**; there's no Sign out button. 1.5.14 still honours `SSH_CONNECTION` and uses the pasted-code sign-in.
 - **The system-prompt question (§4.6)** is settled conservatively: a session resumes only with the prompt hash it was opened with (kept in `state.json`), otherwise it's `sessionLost` and the engine recaps. No database column.
-- **Web tools** are allowed by a guess at agy's titles (`search_web`, `read_url_content`, …); anything else is refused.
+- **Tools, checked on real agy 1.5.17** (its hook input names them):
+  - `read_file` arrives as `fs/read_text_file`, and Lati refuses it.
+  - `write_file`, `edit_file` and `run_command` ask permission, and Lati refuses them.
+  - `search_web` runs **without asking**. Its updates have kind `search` and the title `"<query>" on Web`.
+  - There's no directory listing, text search or page reading, so the ship gate passes.
+  - For turns without the web (Ask), Lati turns search off with agy's supported `PreToolUse` hook: `{"decision":"deny"}`, matcher `search_web`, in `<cwd>/.agents/hooks.json` for that turn only. Verified with and without the hook.
 
 Rev 4 changes:
 - **Permission requests travel inside the prompt stream's own queue,** in order with the text, so the barrier can't overtake text still queued. This matches T3 Code's `drainEvents`, which puts its `EventStreamBarrier` on the same `eventQueue` under the notification semaphore. effect-acp handles notifications in the reader but sends requests through a separate `serverQueue`.

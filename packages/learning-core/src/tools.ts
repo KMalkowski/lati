@@ -142,6 +142,11 @@ export const ToolInputs = {
     claimId: z.string().min(1).describe("The claim the learner is stuck on."),
     ...claimText,
   },
+  change_plan: {
+    drop: z.array(z.string().min(1)).max(MAX_MILESTONES).optional().describe("Keys of milestones to take off the plan."),
+    start: z.string().min(1).optional().describe("Key of the milestone to go to now, when they name one (even if it comes after others). Omit it and, if the current milestone is dropped, Lati starts the next one."),
+    add: z.string().trim().min(3).max(500).optional().describe("What to add to the plan (or a dropped milestone to bring back), in the learner's words. Lati adds it in its own step."),
+  },
 } satisfies Record<string, z.ZodRawShape>;
 
 export type ToolName = keyof typeof ToolInputs;
@@ -157,15 +162,18 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   grade: "Grade the learner's answer on a card. Lati records the evidence and replies with what to do next.",
   propose_premise:
     "Propose a missing premise under a claim the learner is still stuck on after repairs. Lati teaches it next, then returns to the claim.",
+  change_plan:
+    "Change the learner's path because they asked: drop milestones, go to another one now, or add something. Lati applies it when your turn ends, closes the open question of a milestone they leave, and starts the next one.",
 };
 
+/** `change_plan` is offered only on a started goal with milestones, and in measure and teach only when the learner wrote something. */
 export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
   scope: ["search_claims", "set_outline"],
   draft: ["search_claims", "get_claim", "add_draft_tree", "ask"],
-  measure: ["search_claims", "get_claim", "ask", "grade"],
-  teach: ["get_claim", "ask", "grade", "propose_premise"],
+  measure: ["search_claims", "get_claim", "ask", "grade", "change_plan"],
+  teach: ["get_claim", "ask", "grade", "propose_premise", "change_plan"],
   practice: ["get_claim", "ask", "grade"],
-  chat: ["search_claims", "get_claim"],
+  chat: ["search_claims", "get_claim", "change_plan"],
 };
 
 /** Which card kinds a job may create. */

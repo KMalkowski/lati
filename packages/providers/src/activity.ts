@@ -21,6 +21,8 @@ export function activityFor(toolName: string): string {
       return "Grading";
     case "propose_premise":
       return "Finding the missing piece";
+    case "change_plan":
+      return "Updating your plan";
     default:
       return "Working";
   }

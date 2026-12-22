@@ -76,7 +76,7 @@ packages/learning-core  Pure learning rules: known/plan/frontier, measure walk, 
 packages/providers      Provider interface + the Claude Code adapter (Claude Agent SDK)
 ```
 
-**Code steers, the agent fills in.** The engine holds each goal's stage (Draft → Measure → Plan → Teach → Done, with Practice as its own session) and gives the tutor one job at a time. The tutor writes only through Lati's MCP tools: `search_claims`, `get_claim`, `add_draft_tree`, `ask`, `grade` and `propose_premise`. Every call is schema-checked. A job's graph writes stay pending until it finishes, then commit in one transaction. If the job fails or is cancelled, they are discarded.
+**Code steers, the agent fills in.** The engine holds each goal's stage (Draft → Measure → Plan → Teach → Done, with Practice as its own session) and gives the tutor one job at a time. The tutor writes only through Lati's MCP tools: `search_claims`, `get_claim`, `add_draft_tree`, `ask`, `grade`, `propose_premise` and `change_plan` (when the learner asks, in chat or in a card, to drop, switch or add milestones: it applies at once, and the request is never graded as an answer). Every call is schema-checked. A job's graph writes stay pending until it finishes, then commit in one transaction. If the job fails or is cancelled, they are discarded.
 
 **Claude Code integration.** This follows T3 Code's approach: the Agent SDK drives the user's installed `claude` binary.
 - Lati's prompt replaces the system prompt.

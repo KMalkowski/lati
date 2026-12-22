@@ -33,6 +33,7 @@ import {
   ToolInputs,
   asideJob,
   chatJob,
+  formatPath,
   choiceKey,
   HELPER_PROMPT,
   bracket,
@@ -140,6 +141,16 @@ export type JobInput =
 
 type OutlineInput = ToolInput<"set_outline">;
 
+/** A change to the path the learner asked for, worked out against the goal as it stands. */
+interface PathChange {
+  milestones: GoalOutline["milestones"];
+  dropped: { claimId: string; name: string }[];
+  /** The learner leaves the current milestone (dropped, or another was asked for). */
+  leaves: boolean;
+  /** The milestone that starts now. */
+  next: { claimId: string; name: string } | null;
+}
+
 /** A Teach step: a written probe (and why) or the predict → explain → check cycle. */
 type TeachStep = { kind: "probe" | "teach"; claimId: string; reason?: "ladder" | "measured" | "easy"; source?: string };
 
@@ -235,6 +246,10 @@ interface JobCtx {
   parts: MessagePart[];
   /** Outline: what this turn wrote (saved, and shown as a card, when the job commits). */
   pendingOutline: OutlineInput | null;
+  /** The path change the learner asked for (applied when the job commits), and whether it leaves the current milestone. */
+  planChange: { input: ToolInput<"change_plan">; leaves: boolean } | null;
+  /** Steps to queue once the job has committed. */
+  nextInputs: JobInput[];
   /** An outline turn started by the goal itself (the learner has said nothing more): its outline must ask its question. */
   fromStart: boolean;
   /** Teach: the milestone ran out of attempts (or a borrowed idea couldn't be held): it's stuck when the job commits. */
@@ -1487,6 +1502,8 @@ export class Engine {
       messageId: null,
       parts: [],
       pendingOutline: null,
+      planChange: null,
+      nextInputs: [],
       fromStart: input.type === "start",
       stuck: false,
       stuckBy: null,
@@ -1671,7 +1688,10 @@ export class Engine {
       // Saved: what follows (the next step queued) can't undo it. A step kept on Stop queues nothing (say its card was
       // set aside meanwhile): the learner stopped, and Continue is there for them.
       if (this.repo.jobStatus(jobId) === "done" && ctx.askedCard) this.repo.insertJobEvent(chatId, jobId, "card_answerable");
-      if (this.repo.jobStatus(jobId) === "done" && ctx.continueAfter && stopped !== "stopped") this.enqueue(chatId, { type: "continue" });
+      if (this.repo.jobStatus(jobId) === "done" && stopped !== "stopped") {
+        for (const input of ctx.nextInputs) this.enqueue(chatId, input);
+        if (ctx.continueAfter) this.enqueue(chatId, { type: "continue" });
+      }
     }
     this.deps.emit({ type: "graph.changed" });
     this.deps.emit({ type: "chats.changed" });
@@ -1798,6 +1818,8 @@ export class Engine {
   }
 
   private missingTools(ctx: JobCtx): string[] {
+    // They asked to leave this milestone: nothing more is owed on it, not even a grade.
+    if (ctx.planChange?.leaves) return [];
     const missing: string[] = [];
     const answeredNeedsGrade = ctx.answered && ctx.answered.kind !== "predict" && ctx.kind !== "practice";
     if (answeredNeedsGrade && !ctx.called.has("grade")) missing.push("grade");
@@ -2400,7 +2422,7 @@ export class Engine {
         const skippedLast = input.type === "next" && input.after !== "known";
         const knownCard = input.type === "next" && input.after === "known" && input.fromCard ? this.repo.findCard(chat.id, input.fromCard)?.card : null;
         const knownLast = knownCard ? lines.get(knownCard.claimIds[0]!)?.name : undefined;
-        return measureJob({ goal: this.goalBrief(goal!), claims: [...lines.values()], answered, skippedLast, knownLast, next: answered ? "" : this.measureNext(goal!.id, null, lines) });
+        return measureJob({ goal: this.goalBrief(goal!), claims: [...lines.values()], answered, path: this.pathFor(ctx), skippedLast, knownLast, next: answered ? "" : this.measureNext(goal!.id, null, lines) });
       }
       case "teach": {
         const { lines } = this.goalState(goal!.id, null);
@@ -2421,7 +2443,7 @@ export class Engine {
           if (name) note = `They marked ${name} as already known; go on.`;
         }
         if (ctx.stepReason === "easy" && !answered) note = [note, "They marked the last one too easy, so this idea tests out first."].filter(Boolean).join(" ");
-        return teachJob({ goal: this.goalBrief(goal!), current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone });
+        return teachJob({ goal: this.goalBrief(goal!), current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone, path: this.pathFor(ctx) });
       }
       case "practice": {
         const pools = this.practicePools(chat.id);
@@ -2434,7 +2456,7 @@ export class Engine {
       case "chat": {
         const open = this.openCard(chat.id);
         const stage = chat.kind === "goal" ? (goal?.stage ?? "draft") : chat.kind;
-        return chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open ? this.openCardInfo(chat, open) : null });
+        return chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open ? this.openCardInfo(chat, open) : null, path: this.pathFor(ctx) });
       }
     }
   }
@@ -2442,7 +2464,8 @@ export class Engine {
   // ─── Tools ─────────────────────────────────────────────────────────────
 
   private toolsFor(ctx: JobCtx): TurnTool[] {
-    return TOOLS_BY_JOB[ctx.kind].map((name) => ({
+    const canChangePlan = this.pathFor(ctx) !== null;
+    return TOOLS_BY_JOB[ctx.kind].filter((name) => name !== "change_plan" || canChangePlan).map((name) => ({
       name,
       description: TOOL_DESCRIPTIONS[name],
       shape: ToolInputs[name],
@@ -2465,7 +2488,12 @@ export class Engine {
   }
 
   private handleTool(ctx: JobCtx, name: ToolName, input: unknown): string {
+    if (ctx.planChange?.leaves && (name === "ask" || name === "grade" || name === "propose_premise")) {
+      throw new ToolError("The plan just changed and this milestone is left behind: say what changed in a sentence and end your turn.");
+    }
     switch (name) {
+      case "change_plan":
+        return this.toolChangePlan(ctx, input as ToolInput<"change_plan">);
       case "search_claims":
         return this.toolSearch(ctx, input as ToolInput<"search_claims">);
       case "get_claim":
@@ -3077,6 +3105,98 @@ export class Engine {
     return `Added. Teach it now, ${this.lessonTurn(ctx) ? "then end your turn: Lati asks you for its check next. After that, Lati returns to the original claim" : "then Lati returns to the original claim"}:\n${formatClaims([{ id: claim.id, name: claim.name, statement: claim.statement, status: "unknown" }])}`;
   }
 
+  // ─── The learner changes the path ──────────────────────────────────────
+
+  /**
+   * The milestones as the tutor sees them, when the learner's words may ask to change them: a message, or something
+   * written in a card, on a started goal that isn't closed. Null otherwise (and then `change_plan` isn't offered).
+   */
+  private pathFor(ctx: JobCtx): string | null {
+    const goal = ctx.goalId ? this.repo.goal(ctx.goalId) : null;
+    if (!goal || !isTreeGoal(goal) || goal.stage === "done") return null;
+    const wrote = ctx.answered?.answer && !ctx.answered.answer.dontKnow && (ctx.answered.answer.text.trim() || ctx.answered.answer.reasoning.trim());
+    if (ctx.kind !== "chat" && !((ctx.kind === "measure" || ctx.kind === "teach") && wrote)) return null;
+    return formatPath(goal.outline!, goal.currentMilestoneId, this.treeState(goal).reached);
+  }
+
+  private toolChangePlan(ctx: JobCtx, input: ToolInput<"change_plan">): string {
+    if (ctx.planChange) throw new ToolError("You already changed the plan this turn.");
+    if (ctx.askedCard || ctx.cardUpdates.size > 0) throw new ToolError("This step already graded or asked something: change the plan before that, not after.");
+    const change = this.pathChange(this.repo.goal(ctx.goalId!)!, input);
+    ctx.planChange = { input, leaves: change.leaves };
+    const said = [
+      change.dropped.length > 0 ? `Dropped: ${change.dropped.map((m) => m.name).join(", ")}.` : "",
+      input.add ? "What they want added is worked in next, in its own step." : "",
+      change.next ? `${change.next.name} starts as soon as your turn ends.` : change.leaves ? "Nothing else is ready to start: they pick what's next in the plan." : "",
+    ].filter(Boolean);
+    return `${said.join(" ")} Tell them in a sentence or two what changed${change.leaves ? ", then end your turn. Don't teach or ask anything" : ""}.`;
+  }
+
+  /** Works a change out against the goal as it stands, or says why it can't be made. */
+  private pathChange(goal: Goal, input: ToolInput<"change_plan">): PathChange {
+    const drop = new Set(input.drop ?? []);
+    if (drop.size === 0 && !input.start && !input.add) throw new ToolError("Say what to change: drop, start or add.");
+    const { kept, reached } = this.treeState(goal);
+    const byKey = new Map(kept.map((m) => [m.key, m]));
+    const nameOf = (key: string) => goal.outline!.milestones.find((m) => m.key === key)!.name;
+    const unknown = [...drop, ...(input.start ? [input.start] : [])].filter((k) => !byKey.has(k));
+    if (unknown.length > 0) throw new ToolError(`Not on the plan: ${unknown.join(", ")}. Its milestones: ${kept.map((m) => m.key).join(", ")}. (Use add to bring a dropped one back.)`);
+    if ((drop.size > 0 || input.start) && goal.currentMilestoneId && goal.currentMilestoneId === goal.capstoneClaimId) {
+      throw new ToolError("The final task is under way: they can finish it, or wrap the goal up from the plan. Tell them so.");
+    }
+    for (const key of drop) if (reached.has(key)) throw new ToolError(`${nameOf(key)} is already reached, so it's behind them: leave it.`);
+    if (kept.length > 0 && drop.size === kept.length && !input.add) throw new ToolError("That would drop every milestone. Ask them, in one sentence, what they want to learn instead.");
+    if (input.start) {
+      const m = byKey.get(input.start)!;
+      if (drop.has(input.start)) throw new ToolError("A milestone can't be both dropped and started.");
+      if (reached.has(input.start)) throw new ToolError(`${nameOf(input.start)} is already reached.`);
+      if (m.row.stuck) throw new ToolError(`${nameOf(input.start)} is stuck: they can try it again, or drop it, from the plan. Tell them so.`);
+      if (m.claimId === goal.currentMilestoneId) throw new ToolError(`They're already learning ${nameOf(input.start)}.`);
+    }
+    const milestones = goal.outline!.milestones.map((m) => {
+      if (drop.has(m.key)) return { ...m, dropped: true };
+      // What came after a dropped one stops waiting on it; one they asked for by name waits on nothing.
+      return { ...m, after: m.after.filter((k) => !drop.has(k) && (m.key !== input.start || reached.has(k))) };
+    });
+    const dropped = kept.filter((m) => drop.has(m.key)).map((m) => ({ claimId: m.claimId, name: nameOf(m.key) }));
+    const leaves = !!input.start || dropped.some((m) => m.claimId === goal.currentMilestoneId);
+    let next: PathChange["next"] = null;
+    if (leaves) {
+      const { kept: left, ready } = this.treeState({ ...goal, outline: { ...goal.outline!, milestones } });
+      const m = input.start ? byKey.get(input.start) : left.find((x) => ready.has(x.key) && !x.row.stuck);
+      if (m) next = { claimId: m.claimId, name: nameOf(m.key) };
+    }
+    return { milestones, dropped, leaves, next };
+  }
+
+  /** Inside the job's commit: the path changes, the question of a milestone they left closes, and the next one starts. */
+  private commitPlanChange(ctx: JobCtx, goal: Goal): void {
+    const { input } = ctx.planChange!;
+    const change = this.pathChange(goal, input);
+    // Their words join the goal's brief, so the milestones still to come follow them too.
+    const said = (ctx.answered ? [ctx.answered.answer!.text, ctx.answered.answer!.reasoning].filter((t) => t.trim()).join(" ") : this.repo
+          .messagesForJob(ctx.chat.id, ctx.jobId)
+          .filter((m) => m.role === "user")
+          .flatMap((m) => m.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])))
+          .join(" ")).trim();
+    const brief = said ? `${this.goalBrief(goal)}\nLater, changing the plan, they said: ${said.length > 300 ? `${said.slice(0, 299)}…` : said}` : this.goalBrief(goal);
+    this.repo.updateGoal(goal.id, { outline: { ...goal.outline!, milestones: change.milestones, brief } });
+    for (const m of change.dropped) {
+      this.repo.logGoalChange(goal.id, m.claimId, "parked", null);
+      this.repo.setMilestone(goal.id, m.claimId, { checkPending: false });
+    }
+    if (change.leaves) {
+      const open = this.repo.openCard(ctx.chat.id);
+      if (open) this.repo.removeCard(ctx.chat.id, open.id);
+      this.repo.retireFailedJobs(ctx.chat.id);
+      if (change.dropped.some((m) => m.claimId === goal.currentMilestoneId)) this.repo.updateGoal(goal.id, { currentMilestoneId: null, currentClaimId: null, checkDue: null });
+    }
+    const text = [change.dropped.length > 0 ? `Dropped from the plan: ${change.dropped.map((m) => m.name).join(", ")}.` : "", change.next ? `Next: ${change.next.name}.` : ""].filter(Boolean).join(" ");
+    if (text) this.repo.insertMessage(ctx.chat.id, "system", [{ type: "notice", tone: "info", text, action: "show-plan" }]);
+    if (input.add) ctx.nextInputs.push({ type: "outline", text: input.add });
+    if (change.next) ctx.nextInputs.push(this.setMilestoneCurrent(goal.id, change.next.claimId));
+  }
+
   // ─── Tree goals: the outline, milestones one at a time, the final task ──
 
   private milestoneRow(goalId: string, claimId: string): GoalClaimRow | null {
@@ -3278,6 +3398,11 @@ export class Engine {
 
   /** Make a milestone the current one and queue its step: its branch first (once), then wherever it left off. */
   private beginMilestone(goalId: string, claimId: string): void {
+    this.enqueue(this.repo.goal(goalId)!.chatId, this.setMilestoneCurrent(goalId, claimId));
+  }
+
+  /** Make a milestone the current one; returns its first step, for the caller to queue. */
+  private setMilestoneCurrent(goalId: string, claimId: string): JobInput {
     const goal = this.repo.goal(goalId)!;
     const row = this.milestoneRow(goalId, claimId)!;
     const now = nowIso();
@@ -3288,7 +3413,7 @@ export class Engine {
     if (!row.measureFrom) this.repo.setMilestone(goalId, claimId, { measureFrom: now });
     if (!row.attemptFrom) this.repo.setMilestone(goalId, claimId, { attemptFrom: now });
     this.repo.updateGoal(goalId, { currentMilestoneId: claimId, currentClaimId: null, checkDue: row.checkPending || (goal.checkDue === claimId && leaving === claimId) ? claimId : null });
-    this.enqueue(goal.chatId, row.expanded ? { type: "continue" } : { type: "expand", milestoneId: claimId });
+    return row.expanded ? { type: "continue" } : { type: "expand", milestoneId: claimId };
   }
 
   /** The milestones as they stand: kept ones with their rows, and which can start. */
@@ -3603,6 +3728,11 @@ export class Engine {
     if (ctx.kind === "scope") {
       this.commitOutline(ctx, goal);
       return;
+    }
+    if (ctx.planChange) {
+      this.commitPlanChange(ctx, goal);
+      if (ctx.planChange.leaves) return;
+      goal = this.repo.goal(goal.id)!;
     }
     if (ctx.capstoneRubric) this.repo.updateGoal(goal.id, { capstoneRubric: ctx.capstoneRubric });
     if (ctx.kind === "teach" && ctx.currentClaimId && this.isTarget(goal.id, ctx.currentClaimId)) {

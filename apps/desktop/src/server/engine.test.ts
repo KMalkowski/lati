@@ -3199,6 +3199,139 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
   const wrong = (app: LatiApp, goalId: string, claimId: string) =>
     app.repo.insertEvidence({ claimId, type: "checked_wrong", confidence: 5, chatId: app.repo.goal(goalId)!.chatId, goalId, cardKind: "check", written: true, targetId: app.repo.goal(goalId)!.currentMilestoneId, note: null, jobId: null });
 
+  describe("the learner changes the path", () => {
+    /** Alpha under way, its first question open; Beta comes after it, Gamma after Beta. */
+    const learning = async () => {
+      const { app, provider } = setup();
+      let goalId = "";
+      provider.scripts.push(expand(app, () => goalId, ["Part"]), async ({ call }) => {
+        await call("ask", { kind: "measure", question: "Which?", choices: ["This", "That", "Neither"], claimIds: [ids2(app, app.repo.goal(goalId)!.chatId).Part!], modelSolution: "This" });
+        return "";
+      });
+      const made = await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta", ["a"]), milestone("c", "Gamma", ["b"])]);
+      goalId = made.goalId;
+      await idle(app, made.chatId);
+      return { app, provider, ...made };
+    };
+
+    it("drops the milestone they don't want when they say so in chat: its question closes and the next one starts", async () => {
+      const { app, provider, goalId, chatId } = await learning();
+      const alpha = current(app, goalId);
+      expect(app.engine.openCardId(chatId)).not.toBeNull();
+      provider.scripts.push(
+        async ({ call, input }) => {
+          expect(input.prompt).toContain("- a: Alpha [learning now]");
+          expect(input.prompt).toContain("Don't argue for the milestone");
+          await expect(call("change_plan", {})).rejects.toThrow(/Say what to change/);
+          await expect(call("change_plan", { drop: ["nope"] })).rejects.toThrow(/Not on the plan: nope/);
+          await expect(call("change_plan", { drop: ["a", "b", "c"] })).rejects.toThrow(/drop every milestone/);
+          expect(await call("change_plan", { drop: ["a"] })).toContain("Beta starts as soon as your turn ends");
+          await expect(call("change_plan", { drop: ["b"] })).rejects.toThrow(/already changed/);
+          return "Alpha is off the plan; Beta is next.";
+        },
+        async ({ input }) => {
+          expect(input.prompt).toContain("The milestone to build now");
+          expect(input.prompt).toContain("they said: skip alpha, I just want the content");
+          await expand(app, () => goalId, ["BetaPart"])({ input, call: async (n: string, a: unknown) => (await input.tools.find((t) => t.name === n)!.handler(a)).text } as never);
+          return "";
+        },
+        async () => "",
+      );
+      app.engine.send(chatId, "skip alpha, I just want the content");
+      await idle(app, chatId);
+      const goal = app.repo.goal(goalId)!;
+      expect(goal.outline!.milestones.map((m) => [m.key, m.dropped ?? false, m.after])).toEqual([["a", true, []], ["b", false, []], ["c", false, ["b"]]]);
+      expect(goal.currentMilestoneId).toBe(claimOf(app, goalId, "b"));
+      expect(app.repo.parkedSet(goalId, null).has(alpha)).toBe(true);
+      expect(app.repo.evidence(alpha, null)).toEqual([]);
+      expect(parts(app, chatId).some((p) => p.type === "card" && p.card.question === "Which?")).toBe(false);
+      expect(parts(app, chatId)).toContainEqual({ type: "notice", tone: "info", text: "Dropped from the plan: Alpha. Next: Beta.", action: "show-plan" });
+    });
+
+    it("goes to the milestone they name even if it comes after others, keeping the one they leave", async () => {
+      const { app, provider, goalId, chatId } = await learning();
+      provider.scripts.push(async ({ call }) => {
+        await expect(call("change_plan", { start: "a" })).rejects.toThrow(/already learning Alpha/);
+        await call("change_plan", { start: "c" });
+        return "Gamma now.";
+      }, expand(app, () => goalId, ["GammaPart"]), async () => "");
+      app.engine.send(chatId, "take me to gamma");
+      await idle(app, chatId);
+      const goal = app.repo.goal(goalId)!;
+      expect(goal.currentMilestoneId).toBe(claimOf(app, goalId, "c"));
+      expect(goal.outline!.milestones.map((m) => [m.dropped ?? false, m.after])).toEqual([[false, []], [false, ["a"]], [false, []]]);
+    });
+
+    it("takes a request written in a card as a request: no grade, no evidence, and the path changes", async () => {
+      const { app, provider, goalId, chatId } = await learning();
+      const card = lastCard(app, chatId);
+      const part = ids2(app, chatId).Part!;
+      provider.scripts.push(async ({ call, input }) => {
+        expect(input.prompt).toContain("don't grade it: call change_plan instead");
+        await call("change_plan", { drop: ["a"] });
+        await expect(call("grade", { cardId: card.id, verdict: "wrong" })).rejects.toThrow(/plan just changed/);
+        await expect(call("ask", { kind: "measure", question: "Another?", choices: ["This", "That", "Neither"], claimIds: [part], modelSolution: "This" })).rejects.toThrow(/plan just changed/);
+        return "Alpha is off the plan.";
+      }, expand(app, () => goalId, ["BetaPart"]), async () => "");
+      app.engine.answerCard(chatId, card.id, { ...answer(5), choice: "That", text: "", reasoning: "I don't want to learn how to learn" });
+      await idle(app, chatId);
+      expect(app.repo.evidence(part, null)).toEqual([]);
+      expect(app.repo.findCard(chatId, card.id)!.card.verdict).toBeNull();
+      expect(app.repo.goal(goalId)!.currentMilestoneId).toBe(claimOf(app, goalId, "b"));
+      expect(app.repo.goal(goalId)!.outline!.brief).toContain("I don't want to learn how to learn");
+    });
+
+    it("keeps the question open when the change is elsewhere, and works in what they add in its own step", async () => {
+      const { app, provider, goalId, chatId } = await learning();
+      const open = app.engine.openCardId(chatId);
+      provider.scripts.push(
+        async ({ call }) => {
+          await call("change_plan", { drop: ["b"], add: "something on delta" });
+          return "Beta is off; Delta is being added.";
+        },
+        async ({ call, input }) => {
+          expect(input.prompt).toContain("The learner wants to add: something on delta");
+          await call("set_outline", { subject: "The subject", capstone: CAPSTONE, milestones: [milestone("a", "Alpha"), milestone("c", "Gamma"), milestone("d", "Delta")] });
+          return "";
+        },
+      );
+      app.engine.send(chatId, "drop beta and add something on delta");
+      await idle(app, chatId);
+      expect(app.engine.openCardId(chatId)).toBe(open);
+      expect(app.repo.goal(goalId)!.outline!.milestones.map((m) => [m.key, m.dropped ?? false])).toEqual([["a", false], ["b", true], ["c", false], ["d", false]]);
+    });
+
+    it("changes nothing when the step fails, and offers the tool only where the learner's words can ask for it", async () => {
+      const { app, provider, goalId, chatId } = await learning();
+      const open = app.engine.openCardId(chatId);
+      provider.scripts.push(async ({ call }) => {
+        await call("change_plan", { drop: ["a"] });
+        throw new Error("the API went away");
+      });
+      app.engine.send(chatId, "skip alpha");
+      await idle(app, chatId);
+      expect(app.repo.goal(goalId)!.outline!.milestones[0]!.dropped ?? false).toBe(false);
+      expect(app.engine.openCardId(chatId)).toBe(open);
+      // A plain pick is an answer: nothing to change the plan by.
+      provider.scripts.push(async ({ input, call }) => {
+        expect(input.tools.map((t) => t.name)).not.toContain("change_plan");
+        await call("grade", { cardId: open, verdict: "correct" });
+        await call("ask", { kind: "probe", question: "Use Alpha.", claimIds: [current(app, goalId)], modelSolution: "x", rubric: rubric3("Alpha") });
+        return "";
+      });
+      app.engine.answerCard(chatId, open!, { ...answer(5), choice: "This", text: "", reasoning: "" });
+      await idle(app, chatId);
+      const free = app.engine.createFree();
+      provider.scripts.push(async ({ input }) => {
+        expect(input.tools.map((t) => t.name)).not.toContain("change_plan");
+        return "Hello.";
+      });
+      app.engine.send(free, "hi");
+      await idle(app, free);
+      expect(outcome(app, free).status.status).toBe("done");
+    });
+  });
+
   it("marks a milestone stuck when it runs out of attempts, and Try again starts a fresh budget (and brings back what its branch set aside)", async () => {
     const { app, provider } = setup();
     let goalId = "";

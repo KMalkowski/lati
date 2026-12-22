@@ -134,6 +134,20 @@ export function outlineJob(input: {
   ]);
 }
 
+/** The path of a started goal, as change_plan needs it: each kept or dropped milestone by key, and where the learner is. */
+export function formatPath(outline: GoalOutline, currentClaimId: string | null, reached: ReadonlySet<string>): string {
+  return outline.milestones
+    .map((m) => `- ${m.key}: ${m.name}${m.dropped ? " [dropped]" : reached.has(m.key) ? " [reached]" : m.claimId && m.claimId === currentClaimId ? " [learning now]" : ""}`)
+    .join("\n");
+}
+
+/** When the learner wrote in a card: it may be a request about the path rather than an answer. */
+function pathInAnswer(path: string | null | undefined): string {
+  return path
+    ? `The milestones:\n${path}\nIf what they wrote isn't an attempt at the question but a request to skip this, move on or learn something else, don't grade it: call change_plan instead, say in one sentence what changes, and end your turn. A plain "I don't know", or a weak attempt, is an answer: grade it.`
+    : "";
+}
+
 /** Draft one milestone's branch: the milestone is the only target, already a claim. */
 export function expandJob(input: {
   goal: string;
@@ -165,11 +179,14 @@ export function measureJob(input: {
   knownLast?: string;
   /** What to ask now, as Lati worked it out. */
   next: string;
+  /** The goal's milestones, when the learner wrote in the card (`formatPath`). */
+  path?: string | null;
 }): string {
   return job([
     `Goal: ${input.goal}`,
     `Draft claims:\n${formatClaims(input.claims)}`,
     input.answered ? `The learner answered:\n${formatAnswer(input.answered)}\n\nGrade it first.` : "",
+    pathInAnswer(input.path),
     input.skippedLast && !input.answered ? "They answered \"I don't know\" to your last question; Lati recorded it." : "",
     input.knownLast && !input.answered ? `They said they already know ${input.knownLast}, so Lati skipped that question and recorded it.` : "",
     input.next,
@@ -194,6 +211,8 @@ export function teachJob(input: {
   milestone?: { canDo: string; preview: readonly string[] };
   /** The final task: the criteria to set it against, and whether the tutor still has to name its tradeoff. */
   capstone?: { criteria: readonly string[]; needTradeoff: boolean };
+  /** The goal's milestones, when the learner wrote in the card (`formatPath`). */
+  path?: string | null;
 }): string {
   if (input.mode === "check" && !input.answered && input.capstone) {
     const c = input.capstone;
@@ -248,6 +267,7 @@ export function teachJob(input: {
       : input.target
         ? "Start teaching this claim. It's one of the goal's targets: teach it (a prediction first is fine), and end your turn without a check; Lati asks it next, in its own step."
         : "Start teaching this claim.",
+    pathInAnswer(input.path),
   ]);
 }
 
@@ -303,7 +323,8 @@ function describeCard(card: OpenCardInfo): string {
   return `"${card.question}"${choices}${material}`;
 }
 
-export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: OpenCardInfo | null }): string {
+/** `path`: a started goal's milestones (`formatPath`), which the learner can ask to change. */
+export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: OpenCardInfo | null; path?: string | null }): string {
   const card = input.openCard;
   let rule = "Answer their message.";
   if (card && card.kind === "problem") {
@@ -313,7 +334,10 @@ export function chatJob(input: { stage: Stage | "practice" | "free"; message: st
   } else if (card) {
     rule = `An open card is waiting for their answer: ${describeCard(card)}\nIf something is unclear, clarify or re-explain only that part, a different way (an example or a small table beats more words), in a few sentences. Don't answer the card or hint at its answer. If they say your writing is too long or too dense, write shorter from here on. Otherwise answer their message briefly. Then point them back to the card. Don't create a new card.`;
   }
-  return job([`Free message from the learner (stage: ${input.stage}):\n${input.message}`, rule]);
+  const change = input.path
+    ? `The milestones:\n${input.path}\nFirst decide whether they're asking to change the path: to skip or stop something, move on, get to other material, or add something. If so, call change_plan now, then say in a sentence or two what changed, and end your turn. Don't argue for the milestone, ask them to confirm, or send them back to the card: Lati closes it. If they only have a question, or one card is unclear, leave the plan alone and:`
+    : "";
+  return job([`Free message from the learner (stage: ${input.stage}):\n${input.message}`, change, rule]);
 }
 
 /** The quick helper's system prompt ("Ask" on a card). Its own small chat; the tutor's lesson goes on unchanged. */

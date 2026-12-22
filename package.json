@@ -8,6 +8,8 @@
     "dev": "pnpm --filter @lati/desktop dev",
     "build": "pnpm --filter @lati/web build && pnpm --filter @lati/desktop build",
     "start": "pnpm --filter @lati/web build && pnpm --filter @lati/desktop start",
+    "web": "pnpm build && node apps/desktop/dist/web.mjs",
+    "web:code": "node apps/desktop/scripts/web-code.mjs",
     "typecheck": "pnpm -r typecheck",
     "lint": "oxlint .",
     "test": "vitest run",

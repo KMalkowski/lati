@@ -20,12 +20,12 @@ const common = {
 };
 
 const entries = [
-  // Main is ESM (the Agent SDK is ESM-only); the sandboxed preload must be CJS.
+  // Main and web (the server without Electron) are ESM (the Agent SDK is ESM-only); the sandboxed preload must be CJS.
   {
     ...common,
     format: "esm",
     outExtension: { ".js": ".mjs" },
-    entryPoints: { main: path.join(root, "src/main.ts") },
+    entryPoints: { main: path.join(root, "src/main.ts"), web: path.join(root, "src/web.ts") },
     banner: { js: "import { createRequire as __latiCreateRequire } from 'node:module'; const require = __latiCreateRequire(import.meta.url);" },
   },
   { ...common, entryPoints: { preload: path.join(root, "src/preload.ts") } },

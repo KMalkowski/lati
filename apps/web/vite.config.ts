@@ -21,6 +21,6 @@ export default defineConfig({
   // Relative asset paths so the built app loads over file:// in Electron.
   base: "./",
   plugins: [react(), tailwindcss(), csp()],
-  build: { outDir: "dist", emptyOutDir: true, target: "chrome140" },
+  build: { outDir: "dist", emptyOutDir: true, target: ["chrome140", "safari18"] },
   server: { port: 5733 },
 });

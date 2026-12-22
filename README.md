@@ -19,6 +19,37 @@ pnpm check      # typecheck, lint, tests
 
 `pnpm build && pnpm start` runs the production bundle. Data lives in `~/Library/Application Support/Lati/data` (override with `LATI_DATA_DIR`).
 
+### Use it from a tablet or phone
+
+`pnpm web` runs Lati without Electron and serves the UI at `http://127.0.0.1:5740`, on Linux too. Chats, the graph and the tutor all stay on that computer; the browser is only a view.
+
+By default only that computer can open it. To let devices on your home network in:
+
+```bash
+LATI_WEB_LAN=1 pnpm web
+pnpm web:code                  # in another terminal: the address to open, and a one-time code
+pnpm web:code --reusable       # a longer code that works any number of times for 30 days
+pnpm web:code --sign-out-all   # signs every device out and cancels every code
+```
+
+A one-time code works once, for ten minutes, and five wrong tries cancel it. The device then stays signed in for 180 days. This is plain http, so use it on a network you trust, and don't forward the port to the internet.
+
+To use it from anywhere, with nothing installed on the device, publish it with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel). It's then on the public internet over https, with the same one-time codes. Point Funnel at port 5741, where every browser has to sign in, **never at 5740**, which trusts this computer:
+
+```bash
+sudo tailscale funnel --bg --https=443 http://127.0.0.1:5741
+LATI_WEB_PUBLIC_ORIGIN=https://<computer>.<tailnet>.ts.net pnpm web
+```
+
+Or put it behind [Tailscale](https://tailscale.com), which encrypts it and works away from home. Lati asks for no code there: anyone Tailscale lets through can use it.
+
+```bash
+tailscale serve --bg --https=8444 http://127.0.0.1:5740
+LATI_WEB_ORIGINS=https://<computer>.<tailnet>.ts.net:8444 pnpm web
+```
+
+Data lives in `~/.local/share/lati/data` (override with `LATI_DATA_DIR`; the port with `LATI_WEB_PORT`). Exports are saved in its `exports` folder. A proxy token is stored encrypted, with its key in `~/.config/lati/secret.key`. Importing from LearnHarness and Antigravity need the desktop app. Don't run both on the same data folder at once.
+
 ### Looking into a thread
 
 Every chat's "···" menu (in the sidebar or the chat's header) has **Copy chat ID**. With that ID:

@@ -5,7 +5,7 @@ import { Effect, Option } from "effect";
 const execFileAsync = promisify(execFile);
 
 /** Keys, tokens, custom endpoints and cloud-provider switches that would silently bypass the user's Claude plan login. */
-const STRIPPED = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
+export const STRIPPED = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
 
 /**
  * Apps opened from Finder get a minimal PATH, so `claude` (often in ~/.local/bin or /opt/homebrew/bin) isn't found.

@@ -360,3 +360,11 @@ input {
 @media (prefers-reduced-motion: reduce) {
   .typing-dot { animation: none; opacity: 0.8; }
 }
+
+/* Safari zooms the page in when a text field smaller than 16px gets focus. */
+@media (pointer: coarse) {
+  input,
+  textarea {
+    font-size: 16px !important;
+  }
+}

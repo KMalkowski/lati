@@ -1,5 +1,6 @@
 import type { LatiBridge, RpcInput, RpcMethod, RpcOutputs, ServerEvent } from "@lati/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { webBridge } from "./web-bridge.ts";
 
 declare global {
   interface Window {
@@ -7,7 +8,8 @@ declare global {
   }
 }
 
-export const bridge = window.lati ?? null;
+const web = window.lati ? null : webBridge();
+export const bridge: Window["lati"] | null = window.lati ?? web;
 
 export class RpcError extends Error {}
 
@@ -22,6 +24,12 @@ type Listener = (event: ServerEvent) => void;
 const listeners = new Set<Listener>();
 bridge?.onEvent((event) => {
   for (const l of listeners) l(event);
+});
+
+/** Refetches for every view on screen, for when events were missed (web only). */
+const reloads = new Set<() => void>();
+web?.onConnect(() => {
+  for (const reload of reloads) reload();
 });
 
 export function useServerEvent(listener: Listener): void {
@@ -68,6 +76,10 @@ export function useRpc<M extends RpcMethod>(
   useEffect(() => {
     setData(undefined);
     load();
+    reloads.add(load);
+    return () => {
+      reloads.delete(load);
+    };
   }, [load]);
 
   useServerEvent((event) => {

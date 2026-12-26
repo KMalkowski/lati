@@ -1,11 +1,11 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Effect, Exit, Fiber, Stream } from "effect";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import type { ProviderEvent, ProviderFailure, TurnInput } from "../types.ts";
-import { loginResponse, parseSignInUrl } from "./auth.ts";
+import { AntigravityAuth, loginResponse, parseSignInUrl } from "./auth.ts";
 import { meetsFloor } from "./installation.ts";
 import { classify } from "./outcome.ts";
 import { decide, latiTool } from "./policy.ts";
@@ -15,8 +15,12 @@ import { Antigravity, thoughtLevel } from "./provider.ts";
 const FAKE = path.join(import.meta.dirname, "..", "..", "test", "fake-agy.mjs");
 chmodSync(FAKE, 0o755);
 
+const dirs: string[] = [];
+afterAll(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
 function setup(scenario: string) {
   const dir = mkdtempSync(path.join(tmpdir(), "lati-agy-test-"));
+  dirs.push(dir);
   const log = path.join(dir, "agy.log");
   const cwd = path.join(dir, "chat");
   mkdirSync(cwd);
@@ -81,9 +85,7 @@ describe("Antigravity provider (fake agy)", () => {
     };
     expect(await sets({ effort: "low" })).toEqual(["thought_level=low"]);
     expect(await sets({ effort: "xhigh" })).toEqual(["thought_level=xhigh"]);
-    // gemini-b has no xhigh: High instead, which is agy's level already.
     expect(await sets({ model: "gemini-b", effort: "xhigh" })).toEqual(["model=gemini-b"]);
-    // Already agy's level: nothing sent. No effort: agy's default.
     expect(await sets({ effort: "high" })).toEqual([]);
     expect(await sets({})).toEqual([]);
   });
@@ -107,9 +109,9 @@ describe("Antigravity provider (fake agy)", () => {
       if (e.type === "barrier") order.push("barrier");
     });
     expect(Exit.isSuccess(exit)).toBe(true);
-    // A barrier for the call's own update and one for its permission request: either holds the tool back.
+    // One barrier for the call's own update and one for its permission request.
     expect(order).toEqual(["text:Here is the lesson. Now a question.", "barrier", "barrier", "tool:Q?", "text:After the card."]);
-    expect(events.some((e) => e.type === "tool-call" && e.name === "ask")).toBe(true);
+    expect(events).toContainEqual({ type: "activity", label: "Writing a question" });
     const log = logged();
     expect(log.find((l) => "permission" in l)!.permission).toMatchObject({ result: { outcome: { outcome: "selected", optionId: "allow" } } });
     expect(log.find((l) => "tools" in l)!.tools).toEqual(["ask"]);
@@ -139,7 +141,6 @@ describe("Antigravity provider (fake agy)", () => {
     const { cwd, agy, env } = setup("plain");
     const changed = await run(agy.runTurn(input(env, cwd, { resumeSessionId: "sess-1", systemPrompt: "Something else." })));
     expect(JSON.stringify(Exit.isFailure(changed.exit) ? changed.exit.cause.toJSON() : null)).toContain('"sessionLost":true');
-    // Opened with these instructions: resumes.
     await run(agy.runTurn(input(env, cwd)));
     const resumed = await run(agy.runTurn(input(env, cwd, { resumeSessionId: "sess-1" })));
     expect(Exit.isSuccess(resumed.exit)).toBe(true);
@@ -169,6 +170,24 @@ describe("Antigravity provider (fake agy)", () => {
     expect(hooks["lati-no-web"]!.PreToolUse[0]!.matcher).toBe("search_web");
     await run(agy.runTurn(input(env, cwd)));
     expect(() => readFileSync(path.join(cwd, ".agents", "hooks.json"))).toThrow();
+  });
+});
+
+describe("Antigravity sign-in", () => {
+  it("cancelled before agy has started, it opens no link and can start again", async () => {
+    const { agy, env } = setup("plain");
+    const auth = new AntigravityAuth(agy, () => false, () => {});
+    const opened: string[] = [];
+    const open = async (url: string) => void opened.push(url);
+    const first = auth.signIn(env, open);
+    auth.cancel();
+    await expect(first).rejects.toThrow("The sign-in was cancelled.");
+    expect(opened).toEqual([]);
+    expect(auth.state).toBe("idle");
+    const second = auth.signIn(env, open).catch((e: Error) => e.message);
+    expect(auth.state).toBe("signIn");
+    auth.cancel();
+    expect(await second).toBe("The sign-in was cancelled.");
   });
 });
 

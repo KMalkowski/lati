@@ -4,16 +4,13 @@ import { Effect, Option } from "effect";
 
 const execFileAsync = promisify(execFile);
 
-/** Keys, tokens, custom endpoints and cloud-provider switches that would silently bypass the user's Claude plan login. */
-export const STRIPPED = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
+/** These would silently bypass the user's Claude plan login. */
+const STRIPPED = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
 
-/**
- * Apps opened from Finder get a minimal PATH, so `claude` (often in ~/.local/bin or /opt/homebrew/bin) isn't found.
- * Like T3 Code, read PATH from the user's login shell once at startup (at most 5 seconds; otherwise the inherited PATH
- * is kept), add the usual install folders, and strip what would bypass the plan login. Never fails.
- */
+/** Apps opened from Finder get a minimal PATH, so `claude` isn't found: read it from the login shell. */
 export const loadShellEnv = Effect.fn("loadShellEnv")(function* (base: NodeJS.ProcessEnv) {
   const env: Record<string, string | undefined> = { ...base };
+  for (const key of STRIPPED) delete env[key];
   if (process.platform !== "darwin") return env;
   const shell = base.SHELL || "/bin/zsh";
   const marker = "__LATI_PATH__";
@@ -27,6 +24,5 @@ export const loadShellEnv = Effect.fn("loadShellEnv")(function* (base: NodeJS.Pr
   const parts = new Set((env.PATH ?? "").split(":").filter(Boolean));
   for (const p of [`${base.HOME}/.local/bin`, "/opt/homebrew/bin", "/usr/local/bin"]) parts.add(p);
   env.PATH = [...parts].join(":");
-  for (const key of STRIPPED) delete env[key];
   return env;
 });

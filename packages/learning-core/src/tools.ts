@@ -2,12 +2,6 @@ import { CardKind, type JobKind, Verdict } from "@lati/contracts";
 import { z } from "zod";
 import { MAX_MILESTONES } from "./outline.ts";
 
-/**
- * Tutor tool schemas (served over MCP by the desktop app). Every call is
- * validated against these; a bad call returns a clear error so the agent can
- * fix it and retry in the same turn.
- */
-
 const claimText = {
   name: z.string().trim().min(1).max(80).describe("2–5 word label, like a glossary headword."),
   statement: z.string().trim().min(3).max(600).describe("One plain sentence, true as stated."),
@@ -21,7 +15,7 @@ export const ToolInputs = {
     claimId: z.string().min(1),
   },
   set_outline: {
-    subject: z.string().trim().min(2).max(80).describe("The subject, in 2–6 words, as the learner would say it."),
+    subject: z.string().trim().min(2).max(48, "Shorten the subject to 48 characters or fewer: it names the goal everywhere.").describe("The subject, in 2–6 words, as the learner would say it."),
     capstone: z
       .object({
         name: z.string().trim().min(1).max(80).describe("2–6 words."),
@@ -43,6 +37,7 @@ export const ToolInputs = {
       )
       .min(1)
       .max(MAX_MILESTONES),
+    insight: z.string().trim().min(10).max(700).optional().describe("Start teaching immediately with a short, concrete worked example of the subject. No quiz or planning here."),
     reading: z
       .string()
       .trim()
@@ -84,6 +79,7 @@ export const ToolInputs = {
   ask: {
     kind: CardKind.describe("measure: a \"Where you are\" click. probe: a written question to settle what they hold, asked when Lati says so. predict / check: Teach cycle. problem: Practice."),
     question: z.string().trim().min(3).max(8_000).describe("Markdown; LaTeX for math."),
+    diagnostic: z.string().trim().min(2).max(100).optional().describe("Teach only, kind predict: name one suspected prerequisite. Ask a small ungraded question about it using the current claim id."),
     material: z
       .string()
       .trim()
@@ -91,6 +87,8 @@ export const ToolInputs = {
       .max(3_000)
       .optional()
       .describe("Markdown shown in the card above the question: the table, list, code or excerpt the question uses. Up to 3,000 characters."),
+    multiple: z.boolean().optional().describe("Select all that apply. Use with choices for two or more correct options, never for measure."),
+    shortAnswer: z.boolean().optional().describe("One phrase or sentence in their own words, without choices."),
     choices: z
       .array(z.string().trim().min(1).max(500))
       .min(2)
@@ -109,7 +107,7 @@ export const ToolInputs = {
       .describe("The answer you'd accept and why (problem: your worked solution). Required for measure, probe and problem cards. Hidden until graded."),
     rubric: z
       .array(z.string().trim().min(3).max(300))
-      .min(2)
+      .min(1)
       .max(5)
       .optional()
       .describe("A milestone's probe or check: the criteria the answer must meet, as Lati asks (hidden until graded)."),
@@ -123,6 +121,7 @@ export const ToolInputs = {
   },
   grade: {
     cardId: z.string().min(1),
+    moveOn: z.boolean().optional().describe("For a check or probe when the learner asks to stop repeating or move on instead of answering. No grade or verdict."),
     verdict: Verdict.optional().describe("measure / probe / check: the verdict on the answer."),
     results: z
       .array(z.object({ claimId: z.string().min(1), verdict: Verdict }))
@@ -140,6 +139,7 @@ export const ToolInputs = {
   },
   propose_premise: {
     claimId: z.string().min(1).describe("The claim the learner is stuck on."),
+    reason: z.string().trim().min(8).max(300).optional().describe("Required for an early proposal. Tell the learner in one sentence why this specific foundation will help with the current lesson. No answers or private reasoning."),
     ...claimText,
   },
   change_plan: {
@@ -161,22 +161,20 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   ask: "Show the learner a question card. They answer in the card with their confidence, and can think aloud in a box above the answer. End your turn after calling it.",
   grade: "Grade the learner's answer on a card. Lati records the evidence and replies with what to do next.",
   propose_premise:
-    "Propose a missing premise under a claim the learner is still stuck on after repairs. Lati teaches it next, then returns to the claim.",
+    "Add a missing prerequisite under the current teaching claim when the learner identifies it, their reasoning shows it, or Lati requests it. Teach it next, then return.",
   change_plan:
     "Change the learner's path because they asked: drop milestones, go to another one now, or add something. Lati applies it when your turn ends, closes the open question of a milestone they leave, and starts the next one.",
 };
 
-/** `change_plan` is offered only on a started goal with milestones, and in measure and teach only when the learner wrote something. */
 export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
   scope: ["search_claims", "set_outline"],
   draft: ["search_claims", "get_claim", "add_draft_tree", "ask"],
   measure: ["search_claims", "get_claim", "ask", "grade", "change_plan"],
-  teach: ["get_claim", "ask", "grade", "propose_premise", "change_plan"],
+  teach: ["search_claims", "get_claim", "ask", "grade", "propose_premise", "change_plan"],
   practice: ["get_claim", "ask", "grade"],
   chat: ["search_claims", "get_claim", "change_plan"],
 };
 
-/** Which card kinds a job may create. */
 export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {
   scope: [],
   draft: ["measure", "probe"],
@@ -186,11 +184,6 @@ export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {
   chat: [],
 };
 
-/**
- * A choice as the learner sees it, for spotting repeats: spacing, a closing full stop, and Markdown escapes in prose
- * (`Yes\.` renders as `Yes.`) don't make two choices different. Everything else may carry meaning, so it counts:
- * case (MB vs Mb), signs and operators (-1 vs 1, C vs C++), and anything inside code or math (`\n` vs `n`).
- */
 export function choiceKey(choice: string): string {
   const shown = choice
     .split(/(`[^`]*`|\$[^$]*\$)/)

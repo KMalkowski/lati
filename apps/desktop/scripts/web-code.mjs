@@ -1,6 +1,3 @@
-// `pnpm web:code` prints a one-time code that signs a device in to the running Lati web server.
-// `pnpm web:code --reusable` prints one that works any number of times for 30 days, replacing the last such code.
-// `pnpm web:code --sign-out-all` signs every device out and cancels every code.
 import { hostname, networkInterfaces } from "node:os";
 
 const port = process.env.LATI_WEB_PORT ?? "5740";

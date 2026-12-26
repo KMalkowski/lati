@@ -2,25 +2,14 @@ import { DatabaseSync } from "node:sqlite";
 import { normalizeStatement } from "@lati/learning-core";
 import { monotonicFactory } from "ulid";
 
-/**
- * Local SQLite (node:sqlite, built into Electron's Node — no native modules).
- * Sync-ready: every row has a ULID and updated_at, and an append-only
- * change_log (filled by triggers) records every write.
- */
-
 export type Db = DatabaseSync;
 
-/** A goal chat's first title: the learner's first message, cut to fit. Lati renames a chat only while it still has it. */
 export const autoTitle = (text: string): string => (text.length > 80 ? `${text.slice(0, 77)}…` : text);
 
 const ulidFactory = monotonicFactory();
 export const newId = (): string => ulidFactory();
 let lastNow = 0;
-/**
- * Now, as an ISO time that never repeats or goes back: a skip or rescope can't share a millisecond with a click. A
- * burst of writes can run it a few milliseconds ahead of the wall clock; it catches up as soon as writes pause. Code
- * that compares against these stamps should take "now" from here too.
- */
+// Never repeats or goes back, so two writes can't share a stamp. Compare against these stamps only with this clock.
 export const nowIso = (): string => {
   lastNow = Math.max(Date.now(), lastNow + 1);
   return new Date(lastNow).toISOString();
@@ -42,21 +31,15 @@ const SYNCED_TABLES = [
   "settings",
 ] as const;
 
-type Migration = string | ((db: Db) => void);
+// 16: pre-cleanup schema; 17: Mac schema with study tables; 18: Linux pre-merge schema; 19: unified schema.
+const SCHEMA_VERSION = 19;
 
-function rebuildNorms(db: Db): void {
-  const update = db.prepare("UPDATE claims SET norm = ? WHERE id = ?");
-  for (const row of db.prepare("SELECT id, statement FROM claims").all() as { id: string; statement: string }[]) {
-    update.run(normalizeStatement(row.statement), row.id);
-  }
-}
-
-const MIGRATIONS: Migration[] = [
-  `
+const SCHEMA = `
   CREATE TABLE claims (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     statement TEXT NOT NULL,
+    norm TEXT NOT NULL,
     aliases TEXT NOT NULL DEFAULT '[]',
     origin TEXT,
     job_id TEXT,
@@ -64,6 +47,7 @@ const MIGRATIONS: Migration[] = [
     updated_at TEXT NOT NULL
   );
   CREATE UNIQUE INDEX claims_origin ON claims(origin) WHERE origin IS NOT NULL;
+  CREATE INDEX claims_norm ON claims(norm);
 
   CREATE VIRTUAL TABLE claims_fts USING fts5(name, statement, aliases, content='claims', content_rowid='rowid');
   CREATE TRIGGER claims_fts_ai AFTER INSERT ON claims BEGIN
@@ -117,7 +101,9 @@ const MIGRATIONS: Migration[] = [
     kind TEXT NOT NULL CHECK (kind IN ('goal', 'practice', 'free')),
     title TEXT NOT NULL,
     goal_id TEXT,
+    focus TEXT,
     provider_session_id TEXT,
+    read_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -139,8 +125,14 @@ const MIGRATIONS: Migration[] = [
     title TEXT NOT NULL,
     stage TEXT NOT NULL,
     current_claim_id TEXT,
-    start_date TEXT,
-    end_date TEXT,
+    current_milestone_id TEXT,
+    check_due TEXT,
+    outline TEXT,
+    outline_revision INTEGER NOT NULL DEFAULT 0,
+    capstone_claim_id TEXT,
+    capstone_rubric TEXT,
+    closed_reason TEXT,
+    closed_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -148,21 +140,31 @@ const MIGRATIONS: Migration[] = [
   CREATE TABLE goal_claims (
     goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
     claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
-    role TEXT NOT NULL CHECK (role IN ('target', 'draft', 'remediation')),
+    role TEXT NOT NULL CHECK (role IN ('target', 'draft')),
     proposed_for TEXT,
     depth INTEGER NOT NULL DEFAULT 0,
+    branch TEXT,
+    owned INTEGER NOT NULL DEFAULT 0,
+    milestone_order INTEGER,
+    expanded INTEGER NOT NULL DEFAULT 0,
+    measure_from TEXT,
+    measured_at TEXT,
+    reached_at TEXT,
+    stuck INTEGER NOT NULL DEFAULT 0,
+    attempt_from TEXT,
+    check_pending INTEGER NOT NULL DEFAULT 0,
     job_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (goal_id, claim_id)
   );
 
-  -- Plan changes per goal, for the burndown chart (added by remediation, parked, un-parked).
   CREATE TABLE goal_log (
     id TEXT PRIMARY KEY,
     goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
     claim_id TEXT NOT NULL,
     change TEXT NOT NULL CHECK (change IN ('added', 'parked', 'unparked')),
+    by_learner INTEGER NOT NULL DEFAULT 0,
     job_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -176,7 +178,11 @@ const MIGRATIONS: Migration[] = [
     chat_id TEXT,
     goal_id TEXT,
     card_kind TEXT,
+    target_id TEXT,
+    felt TEXT,
+    opt_in TEXT,
     note TEXT,
+    revoked_at TEXT,
     job_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -234,136 +240,8 @@ const MIGRATIONS: Migration[] = [
     op TEXT NOT NULL,
     at TEXT NOT NULL
   );
-  `,
-  // 2: exact-duplicate key, so duplicate checks don't depend on search ranking.
-  (db) => {
-    db.exec("ALTER TABLE claims ADD COLUMN norm TEXT");
-    const update = db.prepare("UPDATE claims SET norm = ? WHERE id = ?");
-    for (const row of db.prepare("SELECT id, statement FROM claims").all() as { id: string; statement: string }[]) {
-      update.run(normalizeStatement(row.statement), row.id);
-    }
-    db.exec("CREATE INDEX claims_norm ON claims(norm)");
-  },
-  // 3 and 4: the duplicate key keeps meaning-bearing symbols and grouping (x < 0 vs x > 0, f(a + b) vs f(a) + b).
-  (db) => rebuildNorms(db),
-  (db) => rebuildNorms(db),
-  // 5: primes and apostrophes inside words stay in the key (f'(x) vs f(x)).
-  (db) => rebuildNorms(db),
-  // 6: quoted phrases lose their quotes as a pair.
-  (db) => rebuildNorms(db),
-  // 7: when each chat was last read, for the sidebar's unread dot. Existing chats start out read.
-  `ALTER TABLE chats ADD COLUMN read_at TEXT;
-   UPDATE chats SET read_at = updated_at;`,
-  // 8: undoing "I know this" revokes the tap instead of deleting it, so a goal's burndown keeps its history.
-  `ALTER TABLE evidence ADD COLUMN revoked_at TEXT;`,
-  // 9: confidence is a 1–5 scale (1 unsure … 5 sure): guessing → 1, unsure → 3, sure → 5.
-  (db) => {
-    const scale: Record<string, number> = { guessing: 1, unsure: 3, sure: 5 };
-    db.exec(`UPDATE evidence SET confidence = CASE confidence WHEN 'guessing' THEN 1 WHEN 'unsure' THEN 3 WHEN 'sure' THEN 5 ELSE confidence END
-             WHERE confidence IN ('guessing', 'unsure', 'sure')`);
-    const update = db.prepare("UPDATE messages SET parts = ? WHERE id = ?");
-    const rows = db.prepare("SELECT id, parts FROM messages WHERE parts LIKE '%\"confidence\":\"%'").all() as { id: string; parts: string }[];
-    for (const row of rows) {
-      const parts = JSON.parse(row.parts) as { type: string; card?: { answer?: { confidence?: unknown } | null } }[];
-      for (const p of parts) {
-        const a = p.type === "card" ? p.card?.answer : null;
-        if (a && typeof a.confidence === "string") a.confidence = scale[a.confidence] ?? null;
-      }
-      update.run(JSON.stringify(parts), row.id);
-    }
-  },
-  // 10: a practice session can be limited to some ideas (a topic, an idea, a goal); a goal can be set up with no date.
-  (db) => {
-    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
-    if (!has("chats", "focus")) db.exec("ALTER TABLE chats ADD COLUMN focus TEXT");
-    if (!has("goals", "no_date")) db.exec("ALTER TABLE goals ADD COLUMN no_date INTEGER NOT NULL DEFAULT 0");
-    // Where the question budget starts counting: reset when the scope changes.
-    if (!has("goals", "measure_from")) db.exec("ALTER TABLE goals ADD COLUMN measure_from TEXT");
-  },
-  // 11: whether an answer was written in the learner's own words (an open goal's target is reached only that way, or
-  // by "I know this"), read back for earlier answers from the cards they graded.
-  (db) => {
-    const has = (db.prepare("PRAGMA table_info(evidence)").all() as { name: string }[]).some((c) => c.name === "written");
-    if (!has) db.exec("ALTER TABLE evidence ADD COLUMN written INTEGER");
-    // Read each graded answer off the card it graded: a click is a pick; a check or problem is written unless its
-    // card had choices. The k-th graded card on a claim (of a kind, in a chat) goes with the k-th answer recorded for
-    // it; times can't pair them, since a job's evidence takes its commit time, after a recheck it asked. Where the
-    // counts disagree, the rows stay null (not vouched for as written).
-    db.exec("UPDATE evidence SET written = 0 WHERE written IS NULL AND card_kind = 'measure'");
-    const rows = db
-      .prepare("SELECT id, claim_id, chat_id, card_kind FROM evidence WHERE written IS NULL AND card_kind IN ('check', 'problem') AND chat_id IS NOT NULL AND job_id IS NULL ORDER BY created_at, id")
-      .all() as { id: string; claim_id: string; chat_id: string; card_kind: string }[];
-    const groups = new Map<string, string[]>();
-    for (const r of rows) {
-      const key = `${r.chat_id} ${r.card_kind} ${r.claim_id}`;
-      groups.set(key, [...(groups.get(key) ?? []), r.id]);
-    }
-    const graded = new Map<string, boolean[]>();
-    const chats = new Set(rows.map((r) => r.chat_id));
-    const messages = db.prepare("SELECT parts FROM messages WHERE chat_id = ? ORDER BY created_at, id");
-    for (const chatId of chats) {
-      for (const m of messages.all(chatId) as { parts: string }[]) {
-        for (const p of JSON.parse(m.parts) as { type: string; card?: { kind: string; claimIds: string[]; choices: unknown; verdict: unknown } }[]) {
-          if (p.type !== "card" || !p.card || p.card.verdict == null) continue;
-          for (const claimId of p.card.claimIds) {
-            const key = `${chatId} ${p.card.kind} ${claimId}`;
-            graded.set(key, [...(graded.get(key) ?? []), Array.isArray(p.card.choices) && p.card.choices.length > 0]);
-          }
-        }
-      }
-    }
-    const set = db.prepare("UPDATE evidence SET written = ? WHERE id = ?");
-    for (const [key, ids] of groups) {
-      const cards = graded.get(key) ?? [];
-      if (cards.length !== ids.length) continue;
-      ids.forEach((id, k) => set.run(cards[k] ? 0 : 1, id));
-    }
-  },
-  // 12: a goal's subject written down as areas (the learner picks the slice), the line of goals it belongs to, and the
-  // target whose check is due in its own step. Target rows carry their area and the skill they promise.
-  (db) => {
-    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
-    if (!has("goals", "scope")) db.exec("ALTER TABLE goals ADD COLUMN scope TEXT");
-    if (!has("goals", "scope_revision")) db.exec("ALTER TABLE goals ADD COLUMN scope_revision INTEGER NOT NULL DEFAULT 0");
-    if (!has("goals", "line_id")) db.exec("ALTER TABLE goals ADD COLUMN line_id TEXT");
-    if (!has("goals", "check_due")) db.exec("ALTER TABLE goals ADD COLUMN check_due TEXT");
-    if (!has("goal_claims", "area")) db.exec("ALTER TABLE goal_claims ADD COLUMN area TEXT");
-    if (!has("goal_claims", "can_do")) db.exec("ALTER TABLE goal_claims ADD COLUMN can_do TEXT");
-  },
-  // 13: tree goals. The goal keeps its outline (milestone order lives there, never in edges), the milestone being learned,
-  // the final task's claim and criteria, and how it closed. A goal row records the branch that first brought the claim
-  // in (and whether that branch created it); a milestone's row records its steps, each set once, moving forward.
-  (db) => {
-    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
-    const add = (table: string, column: string, type: string) => {
-      if (!has(table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
-    };
-    add("goals", "outline", "TEXT");
-    add("goals", "current_milestone_id", "TEXT");
-    add("goals", "capstone_claim_id", "TEXT");
-    add("goals", "capstone_rubric", "TEXT");
-    add("goals", "closed_reason", "TEXT");
-    add("goals", "closed_at", "TEXT");
-    add("goal_claims", "branch", "TEXT");
-    add("goal_claims", "owned", "INTEGER NOT NULL DEFAULT 0");
-    add("goal_claims", "milestone_order", "INTEGER");
-    add("goal_claims", "expanded", "INTEGER NOT NULL DEFAULT 0");
-    add("goal_claims", "measure_from", "TEXT");
-    add("goal_claims", "measured_at", "TEXT");
-    add("goal_claims", "reached_at", "TEXT");
-    add("goal_claims", "stuck", "INTEGER NOT NULL DEFAULT 0");
-    add("goal_claims", "attempt_from", "TEXT");
-    // A milestone left with its check still due (the learner switched away after its lesson): asked when it resumes.
-    add("goal_claims", "check_pending", "INTEGER NOT NULL DEFAULT 0");
-    // A click's milestone: "Where you are" in one milestone never places ideas for another.
-    add("evidence", "target_id", "TEXT");
-    // Who set an idea aside: the learner's own choice stays when a stuck milestone is tried again.
-    add("goal_log", "by_learner", "INTEGER NOT NULL DEFAULT 0");
-  },
-  // 14: quick questions about a card ("Ask"): their own small chat, answered by the quick model. Never part of the
-  // tutor's conversation; the questions travel with the card's answer.
-  `
-  CREATE TABLE IF NOT EXISTS asides (
+
+  CREATE TABLE asides (
     id TEXT PRIMARY KEY,
     chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
     card_id TEXT NOT NULL,
@@ -371,62 +249,69 @@ const MIGRATIONS: Migration[] = [
     text TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS asides_card ON asides(card_id, id);
-  `,
-  // 15: pace and instruments. An answer's "too easy"/"too hard" mark rides on its evidence row; a "too easy" check's
-  // test-out outcome (the probe's card id, or 'lapsed') is settled in the same commit as the grade; "I know this already"
-  // taps are told apart from the Plan's (`origin = 'card'`), so they never reach another goal's target. Card and job
-  // events are instruments only: local, never synced, never read to decide a step (the resume cue reads card events).
-  (db) => {
-    const has = (table: string, column: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column);
-    if (!has("evidence", "felt")) db.exec("ALTER TABLE evidence ADD COLUMN felt TEXT");
-    if (!has("evidence", "opt_in")) db.exec("ALTER TABLE evidence ADD COLUMN opt_in TEXT");
-    if (!has("evidence", "origin")) db.exec("ALTER TABLE evidence ADD COLUMN origin TEXT");
-    db.exec(`
-    CREATE TABLE IF NOT EXISTS card_events (
-      id TEXT PRIMARY KEY,
-      chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-      card_id TEXT NOT NULL,
-      event TEXT NOT NULL,
-      meta TEXT,
-      at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS card_events_card ON card_events(card_id, at);
-    CREATE TABLE IF NOT EXISTS job_events (
-      id TEXT PRIMARY KEY,
-      chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-      job_id TEXT NOT NULL,
-      event TEXT NOT NULL,
-      at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id, at);
-    `);
-  },
-  // 16: a tree goal is named by its outline's subject. Chats still titled with the cut-off first message take it
-  // (updated_at stays, so the sidebar order doesn't move); a title the learner set is kept, and so is the old title
-  // when another goal already goes by that subject.
-  (db) => {
-    const rows = db.prepare("SELECT g.title AS goal_title, g.outline, c.id AS chat_id, c.title AS chat_title FROM goals g JOIN chats c ON c.id = g.chat_id WHERE g.outline IS NOT NULL ORDER BY c.id").all() as {
-      goal_title: string;
-      outline: string;
-      chat_id: string;
-      chat_title: string;
-    }[];
-    const rename = db.prepare("UPDATE chats SET title = ? WHERE id = ?");
-    // As at commit: a subject another goal already goes by stays off.
-    const taken = db.prepare("SELECT 1 FROM chats WHERE kind = 'goal' AND title = ? AND id <> ? LIMIT 1");
-    for (const r of rows) {
-      let subject: unknown;
-      try {
-        subject = (JSON.parse(r.outline) as { subject?: unknown }).subject;
-      } catch {
-        continue;
-      }
-      if (typeof subject !== "string" || !subject.trim() || r.chat_title !== autoTitle(r.goal_title)) continue;
-      if (taken.get(subject.trim(), r.chat_id) === undefined) rename.run(subject.trim(), r.chat_id);
-    }
-  },
-];
+  CREATE INDEX asides_card ON asides(card_id, id);
+
+  CREATE TABLE card_events (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    card_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    meta TEXT,
+    at TEXT NOT NULL
+  );
+  CREATE INDEX card_events_card ON card_events(card_id, at);
+
+  CREATE TABLE job_events (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    job_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    at TEXT NOT NULL
+  );
+  CREATE INDEX job_events_job ON job_events(job_id, at);
+`;
+
+const EXTRA_TABLES = `
+  CREATE TABLE IF NOT EXISTS study_notes (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    saved INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS study_sessions (
+    chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+    target INTEGER NOT NULL DEFAULT 3,
+    finished_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS paired_clients (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    digest TEXT UNIQUE NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS device_preferences (
+    enabled INTEGER PRIMARY KEY CHECK (enabled = 1)
+  );
+`;
+
+const FROM_16 = `
+  UPDATE goal_claims SET role = 'draft' WHERE role = 'remediation';
+  UPDATE evidence SET type = 'checked_correct' WHERE type = 'explained_back';
+  ALTER TABLE goals RENAME COLUMN scope_revision TO outline_revision;
+  ALTER TABLE goals DROP COLUMN start_date;
+  ALTER TABLE goals DROP COLUMN end_date;
+  ALTER TABLE goals DROP COLUMN no_date;
+  ALTER TABLE goals DROP COLUMN measure_from;
+  ALTER TABLE goals DROP COLUMN scope;
+  ALTER TABLE goals DROP COLUMN line_id;
+  ALTER TABLE goal_claims DROP COLUMN area;
+  ALTER TABLE goal_claims DROP COLUMN can_do;
+  ALTER TABLE evidence DROP COLUMN written;
+  ALTER TABLE evidence DROP COLUMN origin;
+`;
 
 function changeLogTriggers(table: string): string {
   const key = table === "goal_claims" ? "NEW.goal_id || ':' || NEW.claim_id" : table === "schedule" ? "NEW.claim_id" : "NEW.id";
@@ -445,26 +330,246 @@ function changeLogTriggers(table: string): string {
 
 export function openDb(file: string): Db {
   const db = new DatabaseSync(file);
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-  migrate(db);
-  return db;
+  try {
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    migrate(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 function migrate(db: Db): void {
   const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
-  for (let v = version; v < MIGRATIONS.length; v++) {
-    transaction(db, () => {
-      const m = MIGRATIONS[v]!;
-      if (typeof m === "string") db.exec(m);
-      else m(db);
-      if (v === 0) for (const t of SYNCED_TABLES) db.exec(changeLogTriggers(t));
-      db.exec(`PRAGMA user_version = ${v + 1}`);
+  if (version === SCHEMA_VERSION) return;
+  if (version !== 0 && version !== 16 && version !== 17 && version !== 18) {
+    throw new Error(`This database has schema version ${version}; this build of Lati opens versions 16–${SCHEMA_VERSION}.`);
+  }
+  transaction(db, () => {
+    if (version === 0) {
+      db.exec(SCHEMA);
+      db.exec(EXTRA_TABLES);
+      for (const t of SYNCED_TABLES) db.exec(changeLogTriggers(t));
+    } else if (version === 18) {
+      db.exec(EXTRA_TABLES);
+    } else {
+      migrateLegacyGoals(db);
+      db.exec(FROM_16);
+      db.exec(EXTRA_TABLES);
+      renormalize(db);
+    }
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  });
+}
+
+/** The key duplicates are found by, once its rules change. */
+function renormalize(db: Db): void {
+  const update = db.prepare("UPDATE claims SET norm = ? WHERE id = ?");
+  for (const c of db.prepare("SELECT id, statement FROM claims").all() as { id: string; statement: string }[]) update.run(normalizeStatement(c.statement), c.id);
+}
+
+const slugify = (text: string, used: Set<string>): string => {
+  const base = text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 34) || "milestone";
+  let key = base;
+  for (let i = 2; used.has(key); i++) key = `${base.slice(0, 34)}-${i}`;
+  used.add(key);
+  return key;
+};
+
+const clamp = (text: string, max: number, fallback: string): string => {
+  const trimmed = text.trim().replace(/\s+/g, " ");
+  if (trimmed.length < 2) return fallback;
+  return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max - 1).trimEnd()}…`;
+};
+
+/** Converts pre-milestone goals (v16/v17) into milestone-based goals before legacy columns are dropped. */
+function migrateLegacyGoals(db: Db): void {
+  const legacy = db
+    .prepare(
+      `SELECT id, chat_id, title, stage, measure_from, scope_revision, closed_at, created_at, updated_at
+       FROM goals WHERE stage <> 'draft' AND json_extract(outline, '$.startedAt') IS NULL`,
+    )
+    .all() as {
+    id: string;
+    chat_id: string;
+    title: string;
+    stage: string;
+    measure_from: string | null;
+    scope_revision: number;
+    closed_at: string | null;
+    created_at: string;
+    updated_at: string;
+  }[];
+  for (const g of legacy) {
+    const chat = db.prepare("SELECT title FROM chats WHERE id = ?").get(g.chat_id) as { title: string } | undefined;
+    const rows = db
+      .prepare(
+        `SELECT gc.claim_id, gc.role, gc.can_do, c.name, c.statement
+         FROM goal_claims gc JOIN claims c ON c.id = gc.claim_id
+         WHERE gc.goal_id = ? ORDER BY gc.created_at, gc.rowid`,
+      )
+      .all(g.id) as { claim_id: string; role: string; can_do: string | null; name: string; statement: string }[];
+    const targets = rows.filter((r) => r.role === "target");
+    if (targets.length === 0) {
+      db.prepare("DELETE FROM goals WHERE id = ?").run(g.id);
+      continue;
+    }
+    const memberIds = new Set(rows.map((r) => r.claim_id));
+    const targetIds = new Set(targets.map((t) => t.claim_id));
+    const edges = (db.prepare("SELECT premise_id, claim_id FROM edges WHERE job_id IS NULL").all() as { premise_id: string; claim_id: string }[]).filter(
+      (e) => memberIds.has(e.premise_id) && memberIds.has(e.claim_id),
+    );
+    const premiseOf = new Map<string, string[]>();
+    for (const e of edges) {
+      if (targetIds.has(e.premise_id)) continue;
+      const list = premiseOf.get(e.claim_id);
+      if (list) list.push(e.premise_id);
+      else premiseOf.set(e.claim_id, [e.premise_id]);
+    }
+    const rowById = new Map(rows.map((r) => [r.claim_id, r]));
+    const keys = new Set<string>();
+    const names = new Set<string>();
+    const targetKey = new Map<string, string>();
+    const uniqueName = (raw: string, i: number) => {
+      const base = clamp(raw, 55, `Milestone ${i + 1}`);
+      let name = base;
+      for (let n = 2; names.has(name.toLowerCase()); n++) name = `${base.slice(0, 50)} (${n})`;
+      names.add(name.toLowerCase());
+      return name;
+    };
+    const branchOf = new Map<string, string>();
+    for (const t of targets) {
+      targetKey.set(t.claim_id, slugify(t.name, keys));
+      branchOf.set(t.claim_id, t.claim_id);
+    }
+    // Walk backward from each target in order to assign every non-target claim to its first owning branch.
+    const reachedFrom = new Map<string, string[]>();
+    for (const t of targets) {
+      const seen = new Set<string>([t.claim_id]);
+      const stack = [t.claim_id];
+      const ownPremises: string[] = [];
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        for (const p of premiseOf.get(id) ?? []) {
+          if (seen.has(p)) continue;
+          seen.add(p);
+          stack.push(p);
+          ownPremises.push(p);
+          if (!branchOf.has(p)) branchOf.set(p, t.claim_id);
+        }
+      }
+      reachedFrom.set(t.claim_id, ownPremises);
+    }
+    for (const r of rows) if (!branchOf.has(r.claim_id)) branchOf.set(r.claim_id, targets[0]!.claim_id);
+
+    // Acyclic target-to-target order links.
+    const afterMap = new Map<string, string[]>(targets.map((t) => [targetKey.get(t.claim_id)!, []]));
+    const reachesKey = (from: string, want: string): boolean => {
+      const seen = new Set<string>([from]);
+      const stack = [from];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (cur === want) return true;
+        for (const nxt of afterMap.get(cur) ?? []) {
+          if (!seen.has(nxt)) {
+            seen.add(nxt);
+            stack.push(nxt);
+          }
+        }
+      }
+      return false;
+    };
+    for (const e of edges) {
+      if (!targetIds.has(e.premise_id) || !targetIds.has(e.claim_id)) continue;
+      const before = targetKey.get(e.premise_id)!;
+      const after = targetKey.get(e.claim_id)!;
+      const list = afterMap.get(after)!;
+      if (before !== after && !list.includes(before) && !reachesKey(before, after)) list.push(before);
+    }
+
+    const milestones = targets.map((t, i) => {
+      const key = targetKey.get(t.claim_id)!;
+      const name = uniqueName(t.name, i);
+      const canDo = clamp(t.can_do ?? t.statement, 200, name);
+      const preview: string[] = [];
+      for (const pid of reachedFrom.get(t.claim_id) ?? []) {
+        const label = clamp(rowById.get(pid)!.name, 120, "");
+        if (label.length >= 2 && !preview.includes(label)) preview.push(label);
+        if (preview.length === 3) break;
+      }
+      const fallbacks = [clamp(`Core ideas behind ${name}`, 120, "Core ideas"), clamp(`Apply ${name} in practice`, 120, "Apply in practice")];
+      for (const fb of fallbacks) {
+        if (preview.length >= 2) break;
+        if (!preview.includes(fb)) preview.push(fb);
+      }
+      return { key, name, statement: t.statement, canDo, preview, after: afterMap.get(key)!, claimId: t.claim_id };
     });
+
+    const isDone = g.stage === "done";
+    const passStmt = db.prepare(
+      `SELECT created_at FROM evidence
+       WHERE claim_id = ? AND goal_id = ? AND revoked_at IS NULL
+         AND type IN ('checked_correct', 'explained_back', 'recalled')
+         AND (confidence IS NULL OR CAST(confidence AS INTEGER) >= 3)
+         AND (card_kind IN ('check', 'probe') OR card_kind IS NULL)
+       ORDER BY created_at DESC LIMIT 1`,
+    );
+    const otherGoalStmt = db.prepare("SELECT 1 FROM goal_claims WHERE claim_id = ? AND goal_id <> ? LIMIT 1");
+    const updateGc = db.prepare(
+      `UPDATE goal_claims SET branch = ?, owned = ?, milestone_order = ?, expanded = ?,
+         measure_from = ?, measured_at = ?, reached_at = ?, stuck = 0, attempt_from = ?, check_pending = 0
+       WHERE goal_id = ? AND claim_id = ?`,
+    );
+    let allReached = true;
+    for (const [order, t] of targets.entries()) {
+      const pass = passStmt.get(t.claim_id, g.id) as { created_at: string } | undefined;
+      const reachedAt = isDone ? (pass?.created_at ?? g.closed_at ?? g.updated_at) : (pass?.created_at ?? null);
+      if (!reachedAt) allReached = false;
+      const owned = otherGoalStmt.get(t.claim_id, g.id) ? 0 : 1;
+      updateGc.run(
+        t.claim_id,
+        owned,
+        order,
+        1,
+        isDone ? (g.measure_from ?? g.created_at) : null,
+        isDone ? g.updated_at : null,
+        reachedAt,
+        isDone ? g.created_at : null,
+        g.id,
+        t.claim_id,
+      );
+    }
+    for (const r of rows) {
+      if (targetIds.has(r.claim_id)) continue;
+      const owned = otherGoalStmt.get(r.claim_id, g.id) ? 0 : 1;
+      updateGc.run(branchOf.get(r.claim_id)!, owned, null, 0, null, null, null, null, g.id, r.claim_id);
+    }
+    db.prepare(
+      `UPDATE evidence SET target_id = (SELECT branch FROM goal_claims WHERE goal_id = evidence.goal_id AND claim_id = evidence.claim_id)
+       WHERE goal_id = ? AND target_id IS NULL`,
+    ).run(g.id);
+
+    const rev = Math.max(g.scope_revision || 0, 1);
+    const outline = {
+      subject: clamp(chat?.title ?? g.title, 48, "Goal"),
+      capstone: null,
+      milestones,
+      brief: g.title,
+      startedAt: g.created_at,
+      startedRevision: rev,
+    };
+    const closed = isDone || allReached;
+    db.prepare(
+      `UPDATE goals SET stage = ?, outline = ?, scope_revision = ?, current_milestone_id = NULL, current_claim_id = NULL,
+         check_due = NULL, capstone_claim_id = NULL, capstone_rubric = NULL, closed_reason = ?, closed_at = ?
+       WHERE id = ?`,
+    ).run(closed ? "done" : "teach", JSON.stringify(outline), rev, closed ? "reached" : null, closed ? (g.closed_at ?? g.updated_at) : null, g.id);
   }
 }
 
 const open = new WeakSet<Db>();
-/** Runs `fn` in one transaction; nested calls join the outer one. */
+// Nested calls join the outer transaction.
 export function transaction<T>(db: Db, fn: () => T): T {
   if (open.has(db)) return fn();
   db.exec("BEGIN IMMEDIATE");
@@ -481,5 +586,5 @@ export function transaction<T>(db: Db, fn: () => T): T {
   }
 }
 
-/** Tables whose rows a job writes as pending (job_id set) until it commits. */
+// Rows a job writes stay pending (job_id set) until it commits.
 export const PENDING_TABLES = ["claims", "edges", "claim_sources", "evidence", "goal_claims", "goal_log"] as const;

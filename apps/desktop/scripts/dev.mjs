@@ -1,4 +1,3 @@
-// Dev loop: Vite for the renderer, esbuild watch for main/preload, Electron pointed at Vite.
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +21,6 @@ vite.on("exit", () => {
   viteExited = true;
 });
 
-// Electron gives this URL the app bridge, so make sure it's our Vite and not another local server.
 async function waitFor(target) {
   for (let i = 0; i < 100; i++) {
     if (viteExited) break;

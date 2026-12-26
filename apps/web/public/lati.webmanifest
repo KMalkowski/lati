@@ -1,0 +1,10 @@
+{
+  "name": "Lati",
+  "short_name": "Lati",
+  "display": "standalone",
+  "start_url": "/",
+  "scope": "/",
+  "background_color": "#fbfcf9",
+  "theme_color": "#216c51",
+  "icons": [{ "src": "/lati.png", "sizes": "512x512", "type": "image/png" }]
+}

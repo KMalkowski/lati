@@ -5,18 +5,14 @@ import path from "node:path";
 export const CODE_MS = 10 * 60 * 1000;
 const MAX_TRIES = 5;
 export const REUSABLE_MS = 30 * 24 * 60 * 60 * 1000;
-/** Letters and digits that can't be mistaken for each other. */
 const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
-/** Marks the reusable code's entry among the stored sessions. No session's key (a bare hash) starts with it. */
+/** No session's key (a bare hash) starts with it. */
 const REUSABLE = "code:";
 export const SESSION_MS = 180 * 24 * 60 * 60 * 1000;
 
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
 
-/**
- * Who may use Lati from other devices. A code, made on this computer, signs a browser in; the browser then holds a
- * session token. Only hashes of the tokens and of the reusable code are stored, so the file can't be used to sign in.
- */
+/** Only hashes are stored, so the file can't be used to sign in. */
 export class WebAccess {
   private code: { hash: string; expires: number; tries: number } | null = null;
   private sessions: Record<string, number>;
@@ -33,17 +29,13 @@ export class WebAccess {
     }
   }
 
-  /** A new code: works once, for ten minutes, and replaces the one before it. */
   newCode(): string {
     const code = String(randomInt(100_000_000)).padStart(8, "0");
     this.code = { hash: hash(code), expires: this.now() + CODE_MS, tries: 0 };
     return code;
   }
 
-  /**
-   * A code that works any number of times for 30 days, and replaces the reusable one before it. It's long enough
-   * (about 59 bits) that guessing is hopeless, so wrong tries don't cancel it: otherwise anyone could.
-   */
+  /** About 59 bits, so wrong tries don't cancel it: otherwise anyone could. */
   newReusableCode(): string {
     const code = Array.from({ length: 12 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
     const rest = Object.entries(this.sessions).filter(([key]) => !key.startsWith(REUSABLE));
@@ -51,7 +43,7 @@ export class WebAccess {
     return code;
   }
 
-  /** A session token for a right code, or null. Five wrong tries cancel the one-time code. */
+  /** Five wrong tries cancel the one-time code: eight digits can be guessed. */
   signIn(raw: string): string | null {
     const input = raw.toLowerCase().replace(/[^a-z0-9]/g, "");
     const reusable = REUSABLE + hash(input);
@@ -83,7 +75,6 @@ export class WebAccess {
     return Object.hasOwn(this.sessions, key) && this.sessions[key]! > this.now();
   }
 
-  /** Signs every device out, and cancels every code. */
   revokeAll(): void {
     this.code = null;
     this.save({});

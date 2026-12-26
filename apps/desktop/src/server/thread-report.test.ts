@@ -1,48 +1,42 @@
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ProviderService } from "@lati/providers";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
-import { LatiApp } from "./app.ts";
 import { listThreads, threadReport } from "./thread-report.ts";
+import { LIMITS, addAnswer, openApp, seedTree, tempDir } from "./test-support.ts";
 
-const idle: ProviderService = {
-  id: "claude",
-  detect: () => Effect.succeed({ id: "claude", name: "Fake", installed: true, version: "test", path: "/fake", authenticated: true, message: null }),
+const noTurns: ProviderService = {
+  limits: LIMITS,
+  detect: () => Effect.succeed({ id: "claude", name: "Fake", installed: true, version: "test", path: "/fake", authenticated: true, ready: true, message: null }),
   runTurn: () => {
     throw new Error("no turns in these tests");
   },
 };
 
+/** A goal with one answered measure card, a failed job, an idea set aside, and the evidence the answer left. */
 function setup() {
-  const dir = mkdtempSync(path.join(tmpdir(), "lati-thread-"));
-  const app = new LatiApp(dir, idle, Promise.resolve({}), { homeDir: dir, pickFolder: async () => null, pickSaveFile: async () => null }, () => {});
-  return { app, dir };
-}
-
-/** A goal with one answered measure card, a failed job, and the evidence the answer left. */
-function seed(app: LatiApp) {
-  const repo = app.repo;
-  const claim = repo.insertClaim({ name: "Packets", statement: "All internet data travels in packets.", jobId: null });
-  const chat = repo.insertChat("goal", "Understand routing");
-  const goal = repo.insertGoal(chat.id, "How does data find its way across the internet?");
-  repo.setChatGoal(chat.id, goal.id);
-  repo.addGoalClaim(goal.id, claim.id, "target", 0, null);
-  const premise = repo.insertClaim({ name: "Addresses", statement: "Every host has an IP address.", jobId: null });
-  repo.insertEdge(premise.id, claim.id, null);
-  repo.addGoalClaim(goal.id, premise.id, "draft", 1, null);
-  repo.logGoalChange(goal.id, premise.id, "parked", null);
-  const job = repo.insertJob(chat.id, "measure", { measure: "abc123" }, { type: "continue" });
+  const dir = tempDir();
+  const app = openApp(noTurns, { dir });
+  const { repo } = app;
+  const { chatId, goalId, ids } = seedTree(repo, {
+    at: "measure",
+    title: "How does data find its way across the internet?",
+    milestones: ["Routing"],
+    ideas: { Packets: ["Routing"], Addresses: ["Packets"] },
+  });
+  repo.renameChat(chatId, "Understand routing");
+  repo.logGoalChange(goalId, ids.Addresses!, "parked", null);
+  const job = repo.insertJob(chatId, "measure", { measure: "abc123" }, { type: "continue" });
   repo.updateJob(job, { status: "failed", error: "stalled: no reply for 3 minutes" });
-  repo.insertMessage(chat.id, "tutor", [
+  repo.insertMessage(chatId, "tutor", [
     {
       type: "card",
       card: {
         id: "01M8W4DTVQG1CQDVY36XMN9QDA",
         kind: "measure",
-        claimIds: [claim.id],
+        claimIds: [ids.Packets!],
         question: "How is an email sent?",
         choices: ["In packets", "As one stream"],
         answer: { text: "", choice: "As one stream", confidence: 4, reasoning: "it's one message", dontKnow: false },
@@ -50,22 +44,22 @@ function seed(app: LatiApp) {
         feedback: "It's split into packets.",
         modelSolution: "In packets",
         material: "| Layer | Unit |\n|---|---|\n| IP | packet |",
+        targetId: ids.Routing!,
       },
     },
   ]);
-  repo.insertEvidence({ claimId: claim.id, type: "checked_wrong", confidence: 4, chatId: chat.id, goalId: goal.id, cardKind: "measure", note: null, jobId: null });
-  repo.setProviderSession(chat.id, "sess-2");
-  return { chat, goal, claim };
+  addAnswer(repo, goalId, ids.Packets!, "measure", "wrong");
+  repo.setProviderSession(chatId, "sess-2");
+  return { app, dir, chatId };
 }
 
 describe("thread report", () => {
   it("tells the whole thread: goal, plan, cards with answers, jobs, evidence and the tutor's transcript", () => {
-    const { app, dir } = setup();
-    const { chat } = seed(app);
+    const { app, dir, chatId } = setup();
+    app.repo.insertMessage(chatId, "tutor", [{ type: "outline", revision: 1, outline: { ...app.repo.goal(app.repo.chat(chatId)!.goalId!)!.outline!, reading: "You want the basics." } }, { type: "milestone", event: "stuck", key: "Routing" }]);
     app.repo.saveSetting("claudeProxyToken", "sk-never-print-this");
-    // Claude Code's transcript for the tutor's working folder.
     const claudeDir = path.join(dir, "claude");
-    const project = path.join(claudeDir, "projects", path.join(dir, "sessions", chat.id).replace(/[^a-zA-Z0-9]/g, "-"));
+    const project = path.join(claudeDir, "projects", path.join(dir, "sessions", chatId).replace(/[^a-zA-Z0-9]/g, "-"));
     mkdirSync(project, { recursive: true });
     const lines = [
       { type: "user", timestamp: "2026-12-01T10:00:00Z", message: { role: "user", content: "Ask the next measure question." } },
@@ -96,22 +90,23 @@ describe("thread report", () => {
     ];
     writeFileSync(path.join(project, "sess-2.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
 
-    const db = new DatabaseSync(path.join(dir, "lati.db"), { readOnly: true });
-    // The job's span covers the transcript, so its lines are tagged with it.
-    db.close();
     const rw = new DatabaseSync(path.join(dir, "lati.db"));
+    // The job's span covers the transcript, so the transcript is tagged with it.
     rw.prepare("UPDATE jobs SET created_at = '2026-12-01T09:59:59.000Z', updated_at = '2026-12-01T10:01:00.000Z'").run();
     // A side question queued while the measure job ran: it waits, so the transcript stays the measure job's.
     rw.prepare(
       "INSERT INTO jobs (id, chat_id, kind, status, prompt_versions, input, created_at, updated_at) VALUES ('01M8W4DTVQG1CQDVY36XMN9QDB', ?, 'chat', 'done', '{}', '{}', '2026-12-01T10:00:03.000Z', '2026-12-01T10:02:00.000Z')",
-    ).run(chat.id);
+    ).run(chatId);
     rw.prepare("INSERT INTO prompts (id, body, base_hash, created_at, updated_at) VALUES ('grade', 'Grade gently.', 'x', '2026-12-01T09:00:00Z', '2026-12-01T09:00:00Z')").run();
     rw.close();
     const ro = new DatabaseSync(path.join(dir, "lati.db"), { readOnly: true });
-    const report = threadReport(ro, chat.id, { dataDir: dir, claudeDir, maxText: 3000, prompts: true });
+    const report = threadReport(ro, chatId, { dataDir: dir, claudeDir, maxText: 3000, prompts: true });
+    expect(report).toContain("  - Routing: Routing: asking where they are");
+    expect(report).toContain("(outline) How does data find its way across the internet?: Routing\n    You want the basics.");
+    expect(report).toContain("(milestone Routing stuck)");
     expect(report).toContain("How does data find its way across the internet?");
-    expect(report).toMatch(/\[target d0\] Packets \([0-9A-Z]{26}\): All internet data travels in packets\.\n\s+last evidence: checked_wrong @4 \(measure\), [\d-]+ [\d:]+; 1 in all; rests on: Addresses/);
-    expect(report).toMatch(/\[draft d1\] Addresses .*\n\s+set aside; no evidence/);
+    expect(report).toMatch(/\[draft d1\] Packets \([0-9A-Z]{26}\): Packets holds here\.\n\s+last evidence: checked_wrong @5 \(measure\), [\d-]+ [\d:]+; 1 in all; rests on: Addresses/);
+    expect(report).toMatch(/\[draft d2\] Addresses .*\n\s+set aside; no evidence/);
     expect(report).toContain("PLAN parked: Addresses");
     expect(report).toContain('prompts: {"measure":"abc123"}');
     expect(report).toContain("CARD measure 01M8W4DTVQG1CQDVY36XMN9QDA on: Packets (");
@@ -143,49 +138,18 @@ describe("thread report", () => {
     expect(report).toContain("TUTOR:\n    Let me fix that.");
     expect(report).not.toContain("sk-never-print-this");
     expect(() => threadReport(ro, "01M8W4DTVQG1CQDVY36XMN9QDZ", { dataDir: dir, claudeDir: null, maxText: 0 })).toThrow(/No chat/);
+    ro.close();
   });
 
   it("lists recent threads with their failed jobs and misses", () => {
-    const { app, dir } = setup();
-    const { chat } = seed(app);
+    const { app, dir, chatId } = setup();
     app.repo.insertChat("free", "A side chat");
-    // A job the app never finished (it stopped mid-run) isn't reported as ended.
-    app.repo.insertJob(chat.id, "teach", {}, { type: "continue" });
+    app.repo.insertJob(chatId, "teach", {}, { type: "continue" });
     const db = new DatabaseSync(path.join(dir, "lati.db"), { readOnly: true });
     const list = listThreads(db);
-    expect(list).toMatch(new RegExp(`${chat.id} .*goal:draft .*Understand routing {2}\\(1 failed jobs, 1 misses\\)`));
+    expect(list).toMatch(new RegExp(`${chatId} .*goal:teach .*Understand routing {2}\\(1 failed jobs, 1 misses\\)`));
     expect(list).toContain("A side chat");
-    expect(threadReport(db, chat.id, { dataDir: dir, claudeDir: null, maxText: 0 })).toMatch(/JOB teach → running, 0 turns, still running: last update/);
-  });
-});
-
-describe("deleting chats", () => {
-  it("deletes a goal whose first job hasn't started, and nothing brings its runtime back", async () => {
-    const { app } = setup();
-    const chatId = app.engine.createGoal("Understand routing");
-    await app.handle("chats.delete", { chatIds: [chatId] });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(app.repo.chat(chatId)).toBeNull();
-    expect(app.engine["runtimes"].size).toBe(0);
-  });
-
-  it("deletes several chats at once, with their goals and tutor folders, and leaves the rest", async () => {
-    const { app, dir } = setup();
-    const { chat, goal, claim } = seed(app);
-    const practice = app.repo.insertChat("practice", "Practice");
-    const kept = app.repo.insertChat("free", "Keep me");
-    for (const id of [chat.id, practice.id]) mkdirSync(path.join(dir, "sessions", id), { recursive: true });
-
-    await app.handle("chats.delete", { chatIds: [chat.id, practice.id] });
-    expect(app.repo.chat(chat.id)).toBeNull();
-    expect(app.repo.chat(practice.id)).toBeNull();
-    expect(app.repo.goal(goal.id)).toBeNull();
-    expect(app.repo.chat(kept.id)).not.toBeNull();
-    expect(existsSync(path.join(dir, "sessions", chat.id))).toBe(false);
-    // Idle chats leave nothing behind in the engine.
-    expect(app.engine["runtimes"].size).toBe(0);
-    // What was learned stays in the graph.
-    expect(app.repo.claims([claim.id])).toHaveLength(1);
-    await expect(app.handle("chats.delete", { chatIds: [chat.id] })).rejects.toThrow(/not found/);
+    expect(threadReport(db, chatId, { dataDir: dir, claudeDir: null, maxText: 0 })).toMatch(/JOB teach → running, 0 turns, still running: last update/);
+    db.close();
   });
 });

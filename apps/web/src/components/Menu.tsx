@@ -200,7 +200,7 @@ export function Menu({
       {...(marker ? { [`data-${marker}`]: "" } : {})}
       onContextMenu={(e) => e.preventDefault()}
       style={{ left: pos?.left ?? -9999, top: pos?.top ?? -9999, minWidth: anchor.width }}
-      className={cx("no-drag fixed z-50 min-w-44 rounded-lg outline-none border border-line bg-surface p-1 shadow-lg", described && "w-max max-w-[300px]")}
+      className={cx("no-drag fixed z-50 min-w-44 rounded-lg outline-none border border-line bg-surface p-1 shadow-lg", described && "w-max max-w-[min(300px,calc(100vw-16px))]")}
     >
       {items.map((item, i) =>
         item === "separator" ? (
@@ -223,7 +223,7 @@ export function Menu({
               requestAnimationFrame(() => item.onSelect({ keyboard }));
             }}
             className={cx(
-              "flex w-full gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] outline-none enabled:hover:bg-raised focus-visible:bg-raised disabled:cursor-default",
+              "flex w-full gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] outline-none max-md:py-2.5 max-md:text-[15px] enabled:hover:bg-raised focus-visible:bg-raised disabled:cursor-default",
               item.description ? "items-start" : "items-center whitespace-nowrap",
               item.disabled ? "text-ink-3" : item.danger ? "text-danger" : "text-ink-2 hover:text-ink focus-visible:text-ink",
             )}

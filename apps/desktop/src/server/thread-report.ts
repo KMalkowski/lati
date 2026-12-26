@@ -3,24 +3,12 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
-/**
- * A plain-text account of one chat (a "thread"), for working out what went wrong in it: the goal and its plan,
- * every message and card with the learner's answer and the verdict, each tutor job with its outcome and the prompt
- * versions it ran, plan changes, the evidence the chat recorded, and the tutor's own Claude Code transcript (Lati's
- * prompts, the tutor's thinking, tool calls and tool results).
- *
- * Read-only, and it never reads the settings table (that's where the proxy token lives).
- *
- * `pnpm thread` runs this file with plain Node (type stripping only): keep it to erasable TypeScript and node: imports.
- */
-
 type Row = Record<string, unknown>;
 
 const s = (v: unknown): string => (v === null || v === undefined ? "" : String(v));
 const clip = (text: string, max: number): string => (max > 0 && text.length > max ? `${text.slice(0, max)}… [${text.length - max} more chars]` : text);
 const indent = (text: string, by = "    "): string => text.replace(/\n/g, `\n${by}`);
 const time = (iso: unknown): string => s(iso).replace("T", " ").slice(0, 19);
-/** Confidence is stored as text ("4.0"); shown as the 1–5 step it is, and flagged when it makes a right answer a guess. */
 const conf = (v: unknown): string => {
   if (v === null || v === undefined || v === "") return "";
   const n = Number(v);
@@ -34,13 +22,9 @@ const duration = (from: unknown, to: unknown): string => {
 };
 
 export interface ReportOptions {
-  /** Where Claude Code keeps session transcripts (`~/.claude` unless CLAUDE_CONFIG_DIR says otherwise); null skips them. */
   claudeDir: string | null;
-  /** The app's data folder: the tutor ran with `<dataDir>/sessions/<chatId>` as its working folder. */
   dataDir: string;
-  /** Longest tool result, prompt or thinking block shown in full (0: no limit). */
   maxText: number;
-  /** Also print the text of tutor prompts edited in Settings (it holds no secrets). */
   prompts?: boolean;
 }
 
@@ -48,7 +32,6 @@ export function defaultClaudeDir(env: Record<string, string | undefined> = proce
   return env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude");
 }
 
-/** Reads in one snapshot, so a tutor job committing mid-report can't mix before and after. */
 function snapshot<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN");
   try {
@@ -58,7 +41,6 @@ function snapshot<T>(db: DatabaseSync, fn: () => T): T {
   }
 }
 
-/** Recent chats, newest first, with what's worth a look: failed jobs and wrong answers. */
 export function listThreads(db: DatabaseSync, limit = 50): string {
   const rows = db
     .prepare(
@@ -103,7 +85,6 @@ function databaseSection(db: DatabaseSync, chatId: string, opts: ReportOptions):
   out.push(`# ${s(chat.title)}`, "");
   out.push(`- chat: ${chatId} (${s(chat.kind)})`, `- created ${time(chat.created_at)}, last change ${time(chat.updated_at)} (all times UTC)`);
   if (chat.focus) out.push(`- practice focus: ${(JSON.parse(s(chat.focus)) as string[]).map(nameOf).join("; ")}`);
-  // A tutor prompt edited in Settings explains behaviour the stock prompts wouldn't produce.
   const edited = db.prepare("SELECT id, body, updated_at FROM prompts ORDER BY id").all() as Row[];
   out.push(
     `- edited tutor prompts on this Mac: ${edited.length === 0 ? "none" : `${edited.map((p) => `${s(p.id)} (${time(p.updated_at)})`).join(", ")}${opts.prompts ? " (text below)" : "; --prompts shows their text"}`}`,
@@ -114,9 +95,14 @@ function databaseSection(db: DatabaseSync, chatId: string, opts: ReportOptions):
   if (goal) {
     out.push("", "## Goal", "", `"${s(goal.title)}"`, "");
     out.push(
-      `- goal: ${s(goal.id)}; stage: ${s(goal.stage)}; dates: ${time(goal.start_date) || "none"} → ${goal.no_date ? "no date" : s(goal.end_date) || "none"}`,
-      `- measuring counted from: ${time(goal.measure_from) || "the start"}; teaching now: ${goal.current_claim_id ? nameOf(s(goal.current_claim_id)) : "none"}`,
+      `- goal: ${s(goal.id)}; stage: ${s(goal.stage)}${goal.closed_reason ? ` (${s(goal.closed_reason)} ${time(goal.closed_at)})` : ""}`,
+      `- milestone: ${goal.current_milestone_id ? nameOf(s(goal.current_milestone_id)) : "none"}; teaching now: ${goal.current_claim_id ? nameOf(s(goal.current_claim_id)) : "none"}`,
     );
+    for (const m of (JSON.parse(s(goal.outline) || "{}") as { milestones?: OutlinedMilestone[] }).milestones ?? []) {
+      const row = m.claimId ? (db.prepare("SELECT expanded, measured_at, reached_at, stuck FROM goal_claims WHERE goal_id = ? AND claim_id = ?").get(s(goal.id), m.claimId) as Row | undefined) : undefined;
+      const state = m.dropped ? "dropped" : !row ? "not started" : row.reached_at ? `reached ${time(row.reached_at)}` : goal.closed_at ? "not reached" : row.stuck ? "stuck" : row.measured_at ? "teaching" : row.expanded ? "asking where they are" : "not drafted";
+      out.push(`  - ${m.key}: ${m.name}${m.after.length > 0 ? ` (after ${m.after.join(", ")})` : ""}: ${state}`);
+    }
     const plan = db
       .prepare(
         `SELECT gc.claim_id, gc.role, gc.depth, gc.job_id, gc.proposed_for, c.statement
@@ -125,7 +111,6 @@ function databaseSection(db: DatabaseSync, chatId: string, opts: ReportOptions):
       .all(s(goal.id)) as Row[];
     const inPlan = new Set(plan.map((p) => s(p.claim_id)));
     const parked = new Set<string>();
-    // Replayed in the app's order (a job's rows take its commit time).
     for (const l of db.prepare("SELECT claim_id, change FROM goal_log WHERE goal_id = ? AND job_id IS NULL ORDER BY created_at, id").all(s(goal.id)) as Row[]) {
       if (l.change === "parked") parked.add(s(l.claim_id));
       if (l.change === "unparked") parked.delete(s(l.claim_id));
@@ -153,11 +138,9 @@ function databaseSection(db: DatabaseSync, chatId: string, opts: ReportOptions):
     }
   }
 
-  // Messages, tutor jobs and plan changes on one timeline: what the learner saw, which run produced it.
   const messages = db.prepare("SELECT * FROM messages WHERE chat_id = ? ORDER BY id").all(chatId) as Row[];
   const jobs = db.prepare("SELECT * FROM jobs WHERE chat_id = ? ORDER BY id").all(chatId) as Row[];
   const changes = goal ? (db.prepare("SELECT * FROM goal_log WHERE goal_id = ? AND job_id IS NULL ORDER BY id").all(s(goal.id)) as Row[]) : [];
-  // By time, then id: a job's plan changes take its commit time, later than their ids say.
   const timeline = [
     ...messages.map((r) => ({ r, line: () => renderMessage(r, nameOf) })),
     ...jobs.map((r) => ({ r, line: () => renderJob(r, maxText) })),
@@ -187,19 +170,24 @@ function renderJob(j: Row, maxText: number): string {
   };
   const input = json(j.input);
   const versions = json(j.prompt_versions);
-  // Jobs record when they were queued and their last update, not when they started: a finished job's span includes
-  // any wait behind earlier jobs, and a job still marked running or queued hasn't ended (or the app stopped mid-run).
   const finished = j.status === "done" || j.status === "failed" || j.status === "cancelled";
   const span = duration(j.created_at, j.updated_at);
   const when = finished ? (span ? `, finished ${time(j.updated_at)} (${span} after it was queued)` : "") : `, still ${s(j.status)}: last update ${time(j.updated_at)}`;
   const lines = [`[${time(j.created_at)}] JOB ${s(j.kind)} → ${s(j.status)}, ${s(j.turns)} turns${when}, id ${s(j.id)}${j.error ? `\n    error: ${indent(s(j.error))}` : ""}`];
   if (input !== "{}") lines.push(`    input: ${clip(input, maxText)}`);
-  // What the learner may have glimpsed is no longer in the chat.
   if (j.error === "superseded") lines.push("    (superseded: the learner moved on, and all it wrote was taken out of the chat; the tutor transcript has it)");
-  else if (j.error === "retired") lines.push("    (retired: a failed, stopped or (in older data) superseded step, no longer offered for Retry)");
+  else if (j.error === "retired") lines.push("    (retired: a failed, or stopped step, no longer offered for Retry)");
   else if (j.status === "failed" || j.status === "cancelled") lines.push("    (any cards it asked were taken out of the chat when it stopped; the tutor transcript has them)");
   if (versions !== "{}") lines.push(`    prompts: ${versions}`);
   return lines.join("\n");
+}
+
+interface OutlinedMilestone {
+  key: string;
+  name: string;
+  after: string[];
+  claimId?: string;
+  dropped?: boolean;
 }
 
 interface CardLike {
@@ -213,12 +201,11 @@ interface CardLike {
   verdict?: string | null;
   feedback?: string | null;
   modelSolution?: string | null;
-  unconfirmed?: boolean;
 }
 
 function renderMessage(m: Row, nameOf: (id: string) => string): string {
   const head = `[${time(m.created_at)}] ${s(m.role).toUpperCase()}${m.job_id ? ` (job ${s(m.job_id)})` : ""}`;
-  let parts: { type: string; text?: string; tone?: string; card?: CardLike }[] = [];
+  let parts: { type: string; text?: string; tone?: string; card?: CardLike; outline?: { subject: string; milestones: OutlinedMilestone[]; reading?: string; question?: string }; event?: string; key?: string }[] = [];
   try {
     parts = JSON.parse(s(m.parts)) as typeof parts;
   } catch {
@@ -228,6 +215,11 @@ function renderMessage(m: Row, nameOf: (id: string) => string): string {
     if (p.type === "text") return `    ${indent(s(p.text))}`;
     if (p.type === "notice") return `    (notice, ${s(p.tone)}) ${indent(s(p.text))}`;
     if (p.type === "card" && p.card) return renderCard(p.card, nameOf);
+    if (p.type === "outline" && p.outline) {
+      const { subject, milestones, reading, question } = p.outline;
+      return `    (outline) ${subject}: ${milestones.map((x) => x.name).join(", ")}${[reading, question].filter(Boolean).map((t) => `\n    ${indent(s(t))}`).join("")}`;
+    }
+    if (p.type === "milestone") return `    (milestone ${s(p.key)} ${s(p.event)})`;
     return `    (${p.type})`;
   });
   return [head, ...body].join("\n");
@@ -250,39 +242,29 @@ function renderCard(c: CardLike, nameOf: (id: string) => string): string {
     if (a.text) lines.push(`    │ answer: ${indent(a.text, bar)}`);
     if (a.reasoning) lines.push(`    │ reasoning: ${indent(a.reasoning, bar)}`);
     if (a.confidence !== null && a.confidence !== undefined) lines.push(`    │ confidence: ${a.confidence}/5${a.confidence <= 2 ? " (a guess: a right answer doesn't count as known)" : ""}`);
-    // A problem card keeps only the latest attempt; each retry also leaves a USER message after the card.
     if (c.kind === "problem") lines.push("    │ (the latest attempt; earlier ones are only in the tutor transcript)");
   }
-  if (c.verdict) lines.push(`    │ verdict: ${c.verdict}${c.unconfirmed ? " (not counted yet: a lucky pick on a big idea)" : ""}`);
+  if (c.verdict) lines.push(`    │ verdict: ${c.verdict}`);
   if (c.feedback) lines.push(`    │ feedback: ${indent(c.feedback, bar)}`);
   lines.push("    └");
   return lines.join("\n");
 }
 
-/**
- * Where the tutor ran for a chat, in every spelling Claude Code may have filed it under: it sees the real path
- * (/tmp is /private/tmp on macOS), and the folder itself may be gone (the chat was deleted), so the data folder is
- * resolved rather than the session folder.
- */
 export function tutorFolders(dataDir: string, chatId: string): string[] {
   const given = path.resolve(dataDir);
   let real = given;
   try {
     real = realpathSync(given);
   } catch {
-    // The data folder is gone too; the spelling as given is all there is.
   }
   return [...new Set([real, given])].map((d) => path.join(d, "sessions", chatId));
 }
 
-/** Claude Code names a project folder after its working folder, with every character but [A-Za-z0-9] as "-". */
 export function claudeProjectDir(claudeDir: string, cwds: string[]): string | null {
   const projects = path.join(claudeDir, "projects");
   for (const dir of cwds) {
     const name = dir.replace(/[^a-zA-Z0-9]/g, "-");
     if (existsSync(path.join(projects, name))) return path.join(projects, name);
-    // Long paths are cut and given a hash suffix.
-    // Only when exactly one folder matches: guessing could print another chat's transcript.
     if (name.length > 200 && existsSync(projects)) {
       const hits = readdirSync(projects).filter((d) => d.startsWith(name.slice(0, 200)));
       if (hits.length === 1) return path.join(projects, hits[0]!);
@@ -291,11 +273,6 @@ export function claudeProjectDir(claudeDir: string, cwds: string[]): string | nu
   return null;
 }
 
-/**
- * The job a moment of the transcript belongs to. A chat runs its jobs one at a time, oldest first, so it's the
- * oldest job queued by then that hadn't finished; jobs queued behind it wait, and ones dropped before running
- * ("not sent") never ran.
- */
 function jobAt(queue: Row[], at: string): Row | undefined {
   const t = Date.parse(at);
   for (const j of queue) {
@@ -307,13 +284,11 @@ function jobAt(queue: Row[], at: string): Row | undefined {
   return undefined;
 }
 
-/** A web search or fetch result block: the pages a search found, the text a fetch read, or the error either hit. */
 function webResult(b: Row): string {
   const c = b.content as unknown;
   if (c && typeof c === "object" && !Array.isArray(c)) {
     const o = c as Row;
     if (s(o.type).endsWith("_error") || o.error_code) return `ERROR ${s(o.error_code) || s(o.type)}`;
-    // A fetch: its URL, then the document the tutor read (text, or a note for anything else).
     const doc = o.content && typeof o.content === "object" ? (o.content as Row) : null;
     const source = doc?.source && typeof doc.source === "object" ? (doc.source as Row) : null;
     const text = source && typeof source.data === "string" && source.type === "text" ? source.data : source ? `(${s(source.media_type || source.type)} document)` : "";
@@ -323,7 +298,6 @@ function webResult(b: Row): string {
   return JSON.stringify(c ?? "");
 }
 
-/** What a system entry says, from whichever fields it uses (API errors keep theirs in `error`, retries in counters). */
 function systemDetail(entry: Row): string {
   if (typeof entry.content === "string" && entry.content) return entry.content;
   const skip = new Set(["type", "subtype", "level", "timestamp", "uuid", "parentUuid", "logicalParentUuid", "sessionId", "cwd", "version", "gitBranch", "userType", "isSidechain", "isMeta", "entrypoint"]);
@@ -343,16 +317,13 @@ type Entry = {
 
 function transcriptSection(claudeDir: string, cwds: string[], currentSession: string, jobs: Row[], maxText: number): string {
   const dir = claudeProjectDir(claudeDir, cwds);
-  // Queue order: when each job was queued.
   const queue = jobs.toSorted((a, b) => Date.parse(s(a.created_at)) - Date.parse(s(b.created_at)) || (s(a.id) < s(b.id) ? -1 : s(a.id) > s(b.id) ? 1 : 0));
   const out = ["## Tutor transcripts (Claude Code sessions)", ""];
-  // Claude Code deletes old transcripts (cleanupPeriodDays, 30 days by default), so an old chat may have none.
   const gone = "Claude Code removes transcripts after cleanupPeriodDays (30 days by default), so older chats may have none.";
   if (!dir) {
     out.push(`None found for ${cwds[0]} under ${path.join(claudeDir, "projects")}. ${gone}`);
     return out.join("\n");
   }
-  // A redraft starts a fresh session; older ones stay, oldest first.
   const files = readdirSync(dir)
     .filter((f) => f.endsWith(".jsonl"))
     .map((f) => ({ f, at: statSync(path.join(dir, f)).mtimeMs }))
@@ -372,7 +343,6 @@ function transcriptSection(claudeDir: string, cwds: string[], currentSession: st
       }
       const lines = renderEntry(entry, session, maxText);
       if (lines.length === 0) continue;
-      // Which Lati job this belongs to, said once each time it changes (and only before something it said).
       const job = entry.timestamp ? jobAt(queue, entry.timestamp) : undefined;
       if (job && s(job.id) !== lastJob) {
         lastJob = s(job.id);
@@ -386,11 +356,9 @@ function transcriptSection(claudeDir: string, cwds: string[], currentSession: st
   return out.join("\n");
 }
 
-/** One transcript entry as report lines; none for bookkeeping entries. */
 function renderEntry(entry: Entry, session: { toolNames: Map<string, string>; model: string }, maxText: number): string[] {
   const at = time(entry.timestamp);
   const out: string[] = [];
-  // System entries carry API errors and retries: what explains a stall.
   if (entry.type === "system") {
     if (entry.level === "error" || entry.level === "warning" || /error|retry/i.test(s(entry.subtype))) {
       out.push(`[${at}] SYSTEM ${s(entry.subtype || entry.level)}: ${indent(clip(systemDetail(entry as Row), maxText))}`);
@@ -398,7 +366,6 @@ function renderEntry(entry: Entry, session: { toolNames: Map<string, string>; mo
     return out;
   }
   if ((entry.type !== "user" && entry.type !== "assistant") || entry.isMeta) return out;
-  // A turn that ended on an API error (rate limit, overload) says so on the entry itself.
   if (entry.type === "assistant" && entry.error) out.push(`[${at}] API ERROR: ${indent(clip(typeof entry.error === "string" ? entry.error : JSON.stringify(entry.error), maxText))}`);
   if (entry.type === "assistant" && entry.message?.model && entry.message.model !== session.model) {
     session.model = entry.message.model;
@@ -413,7 +380,6 @@ function renderEntry(entry: Entry, session: { toolNames: Map<string, string>; mo
       session.toolNames.set(s(b.id), s(b.name));
       out.push(`[${at}] WEB TOOL ${s(b.name)}: ${indent(clip(JSON.stringify(b.input), maxText))}`);
     } else if (s(b.type).endsWith("_tool_result") && b.type !== "tool_result") {
-      // What a web search or fetch came back with: the pages behind a tutor's answer, or why it failed.
       out.push(`[${at}] WEB RESULT (${session.toolNames.get(s(b.tool_use_id)) ?? s(b.type)}): ${indent(clip(webResult(b), maxText))}`);
     } else if (b.type === "tool_use") {
       session.toolNames.set(s(b.id), s(b.name));

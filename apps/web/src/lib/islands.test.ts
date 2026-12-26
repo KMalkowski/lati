@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { layoutIslands, onTrail, pathThrough, trailOf } from "./islands.ts";
 
 const topics = [{ id: "a" }, { id: "b" }, { id: "c" }];
-// a: a chain a1 → a2 → a3 plus a fork a1 → a4, and two loose claims; b: a pair; c: one loose claim.
 const nodes = [
   ...["a1", "a2", "a3", "a4", "a5", "a6"].map((id) => ({ id, topicId: "a" })),
   { id: "b1", topicId: "b" },

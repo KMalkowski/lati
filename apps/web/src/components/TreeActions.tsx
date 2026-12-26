@@ -1,9 +1,9 @@
 import type { ChatView, GoalView } from "@lati/contracts";
 import { useState, type ReactNode } from "react";
+import { useAction } from "../lib/action.ts";
 import { rpc } from "../lib/rpc.ts";
 import { joinNames, keptMilestones, milestoneName, plural } from "../lib/tree.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
-import { toast } from "./Toaster.tsx";
 
 interface Ask {
   title: string;
@@ -14,39 +14,22 @@ interface Ask {
   run: () => Promise<unknown>;
 }
 
-const say = (e: unknown) => toast(e instanceof Error ? e.message : String(e));
-
-/**
- * Why a milestone (or the final task) can't start right now, or null: a step only switches once the tutor is idle
- * and the open card is answered or skipped.
- */
 export function startBlocked(view: Pick<ChatView, "job" | "openCardId">): string | null {
   if (view.job) return "Wait for the tutor to finish";
   if (view.openCardId) return "Answer or skip the open card first";
   return null;
 }
 
-/**
- * A tree goal's actions, shared by the Plan tab, the milestone cards, the paused bar and the menus: each one says why
- * it failed in a toast, and the ones that drop or close something ask first.
- */
 export function useTreeActions(goal: GoalView | null) {
   const [ask, setAsk] = useState<Ask | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [running, setRunning] = useState<string | null>(null);
+  const action = useAction((p: () => Promise<unknown>) => p());
   const goalId = goal?.goal.id ?? "";
   const tree = goal?.tree ?? null;
 
-  const run = async (key: string, p: () => Promise<unknown>): Promise<boolean> => {
-    setBusy(key);
-    try {
-      await p();
-      return true;
-    } catch (e) {
-      say(e);
-      return false;
-    } finally {
-      setBusy(null);
-    }
+  const run = (name: string, p: () => Promise<unknown>) => {
+    setRunning(name);
+    return action.run(p);
   };
 
   const startMilestone = (key: string) => run(`start:${key}`, () => rpc("goals.milestone", { goalId, key, action: "start" }));
@@ -109,7 +92,7 @@ export function useTreeActions(goal: GoalView | null) {
     />
   );
 
-  return { startMilestone, retry, startCapstone, keepGoing, addMilestones, askDrop, askWrapUp, busy, dialog };
+  return { startMilestone, retry, startCapstone, keepGoing, addMilestones, askDrop, askWrapUp, busy: action.busy ? running : null, dialog };
 }
 
 export type TreeActions = ReturnType<typeof useTreeActions>;

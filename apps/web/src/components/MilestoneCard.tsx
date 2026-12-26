@@ -1,12 +1,12 @@
 import type { GoalView, MessagePart, MilestoneView, TreeView } from "@lati/contracts";
 import { AlertTriangle, Check, Lock, Map as MapIcon, PauseCircle, Play, RotateCcw } from "lucide-react";
-import { Fragment } from "react";
 import { cx } from "../lib/format.ts";
 import { joinNames, keptMilestones, lowerFirst, nextUp, plural, unlockedBy, type NextUp } from "../lib/tree.ts";
 import type { TreeActions } from "./TreeActions.tsx";
+import { Confetti } from "./Celebration.tsx";
 
-const PRIMARY = "inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-semibold text-accent-ink transition hover:opacity-90 disabled:opacity-60";
-const SECONDARY = "inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-[13px] text-ink transition hover:border-line-strong disabled:opacity-60";
+const PRIMARY = "tap inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60";
+const SECONDARY = "tap inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-[13px] text-ink transition hover:border-line-strong disabled:opacity-60";
 
 /**
  * A milestone reached, or stuck, drawn from the live goal: what you can do now, what it unlocks and where every
@@ -17,6 +17,7 @@ export function MilestoneCard(props: {
   goal: GoalView | null;
   /** The chat's latest milestone card: only it can still offer the next step. */
   latest: boolean;
+  celebrate?: boolean;
   actions: TreeActions;
   blocked: string | null;
   onOpenPlan: () => void;
@@ -35,10 +36,9 @@ export function MilestoneCard(props: {
     }
     return (
       <section className="rise rounded-xl border border-parked/35 bg-parked-soft/50 p-4">
-        <p className="flex items-center gap-1.5 text-[11px] font-medium tracking-wide text-parked uppercase">
-          <AlertTriangle size={12} /> Stuck · {m.name}
-        </p>
-        <h3 className="mt-1 text-[16px] font-semibold text-ink">{m.name} is stuck</h3>
+        <h2 className="flex items-start gap-2 text-[16px] leading-snug font-semibold text-ink">
+          <AlertTriangle size={15} className="mt-[3px] shrink-0 text-parked" /> {m.name} is stuck
+        </h2>
         <p className="mt-1 text-[13px] text-ink-2">The last few checks didn't land, even after the ideas under it. Try it again with a fresh start, or drop it from this goal.</p>
         <MilestoneStrip tree={tree} highlight={m.key} className="mt-3" />
         <div className="mt-3.5 flex flex-wrap items-center gap-2">
@@ -48,7 +48,7 @@ export function MilestoneCard(props: {
           <button type="button" className={SECONDARY} onClick={() => actions.askDrop(m.key)}>
             Drop it
           </button>
-          <button type="button" className="ml-1 inline-flex items-center gap-1.5 text-[12.5px] text-ink-2 transition hover:text-ink" onClick={props.onOpenPlan}>
+          <button type="button" className="tap ml-1 inline-flex items-center gap-1.5 text-[12.5px] text-ink-2 transition hover:text-ink" onClick={props.onOpenPlan}>
             <MapIcon size={13} /> Open the plan
           </button>
         </div>
@@ -69,14 +69,15 @@ export function MilestoneCard(props: {
   const unlocked = unlockedBy(tree, m.key);
   const alsoReady = keptMilestones(tree).filter((x) => x.state === "ready" && !unlocked.includes(x));
   return (
-    <section className="rise rounded-xl border border-known/35 bg-known-soft/50 p-4">
-      <p className="text-[11px] font-medium tracking-wide text-known uppercase">Milestone reached · {m.name}</p>
-      <h3 className="mt-1 text-[16px] leading-snug font-semibold text-ink">You can now {lowerFirst(m.canDo).replace(/\.$/, "")}</h3>
+    <section className={cx("rise relative overflow-hidden rounded-2xl border border-line bg-surface p-6", props.celebrate && "milestone-earned")}>
+      {props.celebrate && <Confetti size="milestone" />}
+      <p className="flex items-start gap-2 text-[13px] font-medium text-known"><Check size={16} className="mt-0.5 shrink-0" /> Milestone reached · {m.name}</p>
+      <h2 className="mt-3 mb-2 font-reading text-[26px] leading-tight tracking-tight text-ink">You can now {lowerFirst(m.canDo).replace(/\.$/, "")}</h2>
       <p className="mt-1 text-[13px] text-ink-2">
         Shown in writing{m.ideas > 0 ? `, with ${plural(m.ideas, "idea")} under it` : ""}. {tree.reached} of {plural(tree.kept, "milestone")} reached.
       </p>
       <Unlocks tree={tree} reached={m} unlocked={unlocked} alsoReady={alsoReady} />
-      <MilestoneStrip tree={tree} highlight={next?.kind === "milestone" ? next.milestone.key : null} className="mt-3" />
+      <MilestoneStrip tree={tree} highlight={next?.kind === "milestone" ? next.milestone.key : null} className="mt-3" earned={m.key} />
       <div className="mt-3.5 flex flex-wrap items-center gap-2">
         <NextButton next={next} actions={actions} blocked={props.blocked} />
         <button type="button" className={SECONDARY} onClick={props.onOpenPlan}>
@@ -133,48 +134,44 @@ function NextButton({ next, actions, blocked }: { next: NextUp; actions: TreeAct
     </button>
   ) : (
     <button type="button" className={PRIMARY} disabled={!!blocked || busy} title={blocked ?? undefined} onClick={() => void actions.startMilestone(next.milestone.key)}>
-      Start {next.milestone.name}
+      {actions.busy === `start:${next.milestone.key}` ? "Starting…" : `Start ${next.milestone.name}`}
     </button>
   );
 }
 
 /** Every kept milestone's state in one line of chips, in order. */
-export function MilestoneStrip({ tree, highlight, className }: { tree: TreeView; highlight?: string | null; className?: string }) {
+export function MilestoneStrip({ tree, highlight, className, earned }: { tree: TreeView; highlight?: string | null; className?: string; earned?: string }) {
   const kept = keptMilestones(tree);
   return (
     <ol className={cx("flex flex-wrap items-center gap-x-1.5 gap-y-2", className)} aria-label="Milestones">
-      {kept.map((m, i) => (
-        <Fragment key={m.key}>
-          {i > 0 && (
-            <span className="text-[11px] text-ink-3" aria-hidden>
-              ·
-            </span>
+      {kept.map((m) => (
+        <li
+          key={m.key}
+          data-earned={m.key === earned || undefined}
+          data-unlocked={earned && m.after.includes(earned) && m.state === "ready" || undefined}
+          className={cx(
+            "inline-flex items-center gap-1 rounded-full border-[1.5px] bg-surface px-2.5 py-0.5 text-[12px]",
+            m.state === "reached"
+              ? "border-known bg-known-soft text-ink"
+              : m.key === highlight
+                ? "border-accent font-semibold text-ink"
+                : m.state === "current"
+                  ? "border-accent text-ink"
+                  : m.state === "stuck"
+                    ? "border-parked bg-parked-soft text-ink"
+                    : m.state === "waiting"
+                      ? "border-dashed border-line-strong text-ink-2"
+                      : "border-line-strong text-ink-2",
           )}
-          <li
-            className={cx(
-              "inline-flex items-center gap-1 rounded-full border-[1.5px] bg-surface px-2.5 py-0.5 text-[12px]",
-              m.state === "reached"
-                ? "border-known bg-known-soft text-ink"
-                : m.key === highlight
-                  ? "border-accent font-semibold text-ink"
-                  : m.state === "current"
-                    ? "border-accent text-ink"
-                    : m.state === "stuck"
-                      ? "border-parked bg-parked-soft text-ink"
-                      : m.state === "waiting"
-                        ? "border-dashed border-line-strong text-ink-2"
-                        : "border-line-strong text-ink-2",
-            )}
-            title={m.state === "waiting" ? `Needs ${joinNames(m.waitsOn.map((k) => tree.milestones.find((x) => x.key === k)?.name ?? k))}` : undefined}
-          >
-            {m.state === "reached" && <Check size={11} strokeWidth={2.6} className="text-known" />}
-            {m.state === "waiting" && <Lock size={10} className="text-ink-3" />}
-            {m.name}
-            {m.key !== highlight && m.state === "ready" && <span className="text-ink-3"> · can start</span>}
-            {m.state === "current" && <span className="text-ink-3"> · now</span>}
-            {m.state === "stuck" && <span className="text-parked"> · stuck</span>}
-          </li>
-        </Fragment>
+          title={m.state === "waiting" ? `Needs ${joinNames(m.waitsOn.map((k) => tree.milestones.find((x) => x.key === k)?.name ?? k))}` : undefined}
+        >
+          {m.state === "reached" && <Check size={11} strokeWidth={2.6} className="text-known" />}
+          {m.state === "waiting" && <Lock size={10} className="text-ink-3" />}
+          {m.name}
+          {m.key !== highlight && m.state === "ready" && <span className="text-ink-3"> · can start</span>}
+          {m.state === "current" && <span className="text-ink-3"> · now</span>}
+          {m.state === "stuck" && <span className="text-parked"> · stuck</span>}
+        </li>
       ))}
     </ol>
   );
@@ -197,26 +194,19 @@ export function PausedBar({ tree, actions, blocked, onOpenPlan }: { tree: TreeVi
   const stuck = keptMilestones(tree).find((m) => m.state === "stuck");
   const next = nextUp(tree);
   const busy = actions.busy !== null;
-  const link = "rounded-md px-2 py-0.5 font-medium text-ink transition hover:bg-ink/5 disabled:opacity-60";
-  const dot = (
-    <span className="text-ink-3" aria-hidden>
-      ·
-    </span>
-  );
+  const link = "tap rounded-md px-2 py-0.5 font-medium transition hover:bg-ink/5 disabled:opacity-60";
   return (
     <div role="status" className="mb-2 flex flex-wrap items-center gap-x-1 gap-y-1 rounded-lg border border-line bg-surface px-3 py-1.5 text-[12.5px] text-ink-2">
       {stuck ? (
         <>
-          <AlertTriangle size={13} className="mr-1 text-parked" />
+          <AlertTriangle size={13} className="mr-1 shrink-0 text-parked" />
           <span className="mr-1">
             <span className="font-medium text-ink">Stuck</span> · {stuck.name}
           </span>
-          {dot}
           <button type="button" className={cx(link, "text-accent")} disabled={!!blocked || busy} title={blocked ?? undefined} onClick={() => void actions.retry(stuck.key)}>
             Try again
           </button>
-          {dot}
-          <button type="button" className={link} onClick={() => actions.askDrop(stuck.key)}>
+          <button type="button" className={cx(link, "text-ink")} onClick={() => actions.askDrop(stuck.key)}>
             Drop
           </button>
         </>
@@ -224,7 +214,6 @@ export function PausedBar({ tree, actions, blocked, onOpenPlan }: { tree: TreeVi
         <>
           <PauseCircle size={13} className="mr-1 text-ink-3" />
           <span className="mr-1 font-medium text-ink">Paused</span>
-          {dot}
           {next ? (
             <button
               type="button"
@@ -242,8 +231,7 @@ export function PausedBar({ tree, actions, blocked, onOpenPlan }: { tree: TreeVi
           )}
         </>
       )}
-      {dot}
-      <button type="button" className={link} onClick={onOpenPlan}>
+      <button type="button" className={cx(link, "text-ink max-md:hidden")} onClick={onOpenPlan}>
         Open the plan
       </button>
     </div>

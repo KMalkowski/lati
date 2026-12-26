@@ -6,17 +6,10 @@ import { normalizeStatement, parseLhGraph } from "@lati/learning-core";
 import { transaction } from "./db.ts";
 import { BusyEdgeError, LoopError, UNTITLED_NOTES, UNTITLED_SESSION, type Repo } from "./repo.ts";
 
-/** The import couldn't run: no graph where pointed, a ledger that won't read, or a format newer than Lati reads. */
 export class LhImportError extends Schema.TaggedError<LhImportError>()("LhImportError", { message: Schema.String }) {}
 
 const exists = (file: string) => Effect.promise(() => stat(file).then(() => true, () => false));
 
-/**
- * Imports a LearnHarness data folder into the graph. Accepts the data folder
- * itself (…/LearnHarness/data), its parent, or its graph/ folder. Re-importing
- * is safe: claims are matched by their LearnHarness id (origin "lh:<id>").
- * Only graph ledgers and chat titles are read — never auth.json or keys.
- */
 export const resolveLhDataDir = Effect.fn("resolveLhDataDir")(function* (input: string) {
   for (const dir of [input, path.join(input, "data"), path.dirname(input)]) {
     if (yield* exists(path.join(dir, "graph", "nodes.jsonl"))) return dir;
@@ -24,20 +17,16 @@ export const resolveLhDataDir = Effect.fn("resolveLhDataDir")(function* (input: 
   return yield* new LhImportError({ message: `No LearnHarness graph found in ${input}. Pick the "data" folder inside LearnHarness's app data.` });
 });
 
-/** A ledger's text. Any read error is real and stops the import. */
 const readLedger = (file: string) =>
   Effect.tryPromise({
     try: () => readFile(file, "utf8"),
     catch: (error) => error as NodeJS.ErrnoException,
   });
 const readFailed = (file: string) => (error: NodeJS.ErrnoException) => new LhImportError({ message: `Couldn't read ${path.basename(file)}: ${error.message}` });
-/** A ledger that must be there. */
 const readRequired = (file: string) => readLedger(file).pipe(Effect.mapError(readFailed(file)));
-/** A ledger that may be missing (null). */
 const readOptional = (file: string) =>
   readLedger(file).pipe(Effect.catch((error) => (error.code === "ENOENT" ? Effect.succeed(null) : Effect.fail(readFailed(file)(error)))));
 
-/** Chat titles, for provenance labels. A chat file that won't read or parse only costs its label. */
 const ChatRecord = Schema.fromJsonString(Schema.Struct({ id: Schema.optional(Schema.Unknown), title: Schema.optional(Schema.Unknown) }));
 const isString = Schema.is(Schema.String);
 const readChatTitles = Effect.fnUntraced(function* (chatsDir: string) {
@@ -47,7 +36,6 @@ const readChatTitles = Effect.fnUntraced(function* (chatsDir: string) {
     const text = yield* Effect.promise(() => readFile(path.join(chatsDir, f), "utf8").then((t) => t, () => null));
     const record = text === null ? Option.none() : Schema.decodeUnknownOption(ChatRecord)(text);
     if (Option.isNone(record)) continue;
-    // An id that isn't a string falls back to the file name; a title that isn't one is no label.
     const id = isString(record.value.id) ? record.value.id : f.replace(/\.json$/, "");
     if (isString(record.value.title) && record.value.title.trim()) titles[id] = record.value.title.trim();
   }
@@ -72,7 +60,6 @@ export const importLearnHarness = Effect.fn("importLearnHarness")(function* (rep
     const sessions = new Set<string>();
     for (const node of bundle.nodes) {
       const origin = `lh:${node.id}`;
-      // Same LearnHarness id, or (first import) a committed Lati claim saying exactly the same thing.
       const sameKey = repo.claimByOrigin(origin) ? null : repo.committedClaimByNorm(normalizeStatement(node.statement));
       const existing = repo.claimByOrigin(origin) ?? sameKey;
       let claimId: string;
@@ -90,7 +77,6 @@ export const importLearnHarness = Effect.fn("importLearnHarness")(function* (rep
           jobId: null,
           createdAt: node.createdAt,
         }).id;
-        // LearnHarness records what was taught, not what was verified.
         repo.insertEvidence({ claimId, type: "taught", confidence: null, chatId: null, goalId: null, note: "Imported from LearnHarness", jobId: null });
         result.claims++;
       }

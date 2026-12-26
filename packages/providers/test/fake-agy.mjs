@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// A stand-in for Google's `agy`, for tests: `--version`, `acp --help`, and an ACP v1 server whose turn follows
-// FAKE_SCENARIO. It records what it was sent to FAKE_LOG (one JSON line per message).
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
@@ -40,14 +38,12 @@ function serve() {
   let thought = "high";
   const configOptions = () => [
     { id: "model", name: "Model", type: "select", currentValue: model, options: [{ value: "gemini-a", name: "Gemini A" }, { value: "gemini-b", name: "Gemini B" }] },
-    // Like Gemini 4 Carbon, gemini-b offers no xhigh.
     { id: "thought_level", name: "Thinking Level", type: "select", currentValue: thought, options: (model === "gemini-b" ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"]).map((value) => ({ value, name: value })) },
   ];
   let sessionId = "sess-1";
   const update = (u) => send({ method: "session/update", params: { sessionId, update: u } });
   const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 
-  /** Starts Lati's stdio MCP server the way agy would, and calls a tool on it. */
   const mcpClient = (server) => {
     const env = Object.fromEntries(server.env.map((e) => [e.name, e.value]));
     const child = spawn(server.command, server.args, { env: { PATH: process.env.PATH, ...env }, stdio: ["pipe", "pipe", "inherit"] });
@@ -142,7 +138,7 @@ function serve() {
             id: msg.id,
             result: {
               protocolVersion: 1,
-              agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} }, auth: { logout: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } },
+              agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } },
               agentInfo: { name: "Antigravity ACP Server", version: process.env.FAKE_VERSION ?? "1.5.14" },
               authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
             },
@@ -187,9 +183,6 @@ function serve() {
           void turn(msg.id);
           break;
         case "session/cancel":
-          break;
-        case "logout":
-          send({ id: msg.id, result: {} });
           break;
         default:
           send({ id: msg.id, error: { code: -32601, message: "nope" } });

@@ -1,10 +1,3 @@
-/**
- * Groups claims into topics: the islands of the graph view.
- *
- * A topic is a Lati goal or a LearnHarness session. A claim's home is the first
- * topic that brought it in. A goal that mostly builds on an earlier topic is a
- * subtopic: it joins that topic instead of standing alone.
- */
 import type { EdgeLike } from "./graph.ts";
 
 export interface TopicDef {
@@ -14,32 +7,32 @@ export interface TopicDef {
   createdAt: string;
 }
 
-export interface TopicMembership {
+interface TopicMembership {
   claimId: string;
   topicKey: string;
-  /** When the claim joined this topic. */
   at: string;
 }
 
-export interface TopicAssignment {
-  /** Claim id → the topic it is drawn in. Claims in no topic are absent. */
-  home: Map<string, string>;
-  /** Subtopic key → the topic it joined. */
-  parent: Map<string, string>;
+/** A part of the map: a topic, with the goals that build on it. */
+export interface Island {
+  id: string;
+  name: string;
+  kind: TopicDef["kind"] | "other";
+  subtopics: string[];
 }
 
-/** A goal joins an earlier topic when at least this share of its claims tie into it (and at least 2). */
-export const SUBTOPIC_SHARE = 0.25;
+export const OTHER_ISLAND = "other";
 
-export function assignTopics(
+const SUBTOPIC_SHARE = 0.25;
+
+function assignTopics(
   topics: readonly TopicDef[],
   memberships: readonly TopicMembership[],
   edges: readonly EdgeLike[],
-): TopicAssignment {
+): { home: Map<string, string>; island: Map<string, string> } {
   const order = new Map([...topics].toSorted(byCreated).map((t, i) => [t.key, i]));
   const rank = (key: string) => order.get(key) ?? Number.MAX_SAFE_INTEGER;
 
-  // First topic to bring the claim in wins; ties go to the older topic.
   const home = new Map<string, string>();
   const firstAt = new Map<string, string>();
   for (const m of memberships) {
@@ -67,12 +60,10 @@ export function assignTopics(
     return k;
   };
 
-  // Oldest first, so a goal can only join a topic that existed before it.
   for (const t of [...topics].toSorted(byCreated)) {
     if (t.kind !== "goal") continue;
     const own = members.get(t.key) ?? new Set<string>();
     if (own.size === 0) continue;
-    // Count distinct claims of this goal that tie into each earlier topic: reused from it, or linked to it.
     const ties = new Map<string, Set<string>>();
     const tie = (key: string, claimId: string) => {
       const r = root(key);
@@ -85,7 +76,6 @@ export function assignTopics(
       const h = home.get(id);
       if (h !== undefined && h !== t.key) tie(h, id);
     }
-    // Links from any of its claims (new or reused) into another topic.
     for (const e of edges) {
       const a = home.get(e.premiseId);
       const b = home.get(e.claimId);
@@ -105,11 +95,49 @@ export function assignTopics(
   }
 
   for (const [id, key] of home) home.set(id, root(key));
-  return { home, parent };
+  return { home, island: new Map(topics.map((t) => [t.key, root(t.key)])) };
 }
 
-/** Oldest first. On a tie, imported sessions come before goals (a goal can't predate what it reused), then by key. */
-export function byCreated(a: TopicDef, b: TopicDef): number {
+/** Which island each idea lives on, over the whole graph. */
+export class Islands {
+  /** Oldest first. */
+  readonly all: Island[];
+  private readonly home: ReadonlyMap<string, string>;
+  private readonly island: ReadonlyMap<string, string>;
+
+  constructor(
+    topics: readonly TopicDef[],
+    private readonly memberships: readonly TopicMembership[],
+    edges: readonly EdgeLike[],
+  ) {
+    const { home, island } = assignTopics(topics, memberships, edges);
+    this.home = home;
+    this.island = island;
+    const byAge = topics.toSorted(byCreated);
+    this.all = byAge
+      .filter((t) => island.get(t.key) === t.key)
+      .map((t) => ({ id: t.key, name: t.name, kind: t.kind, subtopics: [...new Set(byAge.filter((s) => s !== t && island.get(s.key) === t.key).map((s) => s.name))] }));
+    this.all.push({ id: OTHER_ISLAND, name: "Other ideas", kind: "other", subtopics: [] });
+  }
+
+  homeOf(claimId: string): string {
+    return this.home.get(claimId) ?? OTHER_ISLAND;
+  }
+
+  /** The goals and sessions that make up an island. */
+  topicsOn(islandId: string): Set<string> {
+    return new Set([...this.island].filter(([, id]) => id === islandId).map(([key]) => key));
+  }
+
+  /** What an island's topics brought in, and whether a topic on another island uses the idea too. */
+  membersOf(islandId: string): { claimId: string; topicKey: string; usedElsewhere: boolean }[] {
+    const own = this.topicsOn(islandId);
+    const elsewhere = new Set(this.memberships.filter((m) => !own.has(m.topicKey)).map((m) => m.claimId));
+    return this.memberships.filter((m) => own.has(m.topicKey)).map(({ claimId, topicKey }) => ({ claimId, topicKey, usedElsewhere: elsewhere.has(claimId) }));
+  }
+}
+
+function byCreated(a: TopicDef, b: TopicDef): number {
   if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
   if (a.kind !== b.kind) return a.kind === "session" ? -1 : 1;
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;

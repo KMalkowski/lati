@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { assignTopics, type TopicDef } from "./topics.ts";
+import { Islands, OTHER_ISLAND, type TopicDef } from "./topics.ts";
 
 const t = (key: string, kind: TopicDef["kind"], createdAt: string): TopicDef => ({ key, name: key, kind, createdAt });
 
-describe("assignTopics", () => {
+describe("islands", () => {
   it("gives each claim the first topic that brought it in", () => {
-    const { home } = assignTopics(
+    const map = new Islands(
       [t("s:Security", "session", "2026-01-01"), t("g:new", "goal", "2026-02-01")],
       [
         { claimId: "c1", topicKey: "s:Security", at: "2026-01-01" },
@@ -14,12 +14,12 @@ describe("assignTopics", () => {
       ],
       [],
     );
-    expect(home.get("c1")).toBe("s:Security");
-    expect(home.get("c2")).toBe("g:new");
+    expect(map.homeOf("c1")).toBe("s:Security");
+    expect(map.homeOf("c2")).toBe("g:new");
   });
 
   it("folds a goal into the earlier topic it builds on", () => {
-    const { home, parent } = assignTopics(
+    const map = new Islands(
       [t("s:Caching", "session", "2026-01-01"), t("g:isr", "goal", "2026-03-01")],
       [
         { claimId: "http", topicKey: "s:Caching", at: "2026-01-01" },
@@ -33,13 +33,18 @@ describe("assignTopics", () => {
         { premiseId: "etag", claimId: "reval" },
       ],
     );
-    expect(parent.get("g:isr")).toBe("s:Caching");
-    expect(home.get("isr")).toBe("s:Caching");
-    expect(home.get("reval")).toBe("s:Caching");
+    expect([...map.topicsOn("s:Caching")]).toEqual(["s:Caching", "g:isr"]);
+    expect(map.all).toEqual([
+      { id: "s:Caching", name: "s:Caching", kind: "session", subtopics: ["g:isr"] },
+      { id: OTHER_ISLAND, name: "Other ideas", kind: "other", subtopics: [] },
+    ]);
+    expect(map.homeOf("stray")).toBe(OTHER_ISLAND);
+    expect(map.homeOf("isr")).toBe("s:Caching");
+    expect(map.homeOf("reval")).toBe("s:Caching");
   });
 
   it("keeps an unrelated goal as its own topic", () => {
-    const { home, parent } = assignTopics(
+    const map = new Islands(
       [t("s:Caching", "session", "2026-01-01"), t("g:french", "goal", "2026-03-01")],
       [
         { claimId: "http", topicKey: "s:Caching", at: "2026-01-01" },
@@ -48,12 +53,12 @@ describe("assignTopics", () => {
       ],
       [{ premiseId: "verbs", claimId: "tenses" }],
     );
-    expect(parent.size).toBe(0);
-    expect(home.get("verbs")).toBe("g:french");
+    expect(map.all.map((i) => i.id)).toEqual(["s:Caching", "g:french", OTHER_ISLAND]);
+    expect(map.homeOf("verbs")).toBe("g:french");
   });
 
   it("needs more than one tie to fold a goal in", () => {
-    const { parent } = assignTopics(
+    const map = new Islands(
       [t("s:A", "session", "2026-01-01"), t("g:b", "goal", "2026-02-01")],
       [
         { claimId: "a1", topicKey: "s:A", at: "2026-01-01" },
@@ -61,11 +66,11 @@ describe("assignTopics", () => {
       ],
       [{ premiseId: "a1", claimId: "b1" }],
     );
-    expect(parent.size).toBe(0);
+    expect(map.all.map((i) => i.id)).toEqual(["s:A", "g:b", OTHER_ISLAND]);
   });
 
   it("counts a claim with several links into a topic once", () => {
-    const { parent } = assignTopics(
+    const map = new Islands(
       [t("s:A", "session", "2026-01-01"), t("g:b", "goal", "2026-02-01")],
       [
         { claimId: "a1", topicKey: "s:A", at: "2026-01-01" },
@@ -78,12 +83,12 @@ describe("assignTopics", () => {
         { premiseId: "a2", claimId: "b1" },
       ],
     );
-    expect(parent.size).toBe(0);
+    expect(map.all.map((i) => i.id)).toEqual(["s:A", "g:b", OTHER_ISLAND]);
   });
 
   it("keeps a reused claim in its imported session when timestamps tie", () => {
     const at = "2026-01-01T00:00:00.000Z";
-    const { home } = assignTopics(
+    const map = new Islands(
       [t("s:Caching", "session", at), t("g:goal", "goal", at)],
       [
         { claimId: "c1", topicKey: "g:goal", at },
@@ -91,12 +96,11 @@ describe("assignTopics", () => {
       ],
       [],
     );
-    expect(home.get("c1")).toBe("s:Caching");
+    expect(map.homeOf("c1")).toBe("s:Caching");
   });
 
   it("counts links from reused claims too", () => {
-    // The goal reuses one claim from B and adds one new claim; both rest on claims in A.
-    const { parent } = assignTopics(
+    const map = new Islands(
       [t("s:A", "session", "2026-01-01"), t("s:B", "session", "2026-01-02"), t("g:g", "goal", "2026-03-01")],
       [
         { claimId: "a1", topicKey: "s:A", at: "2026-01-01" },
@@ -110,6 +114,7 @@ describe("assignTopics", () => {
         { premiseId: "a2", claimId: "g1" },
       ],
     );
-    expect(parent.get("g:g")).toBe("s:A");
+    expect(map.topicsOn("s:A").has("g:g")).toBe(true);
+    expect(map.membersOf("s:A").filter((m) => m.usedElsewhere)).toEqual([{ claimId: "b1", topicKey: "g:g", usedElsewhere: true }]);
   });
 });

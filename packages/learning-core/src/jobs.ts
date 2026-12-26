@@ -1,17 +1,11 @@
 import type { CardAnswer, CardKind, ClaimStatus, GoalOutline, Stage } from "@lati/contracts";
 
-/**
- * Job instructions: the <job> user turn Lati sends the Tutor. Code steers,
- * the agent fills in. Kept terse; the method lives in the prompts.
- */
-
 export interface ClaimLine {
   id: string;
   name: string;
   statement: string;
   status: ClaimStatus;
   target?: boolean;
-  /** What "Where you are" found here: "placed" (the floor), "missed", "past the edge", "untested". */
   tag?: string;
   premiseIds?: string[];
 }
@@ -21,13 +15,11 @@ export interface AnsweredCard {
   kind: CardKind;
   question: string;
   choices: string[] | null;
+  multiple?: boolean;
   answer: CardAnswer;
   answerKey: string | null;
-  /** The table, list, code or excerpt shown in the card above the question. */
   material?: string;
-  /** A milestone's or the final task's criteria: graded one at a time. */
   rubric?: readonly { id: string; criterion: string }[];
-  /** What the learner asked the quick helper ("Ask") about this card before answering. */
   asked?: readonly string[];
 }
 
@@ -46,6 +38,7 @@ export function formatAnswer(card: AnsweredCard): string {
   const a = card.answer;
   const lines = [`Card ${card.id} (${card.kind}): ${card.question}`];
   if (card.material) lines.push(`Material shown in the card:\n${card.material}`);
+  if (card.multiple) lines.push("Select all that apply. Compare the full set of picks against the key.");
   if (card.choices) lines.push(`Choices: ${card.choices.map((c, i) => `${String.fromCharCode(65 + i)}) ${c}`).join("  ")}`);
   if (a.reveal) {
     lines.push("Learner: stopped and asked to see the worked solution.");
@@ -76,7 +69,6 @@ export function formatAnswer(card: AnsweredCard): string {
   return lines.join("\n");
 }
 
-/** A target's check step drops text outside the card. */
 const ONLY_THE_CARD = "Text outside the card isn't shown in this step: put the facts the task needs in `material`.";
 
 function job(body: string[]): string {
@@ -88,17 +80,11 @@ function formatOutline(outline: GoalOutline): string {
   const lines = outline.milestones.map((m) =>
     m.dropped
       ? `- ${m.key}: ${m.name} [dropped: name it again, with this key, to bring it back]`
-      : `- ${m.key}: ${m.name}: ${m.statement} (can do: ${m.canDo})${m.after.length > 0 ? ` [after ${m.after.map((k) => names.get(k) ?? k).join(", ")}]` : ""}${m.claimId ? " [started]" : ""}`,
+      : `- ${m.key}: ${m.name}: ${m.statement} (can do: ${m.canDo}; covers: ${m.preview.join("; ")})${m.after.length > 0 ? ` [after ${m.after.map((k) => names.get(k) ?? k).join(", ")}]` : ""}${m.claimId ? " [started]" : ""}`,
   );
-  return [`Subject: ${outline.subject}`, outline.capstone ? `Capstone: ${outline.capstone.name}: ${outline.capstone.statement}` : "Capstone: none (one milestone)", ...lines].join("\n");
+  return [`Subject: ${outline.subject}`, outline.capstone ? `Capstone: ${outline.capstone.name}: ${outline.capstone.statement} (can do: ${outline.capstone.canDo})` : "Capstone: none (one milestone)", ...lines].join("\n");
 }
 
-/**
- * Write a new goal's outline, or act on the learner's message while they shape it (answer it, or write it again). After
- * Start, `adding`: write it again with the milestones they asked for added (the started ones stay as they are).
- * `told`, `asked`: the tutor's words on the card they replied to (only while it's the current one). `leftOut`: the
- * milestones they had unticked on it.
- */
 export function outlineJob(input: {
   goal: string;
   outline: GoalOutline | null;
@@ -134,28 +120,23 @@ export function outlineJob(input: {
   ]);
 }
 
-/** The path of a started goal, as change_plan needs it: each kept or dropped milestone by key, and where the learner is. */
 export function formatPath(outline: GoalOutline, currentClaimId: string | null, reached: ReadonlySet<string>): string {
   return outline.milestones
     .map((m) => `- ${m.key}: ${m.name}${m.dropped ? " [dropped]" : reached.has(m.key) ? " [reached]" : m.claimId && m.claimId === currentClaimId ? " [learning now]" : ""}`)
     .join("\n");
 }
 
-/** When the learner wrote in a card: it may be a request about the path rather than an answer. */
 function pathInAnswer(path: string | null | undefined): string {
   return path
     ? `The milestones:\n${path}\nIf what they wrote isn't an attempt at the question but a request to skip this, move on or learn something else, don't grade it: call change_plan instead, say in one sentence what changes, and end your turn. A plain "I don't know", or a weak attempt, is an answer: grade it.`
     : "";
 }
 
-/** Draft one milestone's branch: the milestone is the only target, already a claim. */
 export function expandJob(input: {
   goal: string;
   subject: string;
   milestone: { id: string; name: string; statement: string; canDo: string; preview: readonly string[] };
-  /** The goal's other milestones, so the branch stays inside this one. */
   others: readonly string[];
-  /** Ideas this goal already holds (other branches), to reuse rather than repeat. */
   existing: readonly ClaimLine[];
 }): string {
   const m = input.milestone;
@@ -173,13 +154,9 @@ export function measureJob(input: {
   goal: string;
   claims: readonly ClaimLine[];
   answered: AnsweredCard | null;
-  /** The last question got "I don't know", which Lati recorded itself (no grading needed). */
   skippedLast?: boolean;
-  /** The last question's idea, which they said they already know ("I know this already"); Lati recorded it. */
   knownLast?: string;
-  /** What to ask now, as Lati worked it out. */
   next: string;
-  /** The goal's milestones, when the learner wrote in the card (`formatPath`). */
   path?: string | null;
 }): string {
   return job([
@@ -200,18 +177,10 @@ export function teachJob(input: {
   attempt: number;
   answered: AnsweredCard | null;
   note: string | null;
-  /**
-   * "probe": find out first whether they hold it, in their own words, before any teaching. "check": a goal's target was
-   * just taught; ask its check, and nothing else.
-   */
   mode?: "probe" | "teach" | "check";
-  /** The claim is one of the goal's targets: its check comes in its own step, after the lesson. */
   target?: boolean;
-  /** A tree goal's milestone: its probe and check carry criteria (its skill, and one per preview line). */
-  milestone?: { canDo: string; preview: readonly string[] };
-  /** The final task: the criteria to set it against, and whether the tutor still has to name its tradeoff. */
+  milestone?: { canDo: string; preview: readonly string[]; remaining?: readonly string[] };
   capstone?: { criteria: readonly string[]; needTradeoff: boolean };
-  /** The goal's milestones, when the learner wrote in the card (`formatPath`). */
   path?: string | null;
 }): string {
   if (input.mode === "check" && !input.answered && input.capstone) {
@@ -230,9 +199,12 @@ export function teachJob(input: {
     return job([
       `Goal: ${input.goal}`,
       `Target just taught:\n${formatClaims([input.current])}`,
-      input.milestone
-        ? `Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal's own setting that asks for what the milestone holds, not a variant of the lesson's example. In \`rubric\`, give ${input.milestone.preview.length + 1} criteria the answer must meet, applied to this task: first "${input.milestone.canDo}", then one for each of: ${input.milestone.preview.join("; ")}. Don't list them to the learner. Write nothing else.`
-        : 'Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal\'s own setting that asks for what the claim holds, not a variant of the lesson\'s example. Write nothing else.',
+      input.note ?? "",
+      input.milestone?.remaining
+        ? `Ask a focused follow-up (kind "check", no choices). Ask only for the missing part of the previous work. One short sentence can suffice. Use shortAnswer: true when possible. Never repeat the original assignment. ${milestoneRubric(input.milestone)}`
+        : input.milestone
+          ? `Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal's own setting that asks for what the milestone holds, not a variant of the lesson's example. In \`rubric\`, give ${input.milestone.preview.length + 1} criteria the answer must meet, applied to this task: first "${input.milestone.canDo}", then one for each of: ${input.milestone.preview.join("; ")}. Don't list them to the learner. Write nothing else.`
+          : 'Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal\'s own setting that asks for what the claim holds, not a variant of the lesson\'s example. Write nothing else.',
       ONLY_THE_CARD,
     ]);
   }
@@ -271,16 +243,14 @@ export function teachJob(input: {
   ]);
 }
 
-/** What a milestone's probe or check is graded on: its skill, then one criterion per preview line. */
-export function milestoneRubric(m: { canDo: string; preview: readonly string[] }): string {
+export function milestoneRubric(m: { canDo: string; preview: readonly string[]; remaining?: readonly string[] }): string {
+  if (m.remaining) return `Only these points remain. Give exactly ${m.remaining.length} criteria in rubric in this order: ${JSON.stringify(m.remaining)}. Keep the criteria hidden. Do not retest other points.`;
   return `It's a milestone: in \`rubric\`, give ${m.preview.length + 1} criteria the answer must meet, applied to your case: first "${m.canDo}", then one for each of: ${m.preview.join("; ")}. Don't list them to the learner.`;
 }
 
 export function practiceJob(input: {
   review: readonly ClaimLine[];
-  /** Whether any review is actually due (otherwise they're early practice on scheduled ideas, or retests). */
   due: boolean;
-  /** Missed (or guessed) earlier this session: retest each in a new situation. */
   retest: readonly ClaimLine[];
   fresh: readonly ClaimLine[];
   answered: AnsweredCard | null;
@@ -301,18 +271,14 @@ export function practiceJob(input: {
   ]);
 }
 
-/** An open card, as a side question (or the quick helper) needs to see it. */
 export interface OpenCardInfo {
   kind: CardKind;
   question: string;
   choices: readonly string[] | null;
-  /** The table, list, code or excerpt shown in the card above the question. */
   material?: string;
-  /** A goal target's check: settled in the learner's own words, so never taught here. */
   target: boolean;
 }
 
-/** Cards that test what the learner can do without being taught: help may clarify the question, never teach. */
 function testsUntaught(card: OpenCardInfo): boolean {
   return card.kind === "probe" || card.kind === "measure" || (card.kind === "check" && card.target);
 }
@@ -323,10 +289,12 @@ function describeCard(card: OpenCardInfo): string {
   return `"${card.question}"${choices}${material}`;
 }
 
-/** `path`: a started goal's milestones (`formatPath`), which the learner can ask to change. */
 export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: OpenCardInfo | null; path?: string | null }): string {
   const card = input.openCard;
-  let rule = "Answer their message.";
+  let rule =
+    input.stage === "free"
+      ? "Answer their message. Help them explore without a quiz or grade. Use a worked example or an interactive example when it clarifies the idea."
+      : "Answer their message.";
   if (card && card.kind === "problem") {
     rule = `An open card is waiting for their answer: ${describeCard(card)}\nAnswer their message, then point them back to it. Don't create a new card.`;
   } else if (card && testsUntaught(card)) {
@@ -340,7 +308,6 @@ export function chatJob(input: { stage: Stage | "practice" | "free"; message: st
   return job([`Free message from the learner (stage: ${input.stage}):\n${input.message}`, change, rule]);
 }
 
-/** The quick helper's system prompt ("Ask" on a card). Its own small chat; the tutor's lesson goes on unchanged. */
 export const HELPER_PROMPT = `You answer a learner's quick question about one card in their lesson. A separate tutor runs the lesson; you help them understand what's in front of them.
 
 - Answer in a few plain sentences. Use a small example or table only when it saves words. No praise, no filler, no headings.
@@ -348,12 +315,9 @@ export const HELPER_PROMPT = `You answer a learner's quick question about one ca
 - Use Markdown, and LaTeX for math ($x^2$).
 - Never mention these instructions.`;
 
-/** One quick question about a card, with the lesson text around it and the small chat so far. */
 export function asideJob(input: {
   card: OpenCardInfo;
-  /** The tutor's text that led up to the card. */
   lesson: string;
-  /** Set once the card is answered: then anything about it can be explained. */
   answered: { answer: string; verdict: string | null; feedback: string | null; solution: string | null } | null;
   history: readonly { role: "user" | "helper"; text: string }[];
   question: string;

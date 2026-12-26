@@ -1,8 +1,11 @@
 import type { ClaudeConnection, Effort, ImportResult, PromptView, ProviderId, ProviderStatus, ServerEvent, Settings, ThoughtLevel, TutorModel } from "@lati/contracts";
 import { CheckCircle2, CircleAlert, Download, FileJson, LogIn, RefreshCw, RotateCcw } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
+import { DeviceSettings } from "../components/Connection.tsx";
+import { Devices } from "../components/Devices.tsx";
+import { useAction } from "../lib/action.ts";
 import { cx } from "../lib/format.ts";
-import { rpc, useAction, useRpc } from "../lib/rpc.ts";
+import { remote, rpc, useRpc } from "../lib/rpc.ts";
 
 const MODELS: { id: TutorModel; label: string; note: string }[] = [
   { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", note: "Recommended: strong teaching, light on your limits" },
@@ -10,7 +13,6 @@ const MODELS: { id: TutorModel; label: string; note: string }[] = [
   { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", note: "Fastest; best for light topics" },
 ];
 
-/** For quick questions, speed matters most. */
 const QUICK_NOTES: Record<TutorModel, string> = {
   "claude-haiku-5-5": "Recommended: answers in a few seconds",
   "claude-sonnet-5-5": "Slower, more careful answers",
@@ -37,11 +39,19 @@ const THINKING: { id: ThoughtLevel; label: string }[] = [
 const refresh = (e: ServerEvent) => e.type === "providers.changed" || e.type === "graph.changed";
 
 export function SettingsPage() {
+  return remote ? <DeviceSettings /> : <OwnerSettings />;
+}
+
+function OwnerSettings() {
   const { data, reload } = useRpc("app.bootstrap", {}, refresh);
   const claude = data?.providers.find((p) => p.id === "claude");
   const refreshProviders = useAction(() => rpc("providers.refresh", {}));
   const agy = data?.providers.find((p) => p.id === "antigravity");
-  const save = useAction((patch: Partial<Pick<Settings, "tutorModel" | "tutorEffort" | "quickModel" | "quickEffort" | "provider" | "antigravityTutorModel" | "antigravityQuickModel" | "antigravityTutorThinking" | "antigravityQuickThinking">>) => rpc("settings.save", patch));
+  const save = useAction(
+    (patch: Partial<Pick<Settings, "tutorModel" | "tutorEffort" | "quickModel" | "quickEffort" | "provider" | "antigravityTutorModel" | "antigravityQuickModel" | "antigravityTutorThinking" | "antigravityQuickThinking">>) =>
+      rpc("settings.save", patch),
+    "inline",
+  );
   const saveAndReload = async (patch: Parameters<typeof save.run>[0]) => {
     await save.run(patch);
     reload();
@@ -54,6 +64,7 @@ export function SettingsPage() {
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[760px] space-y-10 px-6 py-8">
+          {Boolean(window.lati) && <Devices />}
           <Section
             title="Tutor provider"
             description="The agent that runs the tutor: Claude Code, or Google's Antigravity CLI. Lati drives the one you already have installed and signed in; usage counts against your plan, not Lati."
@@ -65,17 +76,15 @@ export function SettingsPage() {
                 onChoose={(provider) => void saveAndReload({ provider })}
                 busy={save.busy}
                 title={<>Claude Code {claude?.version && <span className="font-normal text-ink-3">v{claude.version}</span>}</>}
-                ok={Boolean(claude?.installed && claude.authenticated !== false)}
+                ok={claude?.ready ?? false}
                 status={
                   !claude
                     ? "Checking…"
-                    : !claude.installed
+                    : claude.message
                       ? claude.message
-                      : claude.authenticated === false
-                        ? claude.message
-                        : claude.via === "proxy"
-                          ? `Connected through your proxy · ${claude.proxyUrl ?? ""}`
-                          : `Connected through your Claude account${claude.authenticated === null ? " (sign-in not confirmed)" : ""}`
+                      : claude.via === "proxy"
+                        ? `Using your proxy · ${claude.proxyUrl ?? ""}`
+                        : `Using your Claude account${claude.authenticated === null ? " (sign-in not confirmed)" : ""}`
                 }
                 path={claude?.path ?? null}
                 actions={
@@ -96,7 +105,7 @@ export function SettingsPage() {
                   onChoose={(provider) => void saveAndReload({ provider })}
                   busy={save.busy}
                   title={<>Antigravity {agy.version && <span className="font-normal text-ink-3">v{agy.version}</span>}</>}
-                  ok={Boolean(agy.installed && agy.authenticated === true && !agy.message)}
+                  ok={agy.ready}
                   status={agyStatus(agy)}
                   path={agy.path}
                   actions={null}
@@ -107,7 +116,7 @@ export function SettingsPage() {
             </div>
             {save.error && <p className="mt-2 text-[12.5px] text-warn">{save.error}</p>}
             {data && data.settings.provider === "claude" && <Connection settings={data.settings} onSaved={reload} />}
-            <p className="mt-2 text-[12px] text-ink-3">The tutor runs in an empty folder with file and command tools turned off. It can search and read the web, and use Lati's graph tools.</p>
+            <p className="mt-2 text-[12px] text-ink-3">Desktop tutor chats run Claude Code with its full toolset and your settings. Paired browsers use web and Lati tools only; quick answers have no tools.</p>
           </Section>
 
           <Section title="Tutor" description="Drafts goals, finds where you are, teaches, runs practice and grades. Higher reasoning thinks longer before each reply and uses your limits faster.">
@@ -159,7 +168,7 @@ export function SettingsPage() {
 
           <PromptsSection />
 
-          <Section title="Your data" description="Everything stays on this Mac in a local SQLite database. Export it any time.">
+          <Section title="Your data" description="Everything stays on this computer in a local SQLite database. Export it any time.">
             <ExportRow dataDir={data?.dataDir ?? ""} />
           </Section>
 
@@ -170,50 +179,59 @@ export function SettingsPage() {
   );
 }
 
-function ModelPicker(props: { name: string; notes?: Record<TutorModel, string>; model: TutorModel; effort: Effort; onModel: (m: TutorModel) => void; onEffort: (e: Effort) => void }) {
+function RadioCards<T extends string | null>(props: { name: string; options: { value: T; label: string; note: ReactNode }[]; value: T; onChange: (value: T) => void }) {
   return (
-    <div className="space-y-3">
-      <div className="grid gap-2">
-        {MODELS.map((m) => (
-          <label
-            key={m.id}
-            className={cx(
-              "flex cursor-pointer items-center gap-3 rounded-xl border bg-surface px-4 py-3 transition",
-              props.model === m.id ? "border-accent ring-2 ring-accent/15" : "border-line hover:border-line-strong",
-            )}
+    <div className="grid gap-2">
+      {props.options.map((o) => (
+        <label
+          key={o.value ?? "default"}
+          className={cx(
+            "flex cursor-pointer items-center gap-3 rounded-xl border bg-surface px-4 py-3 transition",
+            props.value === o.value ? "border-accent ring-2 ring-accent/15" : "border-line hover:border-line-strong",
+          )}
+        >
+          <input type="radio" name={props.name} checked={props.value === o.value} onChange={() => props.onChange(o.value)} className="accent-[var(--color-accent)]" />
+          <div>
+            <div className="text-[13px] font-medium text-ink">{o.label}</div>
+            {o.note}
+          </div>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function LevelPicker<T extends string>(props: { id: string; label: string; options: { id: T; label: string }[]; value: T; onChange: (value: T) => void; hint: string }) {
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      <span id={props.id} className="text-[12.5px] text-ink-2">
+        {props.label}
+      </span>
+      <div role="radiogroup" aria-labelledby={props.id} className="flex overflow-hidden rounded-lg border border-line-strong">
+        {props.options.map((o, i) => (
+          <button
+            key={o.id}
+            type="button"
+            role="radio"
+            aria-checked={props.value === o.id}
+            onClick={() => props.onChange(o.id)}
+            className={cx("px-2.5 py-1 text-[12px] transition", i > 0 && "border-l border-line", props.value === o.id ? "bg-accent text-accent-ink" : "text-ink-2 hover:bg-raised hover:text-ink")}
           >
-            <input type="radio" name={`${props.name}-model`} checked={props.model === m.id} onChange={() => props.onModel(m.id)} className="accent-[var(--color-accent)]" />
-            <div>
-              <div className="text-[13px] font-medium text-ink">{m.label}</div>
-              <div className="text-[12px] text-ink-2">{props.notes?.[m.id] ?? m.note}</div>
-            </div>
-          </label>
+            {o.label}
+          </button>
         ))}
       </div>
-      <div className="flex flex-wrap items-center gap-3">
-        <span id={`${props.name}-effort`} className="text-[12.5px] text-ink-2">
-          Reasoning
-        </span>
-        <div role="radiogroup" aria-labelledby={`${props.name}-effort`} className="flex overflow-hidden rounded-lg border border-line-strong">
-          {EFFORTS.map((e, i) => (
-            <button
-              key={e.id}
-              type="button"
-              role="radio"
-              aria-checked={props.effort === e.id}
-              onClick={() => props.onEffort(e.id)}
-              className={cx(
-                "px-2.5 py-1 text-[12px] transition",
-                i > 0 && "border-l border-line",
-                props.effort === e.id ? "bg-accent text-accent-ink" : "text-ink-2 hover:bg-raised hover:text-ink",
-              )}
-            >
-              {e.label}
-            </button>
-          ))}
-        </div>
-        <span className="text-[11.5px] text-ink-3">Auto uses Claude Code's default for the model.</span>
-      </div>
+      <span className="text-[11.5px] text-ink-3">{props.hint}</span>
+    </div>
+  );
+}
+
+function ModelPicker(props: { name: string; notes?: Record<TutorModel, string>; model: TutorModel; effort: Effort; onModel: (m: TutorModel) => void; onEffort: (e: Effort) => void }) {
+  const options = MODELS.map((m) => ({ value: m.id, label: m.label, note: <div className="text-[12px] text-ink-2">{props.notes?.[m.id] ?? m.note}</div> }));
+  return (
+    <div className="space-y-3">
+      <RadioCards name={`${props.name}-model`} options={options} value={props.model} onChange={props.onModel} />
+      <LevelPicker id={`${props.name}-effort`} label="Reasoning" options={EFFORTS} value={props.effort} onChange={props.onEffort} hint="Auto uses Claude Code's default for the model." />
     </div>
   );
 }
@@ -227,7 +245,6 @@ function agyStatus(agy: ProviderStatus): string {
   return `Signed in with your Google account${agy.checkedAt ? ` · checked ${new Date(agy.checkedAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : ""}`;
 }
 
-/** One provider, chosen with its radio; its status, path and actions. */
 function ProviderCard(props: {
   id: ProviderId;
   chosen: ProviderId;
@@ -266,42 +283,24 @@ function ProviderCard(props: {
   );
 }
 
-/** Sign in to Antigravity with a Google account: Lati opens Google's page, the learner pastes the code it shows. */
 function AntigravitySignIn({ status, onChanged }: { status: ProviderStatus; onChanged: () => void }) {
   const [code, setCode] = useState("");
-  const [waiting, setWaiting] = useState(false);
-  const start = useAction(async () => {
-    await rpc("providers.signIn", {});
-    setWaiting(true);
-  });
-  const submit = useAction(async () => {
-    try {
-      await rpc("providers.submitSignInCode", { code: code.trim() });
-    } finally {
-      setWaiting(false);
-      setCode("");
-      onChanged();
-    }
-  });
-  const cancel = useAction(async () => {
-    await rpc("providers.cancelSignIn", {});
-    setWaiting(false);
-    setCode("");
-    onChanged();
-  });
-  const check = useAction(async () => {
-    await rpc("providers.checkSignIn", {});
-    onChanged();
-  });
+  const [doing, setDoing] = useState<"start" | "submit" | "cancel" | "check">("start");
+  const action = useAction((call: () => Promise<unknown>) => call().finally(onChanged), "inline");
+  const run = (step: typeof doing, call: () => Promise<unknown>) => {
+    setDoing(step);
+    void action.run(call);
+  };
+  const is = (step: typeof doing) => action.busy && doing === step;
+  const submit = () => run("submit", () => rpc("providers.submitSignInCode", { code: code.trim() }));
+  const awaitingCode = status.signIn === "signIn" && !is("start");
   useEffect(() => {
-    if (status.signIn !== "signIn") setWaiting(false);
-  }, [status.signIn]);
+    if (!awaitingCode) setCode("");
+  }, [awaitingCode]);
   if (!status.installed) return null;
-  const error = start.error ?? submit.error ?? cancel.error ?? check.error;
-  const busy = start.busy || submit.busy || check.busy;
   return (
     <div className="mt-3 border-t border-line pt-3 pl-[52px]">
-      {waiting && status.signIn === "signIn" ? (
+      {awaitingCode ? (
         <div className="space-y-2">
           <label className="block">
             <span className="text-[12px] text-ink-2">Paste the code from the Antigravity page</span>
@@ -309,7 +308,7 @@ function AntigravitySignIn({ status, onChanged }: { status: ProviderStatus; onCh
               value={code}
               onChange={(e) => setCode(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && code.trim() && !submit.busy) void submit.run();
+                if (e.key === "Enter" && code.trim() && !action.busy) submit();
               }}
               autoComplete="off"
               spellCheck={false}
@@ -320,13 +319,13 @@ function AntigravitySignIn({ status, onChanged }: { status: ProviderStatus; onCh
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={!code.trim() || submit.busy}
-              onClick={() => void submit.run()}
+              disabled={!code.trim() || action.busy}
+              onClick={submit}
               className="rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-ink transition disabled:opacity-40"
             >
-              {submit.busy ? "Signing in…" : "Sign in"}
+              {is("submit") ? "Signing in…" : "Sign in"}
             </button>
-            <button type="button" disabled={submit.busy} onClick={() => void cancel.run()} className="rounded-lg px-2.5 py-1.5 text-[12.5px] text-ink-3 hover:text-ink">
+            <button type="button" disabled={action.busy} onClick={() => run("cancel", () => rpc("providers.cancelSignIn", {}))} className="rounded-lg px-2.5 py-1.5 text-[12.5px] text-ink-3 hover:text-ink">
               Cancel
             </button>
           </div>
@@ -334,46 +333,43 @@ function AntigravitySignIn({ status, onChanged }: { status: ProviderStatus; onCh
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           {status.authenticated === true ? (
-            <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void check.run()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[12.5px] text-ink-2 transition hover:text-ink disabled:opacity-50"
-              >
-                <RefreshCw size={12} className={cx(check.busy && "animate-spin")} /> Check sign-in
-              </button>
-            </>
+            <button
+              type="button"
+              disabled={action.busy}
+              onClick={() => run("check", () => rpc("providers.checkSignIn", {}))}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[12.5px] text-ink-2 transition hover:text-ink disabled:opacity-50"
+            >
+              <RefreshCw size={12} className={cx(is("check") && "animate-spin")} /> Check sign-in
+            </button>
           ) : (
             <button
               type="button"
-              disabled={busy}
-              onClick={() => void start.run()}
+              disabled={action.busy}
+              onClick={() => run("start", () => rpc("providers.signIn", {}))}
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-50"
             >
-              <LogIn size={13} /> {start.busy ? "Opening Google…" : "Sign in with Google"}
+              <LogIn size={13} /> {is("start") ? "Opening Google…" : "Sign in with Google"}
             </button>
           )}
           {status.authenticated !== true && (
             <button
               type="button"
-              disabled={busy}
-              onClick={() => void check.run()}
-              title="Antigravity may already be signed in on this Mac"
+              disabled={action.busy}
+              onClick={() => run("check", () => rpc("providers.checkSignIn", {}))}
+              title="Antigravity may already be signed in on this computer"
               className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[12.5px] text-ink-2 transition hover:text-ink disabled:opacity-50"
             >
-              <RefreshCw size={12} className={cx(check.busy && "animate-spin")} /> {check.busy ? "Checking…" : "Check sign-in"}
+              <RefreshCw size={12} className={cx(is("check") && "animate-spin")} /> {is("check") ? "Checking…" : "Check sign-in"}
             </button>
           )}
         </div>
       )}
-      {error && <p className="mt-2 text-[12px] text-warn">{error}</p>}
-      <p className="mt-2 text-[11.5px] leading-snug text-ink-3">Lati runs Google's Antigravity CLI, unmodified, with your Google sign-in. Recent versions share that sign-in with Antigravity on this Mac. Usage counts against your Google plan.</p>
+      {action.error && <p className="mt-2 text-[12px] text-warn">{action.error}</p>}
+      <p className="mt-2 text-[11.5px] leading-snug text-ink-3">Lati runs Google's Antigravity CLI, unmodified, with your Google sign-in. Recent versions share that sign-in with Antigravity on this computer. Usage counts against your Google plan.</p>
     </div>
   );
 }
 
-/** Antigravity's models, as the last sign-in check listed them; "Default" leaves it to agy. */
 function GeminiPicker(props: {
   name: string;
   models: { value: string; name: string }[];
@@ -382,50 +378,17 @@ function GeminiPicker(props: {
   onModel: (m: string | null) => void;
   onThinking: (t: ThoughtLevel) => void;
 }) {
-  const options = [{ value: null as string | null, name: "Default", note: "Antigravity's default model" }, ...props.models.map((m) => ({ value: m.value as string | null, name: m.name, note: m.value }))];
+  const options = [{ value: null, name: "Default", note: "Antigravity's default model" }, ...props.models.map((m) => ({ ...m, note: m.value }))].map((m) => ({
+    value: m.value,
+    label: m.name,
+    note: <div className="font-mono text-[11.5px] text-ink-3">{m.note}</div>,
+  }));
   return (
     <div className="space-y-2">
-      <div className="grid gap-2">
-        {options.map((m) => (
-          <label
-            key={m.value ?? "default"}
-            className={cx(
-              "flex cursor-pointer items-center gap-3 rounded-xl border bg-surface px-4 py-3 transition",
-              props.model === m.value ? "border-accent ring-2 ring-accent/15" : "border-line hover:border-line-strong",
-            )}
-          >
-            <input type="radio" name={`${props.name}-gemini`} checked={props.model === m.value} onChange={() => props.onModel(m.value)} className="accent-[var(--color-accent)]" />
-            <div>
-              <div className="text-[13px] font-medium text-ink">{m.name}</div>
-              <div className="font-mono text-[11.5px] text-ink-3">{m.note}</div>
-            </div>
-          </label>
-        ))}
-      </div>
+      <RadioCards name={`${props.name}-gemini`} options={options} value={props.model} onChange={props.onModel} />
       {props.models.length === 0 && <p className="text-[11.5px] text-ink-3">Sign in (or Check sign-in) to list the models your plan offers.</p>}
-      <div className="flex flex-wrap items-center gap-3 pt-1">
-        <span id={`${props.name}-thinking`} className="text-[12.5px] text-ink-2">
-          Thinking
-        </span>
-        <div role="radiogroup" aria-labelledby={`${props.name}-thinking`} className="flex overflow-hidden rounded-lg border border-line-strong">
-          {THINKING.map((t, i) => (
-            <button
-              key={t.id}
-              type="button"
-              role="radio"
-              aria-checked={props.thinking === t.id}
-              onClick={() => props.onThinking(t.id)}
-              className={cx(
-                "px-2.5 py-1 text-[12px] transition",
-                i > 0 && "border-l border-line",
-                props.thinking === t.id ? "bg-accent text-accent-ink" : "text-ink-2 hover:bg-raised hover:text-ink",
-              )}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-        <span className="text-[11.5px] text-ink-3">Auto is Antigravity's default (High). Models without Extra use High.</span>
+      <div className="pt-1">
+        <LevelPicker id={`${props.name}-thinking`} label="Thinking" options={THINKING} value={props.thinking} onChange={props.onThinking} hint="Auto is Antigravity's default (High). Models without Extra use High." />
       </div>
     </div>
   );
@@ -447,7 +410,7 @@ function ImportSection({ claimCount }: { claimCount: number }) {
     const r = await rpc("import.learnHarness", { path: null });
     if (r) setResult(r);
     return r;
-  });
+  }, "inline");
   useEffect(() => {
     if (location.hash.includes("import")) document.getElementById("import")?.scrollIntoView({ behavior: "smooth" });
   }, []);
@@ -519,12 +482,12 @@ function PromptEditor({ prompt, onSaved }: { prompt: PromptView; onSaved: () => 
   const save = useAction(async () => {
     await rpc("prompts.save", { id: prompt.id, body });
     onSaved();
-  });
+  }, "inline");
   const reset = useAction(async () => {
     const v = await rpc("prompts.reset", { id: prompt.id });
     setBody(v.body);
     onSaved();
-  });
+  }, "inline");
   return (
     <div>
       <div className="flex items-center gap-2 px-4 pt-3 text-[12px] text-ink-2">
@@ -565,13 +528,14 @@ function ExportRow({ dataDir }: { dataDir: string }) {
   const exp = useAction(async () => {
     const r = await rpc("data.export", {});
     if (r) setSaved(r.path);
-  });
+  }, "inline");
   return (
     <div className="flex items-center gap-3 rounded-xl border border-line bg-surface p-4">
       <FileJson size={18} className="shrink-0 text-accent" />
       <div className="min-w-0 flex-1 text-[13px]">
         <div className="font-medium text-ink">Export everything</div>
         <div className="selectable truncate font-mono text-[11.5px] text-ink-3">{saved ? `Saved to ${saved}` : dataDir}</div>
+        {exp.error && <p className="mt-1 text-[12px] text-warn">{exp.error}</p>}
       </div>
       <button type="button" onClick={() => void exp.run()} className="rounded-lg border border-line px-3 py-1.5 text-[12.5px] text-ink-2 transition hover:text-ink">
         Export…
@@ -601,19 +565,34 @@ const CONNECTIONS: { id: ClaudeConnection; label: string; note: string }[] = [
   { id: "proxy", label: "Proxy", note: "Only your proxy, e.g. a CLIProxyAPI server." },
 ];
 
-/** How Lati reaches Claude, and the proxy's address and token. The token is stored in the Keychain and never shown again. */
 function Connection({ settings, onSaved }: { settings: Settings; onSaved: () => void }) {
   const [url, setUrl] = useState(settings.claudeProxyUrl ?? "");
   const [token, setToken] = useState("");
-  useEffect(() => setUrl(settings.claudeProxyUrl ?? ""), [settings.claudeProxyUrl]);
-  const save = useAction(async (patch: Parameters<typeof rpc<"settings.save">>[1]) => {
-    await rpc("settings.save", patch);
-    onSaved();
-  });
-  const dirty = url.trim() !== (settings.claudeProxyUrl ?? "") || token.trim() !== "";
-  const saveProxy = async () => {
-    await save.run({ claudeProxyUrl: url.trim() || null, ...(token.trim() ? { claudeProxyToken: token.trim() } : {}) });
+  const [notice, setNotice] = useState("");
+  // Another device may change the address while a token is being typed here: the token goes with it.
+  useEffect(() => {
+    setUrl(settings.claudeProxyUrl ?? "");
     setToken("");
+  }, [settings.claudeProxyUrl]);
+  useEffect(() => setNotice(""), [settings.tutorModel, settings.claudeConnection, token, url]);
+  const save = useAction(async (patch: Parameters<typeof rpc<"settings.save">>[1]) => {
+    setNotice("");
+    await rpc("settings.save", patch);
+    if (patch.claudeProxyToken !== undefined) setToken("");
+    onSaved();
+  }, "inline");
+  const test = useAction(async () => {
+    setNotice("");
+    save.setError(null);
+    const { model } = await rpc("providers.testProxy", {});
+    setNotice(`Proxy answered for ${model}.`);
+    onSaved();
+  }, "inline");
+  const dirty = url.trim() !== (settings.claudeProxyUrl ?? "") || token.trim() !== "";
+  const busy = save.busy || test.busy;
+  const saveProxy = async () => {
+    test.setError(null);
+    await save.run({ claudeProxyUrl: url.trim() || null, claudeProxyToken: token.trim() });
   };
   return (
     <div className="mt-3 rounded-xl border border-line bg-surface p-4">
@@ -625,7 +604,11 @@ function Connection({ settings, onSaved }: { settings: Settings; onSaved: () => 
             type="button"
             role="radio"
             aria-checked={settings.claudeConnection === c.id}
-            onClick={() => void save.run({ claudeConnection: c.id })}
+            disabled={busy}
+            onClick={() => {
+              test.setError(null);
+              void save.run({ claudeConnection: c.id });
+            }}
             className={cx(
               "rounded-lg border px-3 py-2 text-left transition",
               settings.claudeConnection === c.id ? "border-accent/60 bg-accent-soft" : "border-line hover:border-line-strong",
@@ -641,6 +624,7 @@ function Connection({ settings, onSaved }: { settings: Settings; onSaved: () => 
           <label className="block">
             <span className="text-[12px] text-ink-2">Proxy address</span>
             <input
+              disabled={busy}
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               placeholder="https://my-proxy.example.ts.net:8443"
@@ -652,31 +636,51 @@ function Connection({ settings, onSaved }: { settings: Settings; onSaved: () => 
             <span className="text-[12px] text-ink-2">Proxy token</span>
             <input
               type="password"
+              disabled={busy}
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              placeholder={settings.claudeProxyTokenSet ? "Saved in your Keychain · type to replace" : "The proxy's API key"}
+              placeholder={settings.claudeProxyTokenSet ? "Encrypted token on file · type to replace" : "The proxy's API key"}
               autoComplete="off"
               className="mt-1 block w-full rounded-lg border border-line bg-canvas px-3 py-1.5 font-mono text-[12.5px] outline-none placeholder:text-ink-3 focus:border-line-strong"
             />
           </label>
-          <div className="flex items-center gap-2 pt-1">
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
               type="button"
-              disabled={!dirty || save.busy}
+              disabled={busy || !url.trim() || !token.trim()}
               onClick={() => void saveProxy()}
               className="rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-ink transition disabled:opacity-40"
             >
               {save.busy ? "Checking…" : "Save and check"}
             </button>
+            <button
+              type="button"
+              disabled={busy || dirty || !settings.claudeProxyTokenSet || !settings.claudeProxyUrl}
+              onClick={() => void test.run()}
+              className="rounded-lg border border-line px-3 py-1.5 text-[12.5px] text-ink disabled:opacity-40"
+            >
+              {test.busy ? "Testing…" : "Test connection"}
+            </button>
             {settings.claudeProxyTokenSet && (
-              <button type="button" onClick={() => void save.run({ claudeProxyToken: null })} className="rounded-lg px-2.5 py-1.5 text-[12.5px] text-ink-3 hover:text-ink">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  test.setError(null);
+                  void save.run({ claudeProxyToken: null });
+                }}
+                className="rounded-lg px-2.5 py-1.5 text-[12.5px] text-ink-3 hover:text-ink"
+              >
                 Remove token
               </button>
             )}
-            {save.error && <span className="text-[12px] text-warn">{save.error}</span>}
           </div>
+          {(save.error || test.error) && <p role="alert" className="text-[12px] text-warn">{save.error || test.error}</p>}
+          {notice && <p role="status" className="text-[12px] text-ink-2">{notice}</p>}
+          {dirty && !token.trim() && <p className="text-[12px] text-ink-2">Enter the token for this address.</p>}
           <p className="text-[11.5px] leading-snug text-ink-3">
-            Lati passes these to Claude Code as <code className="font-mono">ANTHROPIC_BASE_URL</code> and <code className="font-mono">ANTHROPIC_AUTH_TOKEN</code>, the same way T3 Code does. The token stays encrypted in your Keychain.
+            Saving or testing sends “Reply OK” to {settings.tutorModel} through the proxy and may count toward usage.
+            Lati encrypts the token locally using your Keychain. Automatic mode prefers your signed-in account.
           </p>
         </div>
       )}

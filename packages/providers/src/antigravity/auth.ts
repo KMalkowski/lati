@@ -3,15 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
-import { INSTALL_MESSAGE, UPDATE_MESSAGE } from "./installation.ts";
+import { signalGroup } from "../acp/rpc.ts";
 import { acpArgs, agyEnv, prepareProfile, updateState } from "./profile.ts";
 import type { Antigravity, SignInState } from "./provider.ts";
-
-/**
- * Signing in to Antigravity: T3 Code's `codeLogin` for a Google account. `agy acp --login` prints Google's link; Lati
- * opens it, the learner pastes the code the Antigravity page shows, and Lati hands it to agy's stdin. agy does the
- * exchange and keeps the result in Lati's profile; Lati never sees or stores a credential.
- */
 
 const REDIRECT = "https://antigravity.google/oauth-callback";
 const MAX_URL = 16_384;
@@ -30,7 +24,7 @@ interface Pending {
   cwd: string;
 }
 
-/** Google's sign-in link as `agy acp --login` prints it, checked the way T3 Code's `parseAntigravityAuthorizationUrl` does. */
+/** Lati opens only Google's own sign-in page, with agy's redirect. */
 export function parseSignInUrl(text: string): { url: string; state: string } | null {
   if (text.length > MAX_URL || /\s/.test(text)) return null;
   const url = URL.parse(text);
@@ -55,7 +49,7 @@ export function parseSignInUrl(text: string): { url: string; state: string } | n
   return { url: text, state };
 }
 
-/** What the learner pasted, if it's this sign-in's code: the code itself, or the Antigravity page's URL carrying it. */
+/** Only a bare code, or this sign-in's own callback URL (same `state`), reaches agy. */
 export function loginResponse(state: string, pasted: string): string | null {
   const value = pasted.trim();
   if (/^[\w./~-]{1,2048}$/.test(value)) return value;
@@ -76,7 +70,6 @@ export function loginResponse(state: string, pasted: string): string | null {
   return value;
 }
 
-/** What a failed `--login` means, for the learner (after T3 Code's `safeAuthFailure`). */
 function loginFailure(output: string): string {
   if (/SUBSCRIPTION_REQUIRED/.test(output)) return "Google needs an eligible Antigravity plan for this account.";
   if (/access_denied|cancel/i.test(output)) return "Sign-in was cancelled.";
@@ -84,13 +77,14 @@ function loginFailure(output: string): string {
   return "Antigravity couldn't finish the Google sign-in. Start again.";
 }
 
+/** agy does the code exchange: Lati never sees or stores a credential. */
 export class AntigravityAuth {
   state: SignInState = "idle";
+  private attempt = 0;
   private pending: Pending | null = null;
 
   constructor(
     private readonly agy: Antigravity,
-    /** Anything running or queued for the tutor (sign-in never happens under a turn). */
     private readonly busy: () => boolean,
     private readonly changed: () => void,
   ) {
@@ -108,20 +102,18 @@ export class AntigravityAuth {
     this.set(state);
   }
 
-  private async install(env: Record<string, string | undefined>) {
-    const found = await Effect.runPromise(this.agy.resolve(env));
-    if (!found) throw new Error(INSTALL_MESSAGE);
-    if (!found.compatible) throw new Error(UPDATE_MESSAGE);
-    return found;
-  }
-
-  /** Starts `agy acp --login` and opens Google's link. Resolves with the link once it's open. */
   async signIn(env: Record<string, string | undefined>, openExternal: (url: string) => Promise<void>): Promise<{ url: string }> {
     this.begin("signIn");
+    const attempt = ++this.attempt;
+    const stillWanted = () => {
+      if (attempt !== this.attempt) throw new Error("The sign-in was cancelled.");
+    };
     try {
-      const install = await this.install(env);
+      const install = await Effect.runPromise(this.agy.installed(env));
       await prepareProfile(this.agy.profile);
       const cwd = await mkdtemp(path.join(tmpdir(), "lati-agy-login-"));
+      if (attempt !== this.attempt) await rm(cwd, { recursive: true, force: true });
+      stillWanted();
       const child = spawn(install.path, [...acpArgs(this.agy.profile), "--login"], { cwd, env: agyEnv(env, this.agy.profile), stdio: ["pipe", "pipe", "pipe"], detached: true });
       child.stdin.on("error", () => {});
       const exited = new Promise<number | null>((resolve) => {
@@ -150,19 +142,19 @@ export class AntigravityAuth {
         });
         void exited.then(() => {
           clearTimeout(timer);
-          reject(new Error(loginFailure(pending.output)));
+          reject(new Error(attempt === this.attempt ? loginFailure(pending.output) : "The sign-in was cancelled."));
         });
       });
       pending.state = link.state;
+      stillWanted();
       await openExternal(link.url);
       return { url: link.url };
     } catch (error) {
-      this.cancel();
+      if (attempt === this.attempt) this.cancel();
       throw error;
     }
   }
 
-  /** Hands the pasted code to agy, waits for it to finish, then checks the sign-in (and reads the models). */
   async submitCode(env: Record<string, string | undefined>, pasted: string): Promise<void> {
     const pending = this.pending;
     if (this.state !== "signIn" || !pending) throw new Error("Start the sign-in again.");
@@ -170,6 +162,7 @@ export class AntigravityAuth {
     if (!code) throw new Error("That doesn't look like the code from the Antigravity page.");
     pending.child.stdin.write(`${code}\n`);
     const exit = await Promise.race([pending.exited, new Promise<"timeout">((r) => setTimeout(() => r("timeout"), EXIT_WAIT_MS))]);
+    if (this.pending !== pending) throw new Error("The sign-in was cancelled.");
     clearTimeout(pending.timer);
     this.pending = null;
     void rm(pending.cwd, { recursive: true, force: true }).catch(() => {});
@@ -187,6 +180,7 @@ export class AntigravityAuth {
   }
 
   cancel(): void {
+    this.attempt++;
     const pending = this.pending;
     this.pending = null;
     if (pending) {
@@ -215,10 +209,7 @@ export class AntigravityAuth {
     );
   }
 
-  /**
-   * Forgets Lati's own profile. Never ACP `logout`: agy 1.5.17 keeps Google sign-ins in one Keychain entry that every
-   * profile shares, so a logout would sign the learner out of Antigravity everywhere.
-   */
+  /** Never ACP `logout`: agy 1.5.17 shares one Keychain sign-in, so it would sign the learner out everywhere. */
   async signOut(): Promise<void> {
     this.begin("signOut");
     try {
@@ -231,18 +222,9 @@ export class AntigravityAuth {
 }
 
 function kill(child: ChildProcessWithoutNullStreams): void {
-  if (child.exitCode !== null || child.pid === undefined) return;
-  try {
-    process.kill(-child.pid, "SIGTERM");
-  } catch {
-    child.kill("SIGTERM");
-  }
+  if (child.exitCode !== null) return;
+  signalGroup(child, "SIGTERM");
   setTimeout(() => {
-    if (child.exitCode !== null || child.pid === undefined) return;
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      // Gone.
-    }
+    if (child.exitCode === null) signalGroup(child, "SIGKILL");
   }, 500).unref();
 }

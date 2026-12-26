@@ -28,7 +28,7 @@ export function ConfirmDialog(props: {
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const cancel = () => panel.current?.querySelector<HTMLButtonElement>("[data-cancel]");
-    cancel()?.focus();
+    (panel.current?.querySelector<HTMLElement>("[data-initial-focus]") ?? cancel())?.focus();
     // Modal: keys are handled wherever focus is, and focus that wanders behind (say, a card unlocking) comes back.
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -36,7 +36,7 @@ export function ConfirmDialog(props: {
         e.stopPropagation();
         if (!busyRef.current) closeRef.current();
       } else if (e.key === "Tab") {
-        const buttons = [...(panel.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
+        const buttons = [...(panel.current?.querySelectorAll<HTMLElement>("button:not(:disabled), textarea:not(:disabled)") ?? [])];
         const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
         e.preventDefault();
         buttons[(i + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length]?.focus();
@@ -69,7 +69,7 @@ export function ConfirmDialog(props: {
   };
 
   return createPortal(
-    <div className="no-drag fixed inset-0 z-50 grid place-items-center bg-black/25 p-6 dark:bg-black/45" onMouseDown={(e) => e.target === e.currentTarget && !busy && props.onClose()}>
+    <div className="no-drag vv-fixed fixed inset-0 z-50 grid place-items-center bg-black/25 p-6 dark:bg-black/45 max-md:place-items-end max-md:p-0" onMouseDown={(e) => e.target === e.currentTarget && !busy && props.onClose()}>
       <div
         ref={panel}
         role="dialog"
@@ -77,17 +77,17 @@ export function ConfirmDialog(props: {
         aria-labelledby={`${id}-title`}
         aria-describedby={`${id}-body`}
         tabIndex={-1}
-        className="rise outline-none w-full max-w-[380px] rounded-xl border border-line bg-surface p-5 shadow-2xl"
+        className="rise outline-none w-full max-w-[380px] rounded-xl border border-line bg-surface p-5 shadow-2xl max-md:max-w-none max-md:rounded-b-none max-md:border-x-0 max-md:border-b-0 max-md:pb-[max(1.25rem,env(safe-area-inset-bottom))]"
       >
-        <h2 id={`${id}-title`} className="text-[14.5px] font-semibold text-ink">
+        <h2 id={`${id}-title`} className="text-[14.5px] font-semibold text-ink max-md:text-[17px]">
           {props.title}
         </h2>
         {/* A long body (say, many goals going with a topic) scrolls; the buttons stay in view. */}
-        <div id={`${id}-body`} className="mt-2 max-h-[min(55vh,420px)] overflow-y-auto text-[13px] leading-relaxed text-ink-2">
+        <div id={`${id}-body`} className="mt-2 max-h-[min(55vh,420px)] overflow-y-auto text-[13px] leading-relaxed text-ink-2 max-md:max-h-[calc(var(--app-h,100dvh)*0.6)] max-md:text-[15px]">
           {props.body}
         </div>
         {error && <p className="mt-3 text-[12.5px] text-danger">{error}</p>}
-        <div className="mt-5 flex justify-end gap-2">
+        <div className="mt-5 flex justify-end gap-2 max-md:[&>button]:min-h-11 max-md:[&>button]:flex-1 max-md:[&>button]:text-[15px]">
           <button
             type="button"
             data-cancel

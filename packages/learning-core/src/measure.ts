@@ -1,23 +1,10 @@
-/**
- * "Where you are": a binary search for the learner's edge on the goal's drafted tree.
- *
- * A click never makes an idea known. A right one *places* the edge there (the floor: the plan stops descending, as it
- * does at a known idea); a miss marks where reasoning runs out (the ceiling), and what rests on it is past the edge.
- * Code picks every question: the one whose worse outcome still settles the most (exact bisection on a chain).
- * A target is never asked by click; it gets one written "put it together" probe once a part directly under it is
- * placed, and a pass settles its whole branch.
- */
 import type { EdgeLike } from "./graph.ts";
 import { neededClaims, type GoalClaimState } from "./learning.ts";
 
-export interface Bracket {
-  /** Reachable from a target through claims not known, parked or placed. */
+interface Bracket {
   needed: Set<string>;
-  /** Past the edge: rests (through claims not known, parked or placed) on a claim missed here. Never measured. */
   above: Set<string>;
-  /** Below the floor: needed only through a placed claim. Not on the plan, not asked. */
   covered: Set<string>;
-  /** Still open: needed, not a target, and not known, parked, placed, missed or above. */
   unresolved: Set<string>;
 }
 
@@ -62,12 +49,10 @@ export function bracket(claims: readonly GoalClaimState[], edges: readonly EdgeL
   return { needed, above, covered, unresolved };
 }
 
-/** The same claims with one hypothetical answer recorded. */
-export function withAnswer(claims: readonly GoalClaimState[], claimId: string, pass: boolean): GoalClaimState[] {
-  return claims.map((c) => (c.claimId === claimId ? { ...c, placed: pass, missed: !pass, measured: true } : c));
+function withAnswer(claims: readonly GoalClaimState[], claimId: string, pass: boolean): GoalClaimState[] {
+  return claims.map((c) => (c.claimId === claimId ? { ...c, placed: pass, missed: !pass } : c));
 }
 
-/** Claims under a target, through claims still needed (the target's part of the open search). */
 function underTarget(targetId: string, premises: Map<string, string[]>, needed: Set<string>, byId: Map<string, GoalClaimState>): Map<string, number> {
   const depth = new Map<string, number>([[targetId, 0]]);
   const queue = [targetId];
@@ -87,21 +72,13 @@ function underTarget(targetId: string, premises: Map<string, string[]>, needed: 
 
 export interface MeasurePick {
   claimId: string;
-  /** The target whose turn it was: the card counts towards it. */
   targetId: string;
 }
 
-/**
- * The next "Where you are" question, or null when nothing is open. Targets take turns (the one with the fewest cards
- * so far). A wide target's first card opens on its strongest direct part (the most a pass settles); after that, the
- * balanced cut: the claim whose worse outcome settles the most, ties broken towards where the evidence points (misses
- * outnumbering passes on this target: the larger miss side; otherwise the larger pass side), then nearest the
- * target, then draft order.
- */
+// The claim whose worse outcome settles the most: exact bisection on a chain.
 export function pickMeasure(input: {
   claims: readonly GoalClaimState[];
   edges: readonly EdgeLike[];
-  /** Cards asked so far per target, and how they went. */
   tally: ReadonlyMap<string, { cards: number; passes: number; misses: number }>;
 }): MeasurePick | null {
   const { claims, edges, tally } = input;
@@ -123,7 +100,6 @@ export function pickMeasure(input: {
   const settles = (id: string, pass: boolean) => before - bracket(withAnswer(claims, id, pass), edges).unresolved.size;
   const scored = cands.map(([id, depth]) => ({ id, depth, p: settles(id, true), m: settles(id, false), at: order.get(id)! }));
   const own = tally.get(t.claimId);
-  // A wide target (several parts directly under it) opens on its strongest part; a chain is bisected from the start.
   if ((!own || own.cards === 0) && (premises.get(t.claimId)?.length ?? 0) >= 2) {
     const direct = scored.filter((s) => s.depth === 1);
     if (direct.length > 0) {
@@ -142,18 +118,11 @@ export function pickMeasure(input: {
   return { claimId: scored[0]!.id, targetId: t.claimId };
 }
 
-/**
- * The target whose written probe is due, if any: not reached, not set aside, not probed yet, no part directly under
- * it missed, and either a part directly under it placed here or every part directly under it already known or set
- * aside. A placement deeper down doesn't count, so a beginner who passes one leaf isn't sent a cold question on the
- * goal itself.
- */
+// A placement deeper down doesn't count, so passing one leaf never brings a cold question on the target.
 export function probeDue(
   claims: readonly GoalClaimState[],
   edges: readonly EdgeLike[],
   probed: ReadonlySet<string>,
-  /** Parts the learner said they already know during this measuring ("I know this already" on its card): a part
-   * reported, and still known, counts like a placed one. */
   reported: ReadonlySet<string> = new Set(),
 ): string | null {
   const byId = new Map(claims.map((c) => [c.claimId, c]));

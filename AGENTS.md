@@ -21,3 +21,7 @@ The goal logic, SQLite access and the rest of `learning-core` stay plain synchro
   - no `try/catch`, no `throw` for expected errors, and no `Effect.runPromise` (yield the effect instead);
   - bind the class with `Effect.gen({ self: this }, function* () { … })`, not `const self = this` (lint forbids the alias).
 - **Interruption replaces AbortControllers.** Stop, moving on and quitting interrupt a turn's fiber. The provider stream's scoped finalizer closes the Claude Code process.
+
+## Git
+
+- **Always commit and push verified changes to `main` on GitHub.** Do not leave completed work uncommitted on a machine; commit cleanly and push to `origin/main` so every machine stays in sync.

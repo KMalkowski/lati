@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capstoneCriteria, orderLoop, outlineProblem, startable } from "./outline.ts";
+import { capstoneCriteria, orderLoop, outlineProblem } from "./outline.ts";
 
 const m = (key: string, after: string[] = []) => ({ key, name: key.toUpperCase(), after });
 
@@ -15,12 +15,6 @@ describe("outline rules", () => {
     expect(outlineProblem({ capstone: { name: "C" }, milestones: many })).toMatch(/at most 10/);
     expect(outlineProblem({ capstone: { name: "C" }, milestones: many }, ["m0"])).toBeNull();
     expect(outlineProblem({ capstone: { name: "C" }, milestones: [m("a"), m("b")] }, ["a", "z"])).toMatch(/Keep every milestone .*z/);
-  });
-
-  it("starts what everything it comes after allows: reached or dropped", () => {
-    const ms = [m("a"), { ...m("b", ["a"]), dropped: true }, m("c", ["b"]), m("d", ["a"])];
-    expect(startable(ms, new Set()).map((x) => x.key)).toEqual(["a", "c"]);
-    expect(startable(ms, new Set(["a"])).map((x) => x.key)).toEqual(["c", "d"]);
   });
 
   it("groups the final task's skills in order past six, keeping ids that name their members", () => {

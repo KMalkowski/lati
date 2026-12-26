@@ -84,7 +84,7 @@ export function HelpPopover(props: { label: string; icon: ReactNode; children: R
         onMouseLeave={exit}
         onFocus={() => setFocus(true)}
         onBlur={() => setFocus(false)}
-        className={cx("grid size-6 place-items-center rounded-md text-ink-3 transition hover:bg-raised hover:text-ink-2", open && "text-ink-2", props.className)}
+        className={cx("tap-area grid size-6 place-items-center rounded-md text-ink-3 transition hover:bg-raised hover:text-ink-2", open && "text-ink-2", props.className)}
       >
         {props.icon}
       </button>

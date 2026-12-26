@@ -5,7 +5,7 @@ import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { rpc } from "../lib/rpc.ts";
 import { joinNames, lowerFirst, outlineDependents, outlineStart, plural } from "../lib/tree.ts";
-import { toast } from "./Toaster.tsx";
+import { toast } from "../lib/toast.ts";
 
 /** Ticked keys per outline card (goal and revision), so leaving the chat and coming back keeps them. */
 const drafts = new Map<string, string[]>();
@@ -63,6 +63,7 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   const [ticked, setTickedState] = useState<Set<string>>(() => new Set(drafts.get(key) ?? milestones.filter((m) => !m.dropped).map((m) => m.key)));
   const [ask, setAsk] = useState<{ key: string; after: OutlineMilestone[] } | null>(null);
   const listId = useId();
+  const [quickStart, setQuickStart] = useState(true);
   const [expanded, setExpanded] = useState(false);
   // An older draft collapses its list (expandable) and its intro; the started card and the live one show them.
   const collapsed = !current && !expanded;
@@ -120,7 +121,7 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   const begin = async () => {
     if (!g || !shaping) return;
     try {
-      const ran = await shaping.run(() => rpc("goals.startOutline", { goalId: g.id, revision: part.revision, keep: milestones.filter((m) => ticked.has(m.key)).map((m) => m.key) }));
+      const ran = await shaping.run(() => rpc("goals.startOutline", { goalId: g.id, revision: part.revision, quickStart, keep: milestones.filter((m) => ticked.has(m.key)).map((m) => m.key) }));
       if (ran) drafts.delete(key);
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
@@ -163,6 +164,11 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
       <h3 id={`${listId}-title`} className={cx("mt-0.5 text-[16px] font-semibold", live ? "text-ink" : "text-ink-2")}>
         {title}
       </h3>
+      {!collapsed && part.outline.insight && (
+        <div className="my-3 rounded-lg bg-surface p-3">
+          <Markdown text={part.outline.insight} />
+        </div>
+      )}
       {!collapsed && (
         <p className="mt-0.5 text-[13px] leading-relaxed text-ink-2">
           {capstone && <>In the end you'll {lowerFirst(capstone.canDo).replace(/\.$/, "")}. </>}
@@ -292,13 +298,19 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
       )}
 
       {live && (
+        <label className="mt-4 flex items-center gap-2 text-[13px] text-ink-2">
+          <input type="checkbox" className="accent-accent" checked={quickStart} disabled={busy} onChange={(e) => setQuickStart(e.target.checked)} />
+          Short placement · up to two quick questions per milestone
+        </label>
+      )}
+      {live && (
         <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
           <button
             type="button"
             disabled={busy || count === 0}
             onClick={() => void begin()}
             title={startTitle}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-semibold text-accent-ink transition hover:opacity-90 disabled:opacity-60"
+            className="tap inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60"
           >
             <Play size={11} fill="currentColor" /> Start this goal
           </button>

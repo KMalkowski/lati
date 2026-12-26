@@ -1,7 +1,7 @@
 import type { MilestoneView, OutlineMilestone, TreeIdea, TreeView } from "@lati/contracts";
 
 /**
- * A tree goal's plan, worked out for drawing. One readiness rule drives the Ready now chips, the node states and the
+ * A tree goal's plan, worked out for drawing. One readiness rule drives the Ready now filter, the node states and the
  * idea sheet, so they can't disagree: an idea is ready when it isn't held (known or placed) or set aside, and
  * everything it rests on is held.
  */
@@ -40,7 +40,7 @@ export function deriveStates(ideas: readonly TreeIdea[]): Map<string, IdeaState>
   );
 }
 
-/** The Ready now strip: ready ideas (not the milestone itself, not the one being learned), in the branch's order. */
+/** The Ready now filter: ready ideas (not the milestone itself, not the one being learned), in the branch's order. */
 export function readyNow(ideas: readonly TreeIdea[]): TreeIdea[] {
   const states = deriveStates(ideas);
   return ideas.filter((i) => !i.milestone && states.get(i.id) === "ready");
@@ -92,30 +92,6 @@ export function supports(ideas: readonly TreeIdea[], id: string): TreeIdea[] {
 /** Ideas still to learn before the milestone's check: not held, not set aside, not the milestone. */
 export function moreToGo(ideas: readonly TreeIdea[]): number {
   return ideas.filter((i) => !i.milestone && !held(i) && i.state !== "aside").length;
-}
-
-/** The edges the selection lights: what it rests on, and up from it (stopping at held ideas) what it leads to. */
-export function litEdges(ideas: readonly TreeIdea[], id: string | null): Set<string> {
-  const out = new Set<string>();
-  if (!id) return out;
-  const byId = index(ideas);
-  const idea = byId.get(id);
-  if (!idea) return out;
-  for (const p of idea.premiseIds) out.add(edgeKey(p, id));
-  const up = new Set([id]);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const i of ideas) {
-      if (up.has(i.id) || held(i)) continue;
-      const from = i.premiseIds.find((p) => up.has(p));
-      if (from === undefined) continue;
-      up.add(i.id);
-      grew = true;
-    }
-  }
-  for (const i of ideas) for (const p of i.premiseIds) if (up.has(p) && up.has(i.id)) out.add(edgeKey(p, i.id));
-  return out;
 }
 
 export const edgeKey = (premise: string, dependent: string) => `${premise}>${dependent}`;

@@ -1,4 +1,5 @@
-// Bundles the Electron main and preload processes with esbuild.
+import { execFileSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
 import { build, context } from "esbuild";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,12 +16,17 @@ const common = {
   logLevel: "info",
   outdir: path.join(root, "dist"),
   outExtension: { ".js": ".cjs" },
-  // Electron provides these; the Agent SDK ships its own native CLI binaries.
   external: ["electron", "@anthropic-ai/claude-agent-sdk"],
 };
 
+if (process.platform === "darwin") {
+  mkdirSync(common.outdir, { recursive: true });
+  for (const helper of ["read-material", "keychain-status"]) {
+    execFileSync("swiftc", [path.join(root, "scripts", `${helper}.swift`), "-o", path.join(common.outdir, helper)], { stdio: "inherit" });
+  }
+}
+
 const entries = [
-  // Main and web (the server without Electron) are ESM (the Agent SDK is ESM-only); the sandboxed preload must be CJS.
   {
     ...common,
     format: "esm",

@@ -1,5 +1,6 @@
 import type { LatiBridge, RpcInput, RpcMethod, RpcOutputs, ServerEvent } from "@lati/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { remote, remoteBridge } from "./remote.ts";
 import { webBridge } from "./web-bridge.ts";
 
 declare global {
@@ -8,15 +9,16 @@ declare global {
   }
 }
 
-const web = window.lati ? null : webBridge();
-export const bridge: Window["lati"] | null = window.lati ?? web;
+export { remote };
+const web = window.lati || remote ? null : webBridge();
+export const bridge: Window["lati"] | null = window.lati ?? (remote ? remoteBridge : web);
 
-export class RpcError extends Error {}
+export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export async function rpc<M extends RpcMethod>(method: M, input: RpcInput<M>): Promise<RpcOutputs[M]> {
-  if (!bridge) throw new RpcError("Lati's desktop app isn't connected.");
+  if (!bridge) throw new Error("Lati's desktop app isn't connected.");
   const res = await bridge.invoke(method, input);
-  if (!res.ok) throw new RpcError(res.error);
+  if (!res.ok) throw new Error(res.error);
   return res.value;
 }
 
@@ -26,7 +28,7 @@ bridge?.onEvent((event) => {
   for (const l of listeners) l(event);
 });
 
-/** Refetches for every view on screen, for when events were missed (web only). */
+// Run when the web event stream reopens: events before that were missed.
 const reloads = new Set<() => void>();
 web?.onConnect(() => {
   for (const reload of reloads) reload();
@@ -44,10 +46,7 @@ export function useServerEvent(listener: Listener): void {
   }, []);
 }
 
-/**
- * Fetches `method(input)` and refetches when a server event matches
- * `refreshOn`. Keeps the last value while refetching, so views don't flash.
- */
+// Keeps the last value while refetching, so views don't flash.
 export function useRpc<M extends RpcMethod>(
   method: M,
   input: RpcInput<M> | null,
@@ -69,7 +68,7 @@ export function useRpc<M extends RpcMethod>(
         }
       })
       .catch((e: unknown) => {
-        if (mine === seq.current) setError(e instanceof Error ? e.message : String(e));
+        if (mine === seq.current) setError(errorText(e));
       });
   }, [method, key]);
 
@@ -77,8 +76,10 @@ export function useRpc<M extends RpcMethod>(
     setData(undefined);
     load();
     reloads.add(load);
+    if (remote) window.addEventListener("lati:reconnected", load);
     return () => {
       reloads.delete(load);
+      if (remote) window.removeEventListener("lati:reconnected", load);
     };
   }, [load]);
 
@@ -87,26 +88,4 @@ export function useRpc<M extends RpcMethod>(
   });
 
   return { data, error, reload: load };
-}
-
-/** Wraps an action with a busy flag and an error message. */
-export function useAction<A extends unknown[], R>(fn: (...args: A) => Promise<R>) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const run = useCallback(
-    async (...args: A): Promise<R | undefined> => {
-      setBusy(true);
-      setError(null);
-      try {
-        return await fn(...args);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-        return undefined;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [fn],
-  );
-  return { run, busy, error, setError };
 }

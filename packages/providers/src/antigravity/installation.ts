@@ -5,16 +5,10 @@ import { promisify } from "node:util";
 import { Effect } from "effect";
 import { findExecutable } from "../claude.ts";
 
-/**
- * Finding Google's Antigravity CLI, after T3 Code's `AntigravityInstallation.resolve` without the managed download:
- * LATI_AGY_PATH, then `agy` on the login-shell PATH, then a copy T3 Code already installed. Each is checked with
- * `--version` and `acp --help`.
- */
-
 const execFileAsync = promisify(execFile);
 
 /** Before 1.5.8 MCP permission titles don't name the server, so the permission guards can't be trusted. */
-export const MIN_VERSION = [1, 5, 8] as const;
+const MIN_VERSION = [1, 5, 8] as const;
 export const UPDATE_MESSAGE = "Update Antigravity (`agy update`) to 1.5.8 or later.";
 export const INSTALL_MESSAGE = "Install the Antigravity CLI from antigravity.google, then come back to sign in.";
 
@@ -24,12 +18,12 @@ export interface AgyInstall {
   compatible: boolean;
 }
 
-export function parseVersion(version: string | null | undefined): [number, number, number] | undefined {
+function parseVersion(version: string | null | undefined): [number, number, number] | undefined {
   const match = /(\d+)\.(\d+)\.(\d+)/.exec(version ?? "");
   return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined;
 }
 
-/** At least the floor; a version that doesn't parse is accepted (the handshake checks again). */
+/** A version that doesn't parse passes: the handshake checks again. */
 export function meetsFloor(version: string | null | undefined): boolean {
   const parsed = parseVersion(version);
   if (!parsed) return true;
@@ -53,7 +47,6 @@ const probe = (bin: string, env: Record<string, string | undefined>) =>
     return result;
   });
 
-/** T3 Code's own download of the same CLI, newest first. */
 async function t3Copies(home: string | undefined): Promise<string[]> {
   if (!home) return [];
   const root = path.join(home, ".t3", "tools", "antigravity-acp");
@@ -72,7 +65,6 @@ async function t3Copies(home: string | undefined): Promise<string[]> {
   return found.toSorted((a, b) => b.mtimeMs - a.mtimeMs).map((f) => f.bin);
 }
 
-/** The first compatible CLI; else an incompatible one (so the status can say "update"); else null. */
 export const resolveAgy = Effect.fnUntraced(function* (env: Record<string, string | undefined>) {
   const candidates: string[] = [];
   if (env.LATI_AGY_PATH) candidates.push(env.LATI_AGY_PATH);

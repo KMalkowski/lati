@@ -1,11 +1,11 @@
-import type { MilestoneView, OutlineMilestone, TreeIdea, TreeView } from "@lati/contracts";
+import type { ChatView, MilestoneView, OutlineMilestone, TreeIdea, TreeView } from "@lati/contracts";
+import { celebration } from "./celebration.ts";
 import { describe, expect, it } from "vitest";
 import {
   defaultMilestone,
   deriveStates,
   furtherOn,
   joinNames,
-  litEdges,
   moreToGo,
   nextUp,
   outlineDependents,
@@ -17,7 +17,8 @@ import {
   unlockedBy,
   unlocks,
 } from "./tree.ts";
-import { composePlan, layoutBranch, milestoneArc, overlaps, type Rect } from "./treeLayout.ts";
+import { connectedPath, focusGraph, focusIdea, fullGraph } from "./planGraph.ts";
+import { layoutBranch, overlaps, type Rect } from "./treeLayout.ts";
 
 const idea = (id: string, state: TreeIdea["state"], premiseIds: string[] = [], extra: Partial<TreeIdea> = {}): TreeIdea => ({
   id,
@@ -63,7 +64,7 @@ describe("readiness", () => {
     expect([...readySet(ideas)]).toEqual(["b"]);
   });
 
-  it("the strip is the ready ideas, without the one being learned or the milestone", () => {
+  it("the filter shows ready ideas, without the one being learned or the milestone", () => {
     expect(readyNow(branch).map((i) => i.id)).toEqual(["weight", "roles", "length", "xh"]);
     const done = [idea("m", "locked", ["a"], { milestone: true }), idea("a", "known")];
     expect(readyNow(done)).toEqual([]);
@@ -85,7 +86,7 @@ describe("the sheet", () => {
     expect(furtherOn(branch, "weight").map((f) => f.idea.id)).toEqual([]);
   });
 
-  it("chips, node states and the sheet agree", () => {
+  it("the filter, node states and the sheet agree", () => {
     const states = deriveStates(branch);
     for (const i of readyNow(branch)) expect(states.get(i.id)).toBe("ready");
     for (const u of unlocks(branch, "xh")) expect(states.get(u.id)).toBe("locked");
@@ -99,7 +100,7 @@ describe("the sheet", () => {
 
   it("lists what it rests on, and lights those edges and the way up", () => {
     expect(restsOn(branch, "lhl").map((i) => i.id)).toEqual(["length", "leading"]);
-    const lit = litEdges(branch, "xh");
+    const lit = connectedPath(branch.flatMap((i) => i.premiseIds.map((p): [string, string] => [p, i.id])), "xh");
     expect(lit.has("xh>pairing")).toBe(true);
     expect(lit.has("leading>lhl")).toBe(true);
     expect(lit.has("pairing>type")).toBe(true);
@@ -132,6 +133,93 @@ const tree = (milestones: MilestoneView[], capstone: TreeView["capstone"] = null
   paused: true,
   reached: milestones.filter((m) => m.state === "reached").length,
   kept: milestones.filter((m) => m.state !== "dropped").length,
+});
+
+describe("lesson celebrations", () => {
+  function view(step: "waiting" | "preview" | "saved", ideas = branch) {
+    const learned = { name: "x-height", branch: "type" };
+    const card = { id: "answer", claimIds: ["xh"], learned: step === "saved" ? learned : undefined };
+    const plan = tree([{ ...ms("type", "current"), known: 2, ideas: 10 }]);
+    plan.branches.type = ideas;
+    return {
+      chat: { id: "chat" },
+      messages: [{ id: "lesson", parts: [{ type: "card", card }] }],
+      goal: { goal: { stage: "teach" }, tree: plan },
+      job: step === "preview" ? { preview: { cardId: card.id, learning: learned } } : null,
+    } as ChatView;
+  }
+
+  it("uses the original branch for unlocks, once even if the tutor finishes immediately", () => {
+    const saved = view("saved", branch.map((i) => i.id === "xh" ? { ...i, state: "known" } : i));
+    const preview = view("preview");
+    const event = celebration(view("waiting"), preview);
+    expect(event).toMatchObject({ kind: "idea", next: "pairing", extra: 1, covered: 3 });
+    expect(celebration(view("waiting"), saved)).toEqual(event);
+    expect(celebration(preview, preview)).toBeNull();
+    expect(celebration(preview, saved)).toBeNull();
+    expect(celebration(saved, saved)).toBeNull();
+    expect(celebration(preview, view("waiting"))).toBeNull();
+  });
+
+  it("does not inflate the count for a placed or borrowed idea or invent an unlock", () => {
+    for (const i of [idea("xh", "placed"), idea("xh", "now", [], { from: "other" })]) {
+      expect(celebration(view("waiting", [i]), view("saved"))).toMatchObject({ covered: 2, next: undefined });
+    }
+  });
+
+  it("celebrates reaching a milestone or finishing a goal once, never wrapping up early", () => {
+    const after = view("waiting");
+    after.goal!.tree!.milestones[0] = { ...ms("type", "reached"), reachedAt: "today" };
+    expect(celebration(view("waiting"), after)).toEqual({ kind: "milestone", key: "type" });
+    expect(celebration(after, after)).toBeNull();
+    after.goal!.goal.stage = "done";
+    after.goal!.outcome = { closedReason: "wrapped", ideas: 1, milestones: [], capstone: null, startedAt: null, closedAt: null };
+    expect(celebration(view("waiting"), after)).toBeNull();
+    after.goal!.outcome.closedReason = "reached";
+    expect(celebration(view("waiting"), after)).toEqual({ kind: "goal" });
+    expect(celebration(after, after)).toBeNull();
+  });
+});
+
+describe("Plan views", () => {
+  const current = { ...ms("type", "current", ["hier"]), claimId: "type" };
+
+  it("focuses the selection, then the current idea, then a ready idea or the milestone check", () => {
+    expect(focusIdea(branch, "leading")?.id).toBe("leading");
+    expect(focusIdea(branch, "gone")?.id).toBe("ratios");
+    expect(focusIdea(branch.filter((i) => i.id !== "ratios"))?.id).toBe("weight");
+    expect(focusIdea(branch.map((i) => ({ ...i, state: "known" })))?.id).toBe("type");
+    expect(focusIdea([])).toBeUndefined();
+  });
+
+  it("shows only direct prerequisites and dependents without carrying lesson statements", () => {
+    const graph = focusGraph(current, branch, "ratios");
+    expect(graph.edges).toEqual([["ratios", "tscale"], ["vh", "ratios"]]);
+    expect(graph.nodes.map((n) => n.id)).toEqual(["tscale", "ratios", "vh"]);
+    expect(graph.nodes.find((n) => n.id === "ratios")).toMatchObject({ label: "Learning now" });
+    expect(graph.nodes.every((n) => !("statement" in n))).toBe(true);
+  });
+
+  it("shares borrowed ideas, omits dropped branches and links terminal milestones to the final task", () => {
+    const owner = { ...ms("hier", "reached"), claimId: "hier" };
+    const plan = tree([current, owner, ms("later", "waiting", ["type"]), ms("extra", "ready"), ms("gone", "dropped")],
+      { claimId: "final", name: "Final", canDo: "", state: "locked", misses: 0 });
+    plan.branches = { type: branch, hier: [idea("vh", "known"), idea("hier", "known", ["vh"], { milestone: true })],
+      gone: [idea("hidden", "locked")] };
+    const graph = fullGraph(plan, current, "ratios");
+    expect(graph.center).toBe("ratios");
+    expect(graph.nodes.filter((n) => n.id === "vh").map((n) => n.branch)).toEqual(["hier"]);
+    expect(graph.nodes.some((n) => n.branch === "gone")).toBe(false);
+    expect(graph.edges).toContainEqual(["hier", "type"]);
+    expect(graph.edges).toContainEqual(["type", "milestone:later"]);
+    expect(graph.edges.filter(([, end]) => end === "final")).toEqual([["milestone:later", "final"], ["milestone:extra", "final"]]);
+    expect(fullGraph(plan, current, "missing").center).toBe("type");
+  });
+
+  it("traces both directions without lighting sibling paths or looping on a cycle", () => {
+    const lit = connectedPath([["a", "b"], ["b", "c"], ["b", "sibling"], ["c", "d"], ["d", "e"], ["e", "d"]], "c");
+    expect(lit).toEqual(new Set(["a>b", "b>c", "c>d", "d>e", "e>d"]));
+  });
 });
 
 describe("milestones", () => {
@@ -203,44 +291,18 @@ describe("layout", () => {
     for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) expect(overlaps(rects[i]!, rects[j]!), `${i} and ${j}`).toBe(false);
   };
 
-  it.each([6, 10])("keeps %i milestones, the capstone and the panel apart", (n) => {
-    const milestones = Array.from({ length: n }, (_, i) => ({ key: `m${i}`, size: box(110 + (i % 3) * 30, 48 + (i % 2) * 20) }));
-    const plan = composePlan({ capstone: box(420, 64), milestones, dropped: box(200, 18), panel: box(700, 400) });
-    const rects: Rect[] = [plan.cap!, ...plan.milestones.values(), plan.dropped!, plan.panel];
-    noOverlaps(rects);
-    expect(new Set([...plan.milestones.values()].map((m) => m.row)).size).toBe(Math.ceil(n / 6));
-    for (const r of rects) {
-      expect(r.x - r.w / 2).toBeGreaterThanOrEqual(0);
-      expect(r.x + r.w / 2).toBeLessThanOrEqual(plan.width);
-      expect(r.y + r.h / 2).toBeLessThanOrEqual(plan.height);
-    }
-    // The stem meets the first row above it, below the capstone.
-    expect(plan.lineY).toBeGreaterThan(plan.cap!.y + plan.cap!.h / 2);
+  it("keeps a branching seven-milestone map readable from left to right", () => {
+    const plan = tree([ms("a", "current"), ms("b", "waiting", ["a"]), ms("c", "waiting", ["a"]), ms("d", "ready"),
+      ms("e", "waiting", ["b"]), ms("f", "waiting", ["c", "e"]), ms("g", "waiting", ["a"])]);
+    const graph = fullGraph(plan, plan.milestones[0]!);
+    const ids = graph.nodes.map((n) => n.id);
+    const size = (id: string) => box(224, id.endsWith("b") ? 130 : 90);
+    const lay = layoutBranch(ids, graph.edges, size, { direction: "LR", ranksep: 95, nodesep: 32 });
+    noOverlaps(ids.map((id) => ({ ...lay.pos.get(id)!, ...size(id) })));
+    for (const [a, b] of graph.edges) expect(lay.pos.get(a)!.x).toBeLessThan(lay.pos.get(b)!.x);
   });
 
-  it("draws same-row arcs under the stem's bar, never across it", () => {
-    const milestones = Array.from({ length: 6 }, (_, i) => ({ key: `m${i}`, size: box(110 + (i % 3) * 60, 40 + (i % 2) * 30) }));
-    for (const capstone of [box(420, 64), null]) {
-      const plan = composePlan({ capstone, milestones, dropped: null, panel: box(700, 400) });
-      const row = [...plan.milestones.values()].filter((m) => m.row === 0);
-      let peak = Infinity;
-      for (const a of row)
-        for (const b of row) {
-          if (a === b) continue;
-          // "M x0,y0 C x1,y1 x2,y2 x3,y3": sample the cubic's y.
-          const ys = milestoneArc(a, b).match(/-?[\d.]+/g)!.map(Number).filter((_, i) => i % 2 === 1);
-          for (let t = 0; t <= 1; t += 0.05) {
-            const u = 1 - t;
-            peak = Math.min(peak, u ** 3 * ys[0]! + 3 * u * u * t * ys[1]! + 3 * u * t * t * ys[2]! + t ** 3 * ys[3]!);
-          }
-        }
-      expect(peak).toBeGreaterThan(plan.lineY);
-      if (plan.cap) expect(plan.lineY).toBeGreaterThan(plan.cap.y + plan.cap.h / 2);
-      expect(peak).toBeGreaterThan(0);
-    }
-  });
-
-  it("lays out a 25-idea branch with no overlaps, premises below", () => {
+  it("lays out a 25-idea branch with no overlaps, premises above", () => {
     const ids = ["root", ...Array.from({ length: 25 }, (_, i) => `i${i}`)];
     const edges: [string, string][] = [];
     for (let i = 0; i < 25; i++) {
@@ -251,8 +313,8 @@ describe("layout", () => {
     const lay = layoutBranch(ids, edges, size);
     const rects = ids.map((id) => ({ ...lay.pos.get(id)!, ...size(id) }));
     noOverlaps(rects);
-    // Bottom to top: every premise sits below what rests on it.
-    for (const [a, b] of edges) expect(lay.pos.get(a)!.y).toBeGreaterThan(lay.pos.get(b)!.y);
+    // Top to bottom: every premise sits above what rests on it.
+    for (const [a, b] of edges) expect(lay.pos.get(a)!.y).toBeLessThan(lay.pos.get(b)!.y);
     expect(lay.edges).toHaveLength(edges.length);
   });
 });

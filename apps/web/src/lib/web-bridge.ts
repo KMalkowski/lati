@@ -1,11 +1,10 @@
 import type { LatiBridge, ServerEvent } from "@lati/contracts";
 
-export type WebBridge = LatiBridge & {
-  /** Called each time the event stream opens: whatever happened before that was missed. */
+type WebBridge = LatiBridge & {
   onConnect(listener: () => void): void;
 };
 
-/** Browsers offer the clipboard API over https only; the older way also works over plain http. */
+// The clipboard API needs https; execCommand also works over plain http.
 async function copy(text: string): Promise<boolean> {
   if (navigator.clipboard) return navigator.clipboard.writeText(text).then(() => true, () => false);
   const area = document.createElement("textarea");
@@ -18,9 +17,9 @@ async function copy(text: string): Promise<boolean> {
   return ok;
 }
 
-/** The bridge for a page served by Lati's web server (apps/desktop/src/web.ts), or null anywhere else. */
 export function webBridge(): WebBridge | null {
-  if (!document.querySelector('meta[name="lati-server"]')) return null;
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="lati-server"]');
+  if (!meta) return null;
   const events = new Set<(event: ServerEvent) => void>();
   const connects = new Set<() => void>();
   let source: EventSource | null = null;
@@ -35,15 +34,16 @@ export function webBridge(): WebBridge | null {
     });
   };
   connect();
-  // A tablet that slept can hold a dead stream that still looks open: start a new one whenever the page comes back.
+  // A tablet that slept can hold a dead stream that still looks open.
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") connect();
   });
 
   return {
     platform: "web",
+    owner: meta.content === "owner",
     invoke: async (method, input) => {
-      // The clipboard to fill is this device's, not the server's.
+      // This device's clipboard, not the server's.
       if (method === "app.copyText") {
         return (await copy((input as { text: string }).text)) ? ({ ok: true, value: { ok: true } } as never) : { ok: false, error: "Couldn't copy" };
       }

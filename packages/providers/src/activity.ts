@@ -1,4 +1,3 @@
-/** The activity line for a tool call, by the tool's name (Claude's `mcp__lati__ask`, agy's `mcp_lati_ask`, a plain `ask`). */
 export function activityFor(toolName: string): string {
   const name = toolName.replace(/^(?:mcp__lati__|mcp_lati_)/, "");
   switch (name) {

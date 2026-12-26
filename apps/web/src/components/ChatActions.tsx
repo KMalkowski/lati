@@ -2,18 +2,18 @@ import type { ChatKind } from "@lati/contracts";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { Copy, Pencil, Trash2 } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
+import { useAction } from "../lib/action.ts";
 import { relativeTime } from "../lib/format.ts";
 import { rpc } from "../lib/rpc.ts";
+import { toast } from "../lib/toast.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import type { MenuItem } from "./Menu.tsx";
-import { toast } from "./Toaster.tsx";
 
 export interface ChatRef {
   id: string;
   title: string;
   kind: ChatKind;
   running?: boolean;
-  /** Shown beside the title in a bulk delete, so sessions with the same name can be told apart. */
   updatedAt?: string;
 }
 
@@ -22,34 +22,26 @@ interface Pending {
   title: string;
   body: ReactNode;
   confirmLabel: string;
-  /** Said once it's done. */
   done: string;
 }
 
 const noun = (c: ChatRef) => (c.kind === "goal" ? "goal" : c.kind === "practice" ? "practice session" : "chat");
 
-/** What deleting costs, said once for every delete: the chat goes, what was learned stays. */
 function keeps(chats: ChatRef[]): string {
   const one = chats.length === 1;
-  const what = chats.some((c) => c.kind === "goal") ? (one ? "The chat, its plan and progress chart are" : "The chats, their plans and progress charts are") : one ? "The chat is" : "The chats are";
-  return `${what} deleted. What you've learned stays in your knowledge graph.`;
+  const what = chats.some((c) => c.kind === "goal") ? (one ? "The chat and its plan are" : "The chats and their plans are") : one ? "The chat is" : "The chats are";
+  return `${what} deleted. This also removes the associated library entries and notes. What you've learned stays in your knowledge graph.`;
 }
 
-/**
- * The thread controls shared by the sidebar and the chat header: rename, copy the chat's ID (to hand to whoever
- * looks into what went wrong in it), and delete, one chat or a whole section, after asking.
- */
 export function useChatActions() {
   const navigate = useNavigate();
   const path = useRouterState({ select: (s) => s.location.pathname });
   const [pending, setPending] = useState<Pending | null>(null);
 
-  const copyId = (chat: ChatRef) => {
-    rpc("app.copyText", { text: chat.id }).then(
-      () => toast("Chat ID copied"),
-      (e: unknown) => toast(e instanceof Error ? e.message : "Couldn't copy"),
-    );
-  };
+  const copyId = useAction(async (chat: ChatRef) => {
+    await rpc("app.copyText", { text: chat.id });
+    toast("Chat ID copied");
+  });
 
   const askDelete = (chats: ChatRef[], what?: string) => {
     if (chats.length === 0) return;
@@ -88,6 +80,7 @@ export function useChatActions() {
 
   const run = async ({ chats, done }: Pending) => {
     await rpc("chats.delete", { chatIds: chats.map((c) => c.id) });
+    for (const chat of chats) sessionStorage.removeItem(`lati.draft.${chat.id}`);
     if (chats.some((c) => path === `/chat/${c.id}`)) void navigate({ to: "/" });
     toast(done);
   };
@@ -96,28 +89,23 @@ export function useChatActions() {
     <ConfirmDialog title={pending.title} body={pending.body} confirmLabel={pending.confirmLabel} busyLabel="Deleting…" onConfirm={() => run(pending)} onClose={() => setPending(null)} />
   );
 
-  /** The menu for one chat. */
   const itemsFor = (chat: ChatRef, rename: () => void): MenuItem[] => [
     { label: "Rename", icon: <Pencil size={13} />, onSelect: () => rename() },
-    { label: "Copy chat ID", icon: <Copy size={13} />, onSelect: () => copyId(chat) },
+    { label: "Copy chat ID", icon: <Copy size={13} />, onSelect: () => void copyId.run(chat) },
     "separator",
     { label: "Delete…", icon: <Trash2 size={13} />, danger: true, onSelect: () => askDelete([chat]) },
   ];
 
-  return { copyId, askDelete, itemsFor, dialog };
+  return { askDelete, itemsFor, dialog };
 }
 
-/**
- * Renaming a chat in place (Electron has no prompt()): Enter or leaving the box saves, Escape cancels. If saving
- * fails, the box opens again with the new name in it and says why. Finished from the keyboard (Enter, Escape), focus
- * goes to `focusAfter()`, since the box it was in is gone; a click elsewhere keeps focus where it landed.
- */
 export function useRename(chat: { id: string; title: string }, focusAfter: () => HTMLElement | null) {
   const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState(chat.title);
-  // A ref, not state: Escape (or Enter) then the box's blur must not save twice, or save a cancelled edit.
+  const rename = useAction((next: string) => rpc("chats.rename", { chatId: chat.id, title: next }));
+  // A ref, not state: Escape or Enter and then blur must not save twice, or save a cancelled edit.
   const editing = useRef(false);
-  // Called bare from handlers: an event or a frame time passed in isn't a draft.
+  // Handlers may pass an event or a frame time: only a string is a draft.
   const start = (draft?: unknown) => {
     setTitle(typeof draft === "string" ? draft : chat.title);
     editing.current = true;
@@ -127,7 +115,7 @@ export function useRename(chat: { id: string; title: string }, focusAfter: () =>
     editing.current = false;
     setRenaming(false);
   };
-  // Not if the box opened again meanwhile (saving failed fast): that would blur it into a second save.
+  // Not if the box opened again (saving failed fast): that would blur it into a second save.
   const refocus = () =>
     requestAnimationFrame(() => {
       if (!editing.current) focusAfter()?.focus();
@@ -137,12 +125,7 @@ export function useRename(chat: { id: string; title: string }, focusAfter: () =>
     stop();
     const next = title.trim();
     if (!next || next === chat.title) return;
-    try {
-      await rpc("chats.rename", { chatId: chat.id, title: next });
-    } catch (e) {
-      toast(`Couldn't rename: ${e instanceof Error ? e.message : String(e)}`);
-      start(next);
-    }
+    if (!(await rename.run(next))) start(next);
   };
   const inputProps = {
     autoFocus: true,
@@ -150,7 +133,6 @@ export function useRename(chat: { id: string; title: string }, focusAfter: () =>
     maxLength: 200,
     "aria-label": "Chat name",
     onChange: (e: React.ChangeEvent<HTMLInputElement>) => setTitle(e.target.value),
-    // All selected, with the start of the title in view (select() scrolls to its end).
     onFocus: (e: React.FocusEvent<HTMLInputElement>) => {
       const el = e.currentTarget;
       el.setSelectionRange(0, el.value.length, "backward");

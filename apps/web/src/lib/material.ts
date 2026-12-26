@@ -3,7 +3,6 @@ import { unescapeNewlines } from "./unescape.ts";
 const FENCE = /^(`{3,}|~{3,})/;
 const SEPARATOR = /^\|?[\s:|-]+\|?$/;
 
-/** The card's one-line summary of its material once closed: a table's header, or its first line, without Markdown. */
 export function materialSummary(text: string): string {
   const first = unescapeNewlines(text)
     .split("\n")

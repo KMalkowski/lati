@@ -2,7 +2,6 @@ import { PromptId, type PromptView } from "@lati/contracts";
 import { DEFAULT_PROMPTS, promptHash } from "@lati/learning-core";
 import type { Repo } from "./repo.ts";
 
-/** Default prompts plus the user's edits (stored in SQLite). */
 export class Prompts {
   constructor(private readonly repo: Repo) {}
 
@@ -10,7 +9,6 @@ export class Prompts {
     return this.repo.promptOverride(id)?.body ?? DEFAULT_PROMPTS[id].body;
   }
 
-  /** Version recorded on every job: the hash of the body actually sent. */
   version(id: PromptId): string {
     return promptHash(this.body(id));
   }

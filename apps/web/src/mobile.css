@@ -1,0 +1,262 @@
+/* Phones and touch screens. Loaded after styles.css. Phone width matches Tailwind's `max-md` (767px) and usePhone(). */
+
+/* ── Touch screens of any size ─────────────────────────────── */
+@media (hover: none) and (pointer: coarse) {
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* iOS zooms into any text field under 16px when it takes focus. */
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="button"], [type="submit"]),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+  /* Row and section "···" menus show on hover elsewhere; with no hover they stay visible. */
+  [data-row-more] {
+    opacity: 1;
+  }
+  .plan-viewport {
+    cursor: default;
+  }
+}
+
+/* Touch scrolls the plan natively; a pinch is the canvas's zoom, not the page's. */
+.plan-viewport {
+  touch-action: pan-x pan-y;
+}
+
+/* ── Phone width ───────────────────────────────────────────── */
+@media (max-width: 767px) {
+  /* The app is pinned to the visible part of the screen, so it shrinks above the on-screen keyboard
+     (MobileNav's useVisualViewport keeps --app-h and --app-top current) instead of the page scrolling. */
+  html,
+  body {
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
+  }
+  #root {
+    position: fixed;
+    inset-inline: 0;
+    top: var(--app-top, 0px);
+    height: var(--app-h, 100dvh);
+  }
+  /* Dialogs follow the visible part of the screen too, so a sheet sits right above the keyboard. */
+  .vv-fixed {
+    top: var(--app-top, 0px) !important;
+    bottom: auto !important;
+    height: var(--app-h, 100dvh);
+  }
+  .app-shell {
+    padding-top: env(safe-area-inset-top);
+  }
+
+  /* Navigation drawer */
+  .mobile-drawer {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    pointer-events: none;
+  }
+  .mobile-drawer[data-open] {
+    pointer-events: auto;
+  }
+  .mobile-drawer-scrim {
+    position: absolute;
+    inset: 0;
+    background: rgb(0 0 0 / 0.32);
+    opacity: 0;
+    transition: opacity 200ms ease-out;
+  }
+  .mobile-drawer[data-open] .mobile-drawer-scrim {
+    opacity: 1;
+  }
+  .mobile-drawer-panel {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: min(320px, 86vw);
+    padding-top: env(safe-area-inset-top);
+    background: var(--color-sunken);
+    box-shadow: 0 0 40px rgb(0 0 0 / 0.25);
+    transform: translateX(-102%);
+    transition: transform 240ms cubic-bezier(0.3, 0.7, 0.2, 1);
+    visibility: hidden;
+    transition-property: transform, visibility;
+  }
+  .mobile-drawer[data-open] .mobile-drawer-panel {
+    transform: none;
+    visibility: visible;
+  }
+
+  /* Sidebar rows: the "···" sits at the row's end, next to the time, always there to tap. */
+  [data-row-more] {
+    opacity: 1;
+    width: 36px;
+    height: 36px;
+    right: 4px;
+  }
+
+  /* Reading */
+  .reading-title {
+    font-size: 28px;
+    line-height: 1.16;
+  }
+  .prose {
+    font-size: 16px;
+  }
+  [data-current-lesson] {
+    margin-top: 28px;
+  }
+  [data-lesson-part] > .prose {
+    font-size: 17px;
+    line-height: 1.68;
+  }
+  [data-lesson-part] > .prose :is(h1, h2) {
+    font-size: 1.4em;
+  }
+  .prose pre {
+    padding: 10px 12px;
+  }
+  .prose th,
+  .prose td {
+    padding: 5px 8px;
+  }
+  [data-card-id][role="group"] {
+    border-radius: 14px;
+  }
+
+  /* Learning plan: the milestones become a strip that scrolls sideways above the diagram. */
+  .plan-shell {
+    flex-direction: column;
+  }
+  .plan-rail {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+    width: auto;
+    padding: 8px 16px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-line);
+    scroll-snap-type: x proximity;
+    scroll-padding-inline: 16px;
+    scrollbar-width: none;
+    flex-shrink: 0;
+  }
+  .plan-rail > div:first-child {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .plan-step {
+    flex: 0 0 auto;
+    width: auto;
+    max-width: min(260px, 74vw);
+    margin: 0;
+    padding: 9px 10px;
+    gap: 9px;
+    font-size: 15px;
+    scroll-snap-align: center;
+  }
+  .plan-number {
+    width: 26px;
+    height: 27px;
+  }
+  .plan-rail > details,
+  .plan-rail > section {
+    flex: 0 0 auto;
+    width: min(260px, 74vw);
+    margin: 0;
+    padding: 9px 10px;
+    border-top: 0;
+    border-left: 1px solid var(--color-line);
+    border-radius: 0;
+    scroll-snap-align: center;
+  }
+
+  /* An idea's details: a sheet from the bottom, with the plan still in view behind it. */
+  [data-plan-details] {
+    inset: auto 0 0;
+    width: 100%;
+    max-height: 86%;
+    border-left: 0;
+    border-top: 1px solid var(--color-line);
+    border-radius: 16px 16px 0 0;
+    animation: sheet-up 240ms cubic-bezier(0.3, 0.7, 0.2, 1);
+  }
+}
+@keyframes sheet-up {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+@media (max-width: 767px), (max-height: 500px) {
+  .plan-actions > button {
+    flex: 1;
+  }
+}
+
+/* ── The plan on a small screen: a phone, upright or on its side ─ */
+.plan-shell[data-small] .plan-toolbar {
+  height: auto;
+  flex-direction: row;
+  padding: 6px 16px;
+}
+.plan-shell[data-small] .plan-modes {
+  display: flex;
+  width: 100%;
+  max-width: 440px;
+}
+.plan-shell[data-small] .plan-modes button {
+  flex: 1 1 auto;
+  padding-inline: 6px;
+}
+.plan-shell[data-small] .plan-modes svg {
+  display: none;
+}
+.plan-shell[data-small] .plan-footer {
+  height: auto;
+  min-height: 56px;
+  gap: 8px;
+  padding: 6px 16px max(6px, env(safe-area-inset-bottom));
+}
+/* Room to pull the last idea out from under the zoom controls. */
+.plan-shell[data-small] .plan-viewport {
+  padding-bottom: 64px;
+}
+.plan-zoom-floating {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 1;
+  box-shadow: 0 4px 12px -2px rgb(0 0 0 / 0.14);
+}
+@media (pointer: coarse) {
+  .plan-modes button,
+  .plan-zoom button,
+  .plan-find {
+    height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* Notches and rounded corners, in either direction the phone is held. */
+.app-shell {
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+
+@media (max-width: 767px) and (prefers-reduced-motion: reduce) {
+  .mobile-drawer-scrim,
+  .mobile-drawer-panel {
+    transition: none;
+  }
+  [data-plan-details] {
+    animation: none;
+  }
+}

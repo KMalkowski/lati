@@ -1,24 +1,13 @@
-/**
- * A tree goal's outline: milestones in order (order only, never links in the knowledge graph) and the final task's
- * criteria. Pure rules, shared by the engine and its tests.
- */
 
-/** Most milestones in a first outline (more can be added after Start). */
-export const MAX_FIRST_MILESTONES = 10;
-/** Most milestones a goal can ever hold. */
+const MAX_FIRST_MILESTONES = 10;
 export const MAX_MILESTONES = 30;
-/** Most criteria on the final task before related skills are grouped. */
-export const MAX_CAPSTONE_CRITERIA = 6;
+const MAX_CAPSTONE_CRITERIA = 6;
 
-export interface OutlineDraft {
+interface OutlineDraft {
   capstone: { name: string } | null;
   milestones: readonly { key: string; name: string; after: readonly string[] }[];
 }
 
-/**
- * Why an outline can't be used, or null. `existing`: after Start, the keys already in the goal (started ones can't be
- * renamed away, and the size limit is the goal's, not a first outline's).
- */
 export function outlineProblem(outline: OutlineDraft, existing: readonly string[] | null = null): string | null {
   const ms = outline.milestones;
   if (ms.length === 0) return "Give the outline at least one milestone.";
@@ -52,13 +41,8 @@ export function outlineProblem(outline: OutlineDraft, existing: readonly string[
   return null;
 }
 
-/**
- * A loop in the order, as one "comes after" pair that closes it: [a, b] means a is listed as coming after b while b
- * already (directly or through others) comes after a. Null when there's none.
- */
 export function orderLoop(ms: readonly { key: string; after: readonly string[] }[]): [string, string] | null {
   const after = new Map(ms.map((m) => [m.key, m.after]));
-  // Does `from` come after `to`, directly or through others?
   const comesAfter = (from: string, to: string, seen = new Set<string>()): boolean => {
     for (const a of after.get(from) ?? []) {
       if (a === to) return true;
@@ -72,17 +56,6 @@ export function orderLoop(ms: readonly { key: string; after: readonly string[] }
   return null;
 }
 
-/** Kept milestones (not dropped) that can start: everything they come after is reached or dropped. */
-export function startable<M extends { key: string; after: readonly string[]; dropped?: boolean }>(ms: readonly M[], reached: ReadonlySet<string>): M[] {
-  const kept = new Set(ms.filter((m) => !m.dropped).map((m) => m.key));
-  return ms.filter((m) => !m.dropped && !reached.has(m.key) && m.after.every((a) => !kept.has(a) || reached.has(a)));
-}
-
-/**
- * The final task's skill criteria: one per reached milestone, in order; past MAX_CAPSTONE_CRITERIA, neighbours are
- * grouped (in order) so there are at most that many. Ids name their members, so a criterion met earlier stays met while
- * its members are the same.
- */
 export function capstoneCriteria(reached: readonly { key: string; canDo: string }[]): { id: string; criterion: string }[] {
   const n = reached.length;
   if (n === 0) return [];
@@ -90,7 +63,6 @@ export function capstoneCriteria(reached: readonly { key: string; canDo: string 
   const out: { id: string; criterion: string }[] = [];
   let i = 0;
   for (let g = 0; g < groups; g++) {
-    // Spread the remainder over the first groups.
     const size = Math.floor(n / groups) + (g < n % groups ? 1 : 0);
     const members = reached.slice(i, i + size);
     i += size;
@@ -99,5 +71,4 @@ export function capstoneCriteria(reached: readonly { key: string; canDo: string 
   return out;
 }
 
-/** The id of the final task's tradeoff criterion (named by the tutor on the first task; always tested again). */
 export const TRADEOFF_ID = "tradeoff";

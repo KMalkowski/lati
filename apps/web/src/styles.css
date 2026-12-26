@@ -1,63 +1,81 @@
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
 
+/* Finger-sized controls, on touch screens only. `tap-area` grows what can be tapped without moving the layout. */
+@utility tap {
+  @media (pointer: coarse) {
+    min-height: 44px;
+  }
+}
+@utility tap-area {
+  @media (pointer: coarse) {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -12px;
+    }
+  }
+}
+
 /* Light and dark follow macOS. Colors are tokens so components stay theme-free. */
 @theme {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
 
-  --color-canvas: #fbfbfa;
-  --color-surface: #ffffff;
-  --color-raised: #f4f4f2;
-  --color-sunken: #efefec;
-  --color-line: #e7e6e2;
-  --color-line-strong: #d6d5cf;
-  --color-ink: #1d1d1b;
-  --color-ink-2: #55544f;
-  --color-ink-3: #8a8983;
-  --color-accent: #3a5bd9;
-  --color-accent-ink: #ffffff;
-  --color-accent-soft: #e9edfc;
-  --color-known: #2f8f5b;
-  --color-known-soft: #e5f3eb;
-  --color-unknown: #8a8983;
-  --color-parked: #8f5d10;
-  --color-parked-soft: #faf0dc;
-  --color-warn: #b45309;
-  --color-warn-soft: #fdf3e5;
-  /* Deleting: red, kept apart from the amber of warnings. */
-  --color-danger: #c4382b;
-  --color-danger-solid: #c4382b;
+  --font-reading: "Iowan Old Style", Georgia, serif;
+  --color-canvas: #fbfcf9;
+  --color-surface: #fffffe;
+  --color-raised: #f3f4f1;
+  --color-sunken: #f3f4f1;
+  --color-line: #dcded9;
+  --color-line-strong: #bbc1b8;
+  --color-ink: #1b1d19;
+  --color-ink-2: #5c5f58;
+  --color-ink-3: #656961;
+  --color-accent: #216c51;
+  --color-accent-hover: #055b41;
+  --color-accent-ink: #fbfcf9;
+  --color-accent-soft: #e3f0e9;
+  --color-known: #216746;
+  --color-known-soft: #e2f2e7;
+  --color-unknown: #73786f;
+  --color-parked: #805711;
+  --color-parked-soft: #f8f0da;
+  --color-warn: #8b490e;
+  --color-warn-soft: #fff2dc;
+  --color-danger: #ae3029;
+  --color-danger-solid: #ae3029;
   --color-danger-ink: #ffffff;
-  --color-edge: #b9b7af;
-
+  --color-edge: #868e84;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --color-canvas: #161615;
-    --color-surface: #1c1c1b;
-    --color-raised: #232322;
-    --color-sunken: #121211;
-    --color-line: #2c2c2a;
-    --color-line-strong: #3a3a37;
-    --color-ink: #ecebe7;
-    --color-ink-2: #b1b0aa;
-    --color-ink-3: #7c7b75;
-    --color-accent: #7b93ff;
-    --color-accent-ink: #0f1430;
-    --color-accent-soft: #232a45;
-    --color-known: #5cc08a;
-    --color-known-soft: #1b2e23;
-    --color-unknown: #7c7b75;
-    --color-parked: #e0a84a;
-    --color-parked-soft: #33291a;
-    --color-warn: #f0a050;
-    --color-warn-soft: #33261a;
-    --color-danger: #f07167;
+    --color-canvas: #131412;
+    --color-surface: #1d1e1b;
+    --color-raised: #1d1e1b;
+    --color-sunken: #191a18;
+    --color-line: #323330;
+    --color-line-strong: #50534e;
+    --color-ink: #eef0eb;
+    --color-ink-2: #a7aba3;
+    --color-ink-3: #999e95;
+    --color-accent: #93cdb3;
+    --color-accent-hover: #acddc6;
+    --color-accent-ink: #131412;
+    --color-accent-soft: #20382f;
+    --color-known: #96d9ae;
+    --color-known-soft: #1e382b;
+    --color-unknown: #989e94;
+    --color-parked: #e8bc75;
+    --color-parked-soft: #392e19;
+    --color-warn: #f8ba77;
+    --color-warn-soft: #392c1b;
+    --color-danger: #ff938c;
     --color-danger-solid: #b8392f;
     --color-danger-ink: #ffffff;
-    --color-edge: #6b6a64;
+    --color-edge: #8d9389;
   }
 }
 
@@ -74,9 +92,6 @@
   --color-topic-x: #8a8983;
   --color-map-due: #e0861b;
   --map-edge-opacity: 0.6;
-  /* Burndown chart: your line and the still-to-crack band (validated against the surface). */
-  --chart-left: #3a5bd9;
-  --chart-parked: #b7791f;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -91,8 +106,6 @@
     --color-topic-x: #9d9c96;
     --color-map-due: #f0a050;
     --map-edge-opacity: 0.42;
-    --chart-left: #7b93ff;
-    --chart-parked: #c98d3a;
   }
 }
 
@@ -138,17 +151,33 @@ input {
   scrollbar-color: var(--color-line-strong) transparent;
 }
 
+textarea,
+input {
+  caret-color: var(--color-accent);
+}
+
+/* The browser's own clear button is bright blue in some browsers. */
+input[type="search"]::-webkit-search-cancel-button {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-left: 6px;
+  cursor: pointer;
+  background: var(--color-ink-2);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M18 6 6 18M6 6l12 12'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
 /* Keyboard focus ring for buttons, links and the like. Text fields match :focus-visible on every
    click, so they're left out: they show focus with their own border instead. */
 :focus-visible:not(input, textarea, select) {
-  outline: 2px solid color-mix(in srgb, var(--color-accent) 70%, transparent);
+  outline: 2px solid var(--color-accent);
   outline-offset: 2px;
 }
 
 /* ── Tutor prose ───────────────────────────────────────────── */
 .prose {
   line-height: 1.65;
-  font-size: 14.5px;
+  font-size: 15px;
   color: var(--color-ink);
   overflow-wrap: anywhere;
 }
@@ -286,6 +315,11 @@ input {
   animation: rise 220ms ease-out both;
 }
 
+/* Only a slow load says so: a quick one shouldn't flash. */
+.slow-load {
+  animation: rise 220ms ease-out 400ms both;
+}
+
 @keyframes shimmer {
   from {
     background-position: -200% 0;
@@ -301,32 +335,6 @@ input {
   background-clip: text;
   color: transparent;
   animation: shimmer 2.2s linear infinite;
-}
-
-/* React Flow theming */
-.react-flow {
-  --xy-background-color: transparent;
-  --xy-edge-stroke: var(--color-edge);
-  --xy-edge-stroke-width: 1.25;
-  --xy-controls-button-background-color: var(--color-surface);
-  --xy-controls-button-background-color-hover: var(--color-raised);
-  --xy-controls-button-color: var(--color-ink-2);
-  --xy-controls-button-border-color: var(--color-line);
-  --xy-minimap-background-color: var(--color-surface);
-  --xy-minimap-mask-background-color: color-mix(in srgb, var(--color-canvas) 70%, transparent);
-  --xy-minimap-node-background-color: var(--color-line-strong);
-  --xy-attribution-background-color: transparent;
-}
-.react-flow__controls {
-  border-radius: 10px;
-  overflow: hidden;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.06);
-  border: 1px solid var(--color-line);
-}
-.react-flow__minimap {
-  border-radius: 10px;
-  overflow: hidden;
-  border: 1px solid var(--color-line);
 }
 
 /* Knowledge map */
@@ -361,10 +369,341 @@ input {
   .typing-dot { animation: none; opacity: 0.8; }
 }
 
-/* Safari zooms the page in when a text field smaller than 16px gets focus. */
-@media (pointer: coarse) {
-  input,
-  textarea {
-    font-size: 16px !important;
+/* Pine reading layout. The macOS window controls remain in the drag strip. */
+.app-shell:has([data-reading]) > aside {
+  display: none;
+}
+#root main:has([data-reading]) {
+  border-left: none;
+}
+.reading-title {
+  font: 400 36px/1.14 var(--font-reading);
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+[data-lesson-part] {
+  scroll-margin-top: 32px;
+}
+[data-current-lesson] { margin-top: 56px; }
+[data-current-lesson]:focus-visible { outline: none; }
+[data-lesson-part] > .prose {
+  font-size: 16px;
+  line-height: 1.72;
+  text-wrap: pretty;
+}
+[data-lesson-part] > .prose > * + * {
+  margin-top: 1em;
+}
+[data-lesson-part] > .prose :is(h1,h2) {
+  font-family: var(--font-reading);
+  font-size: 1.55em;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+}
+[data-lesson-part] .prose > :first-child { margin-top: 0; }
+[data-lesson-part] .prose li + li { margin-top: .55em; }
+[data-lesson-part] .prose strong { font-weight: 600; }
+[data-card-id][role="group"] {
+  margin-top: 8px;
+  border-radius: 16px;
+}
+[data-card-id][role="group"] > :last-child > .prose {
+  font-size: 16px;
+}
+button.bg-accent:enabled:hover, a.bg-accent:hover {
+  background: var(--color-accent-hover);
+  opacity: 1;
+}
+textarea:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rise, .shimmer, .caret::after { animation: none; }
+  .shimmer { background: none; color: var(--color-ink-2); }
+  * { transition-duration: 0s !important; scroll-behavior: auto !important; }
+}
+
+/* Learning plan. Only the diagram scales. The rail, title and controls keep their places. */
+.plan-shell { container-type: inline-size; }
+.plan-rail {
+  width: clamp(248px, 23cqw, 310px);
+  flex-shrink: 0;
+  overflow-y: auto;
+  padding: 18px 12px;
+  background: var(--color-raised);
+  border-right: 1px solid var(--color-line);
+}
+.plan-step {
+  display: flex;
+  gap: 12px;
+  padding: 13px 10px;
+  margin-bottom: 4px;
+  width: 100%;
+  border-radius: 10px;
+  align-items: flex-start;
+  font-size: 15px;
+  font-weight: 500;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+@media (hover: hover) { .plan-step:hover { background: var(--color-canvas); } }
+.plan-step[aria-current] {
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+.plan-number {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--stage) 14%, var(--color-canvas));
+  border-bottom: 3px solid var(--stage);
+  font-size: 13px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.plan-heading, .plan-toolbar, .plan-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  padding-inline: clamp(20px, 2.5cqw, 44px);
+  gap: 12px;
+}
+.plan-heading { height: 111px; }
+.plan-heading > div { height: 86px; padding-top: 9px; }
+.plan-heading h2 { overflow-wrap: anywhere; }
+.plan-find, .plan-modes button, .plan-zoom button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  gap: 7px;
+  padding: 0 12px;
+  font-size: 14px;
+  font-weight: 500;
+  height: 36px;
+  border-radius: 7px;
+}
+.plan-find {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  flex-shrink: 0;
+}
+@media (hover: hover) { .plan-find:hover { box-shadow: inset 0 0 0 1px var(--color-accent); } }
+.plan-toolbar {
+  height: 60px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--color-line);
+}
+.plan-modes, .plan-zoom {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--color-raised);
+  color: var(--color-ink-2);
+}
+.plan-zoom {
+  background: var(--color-surface);
+  color: var(--color-ink);
+  border: 1px solid var(--color-line-strong);
+}
+.plan-zoom button { padding: 0 10px; }
+.plan-zoom button:last-child { border-left: 1px solid var(--color-line); border-radius: 0 6px 6px 0; }
+@media (hover: hover) {
+  .plan-modes button:hover:enabled, .plan-zoom button:hover:enabled { color: var(--color-accent); background: var(--color-accent-soft); }
+}
+.plan-modes [aria-pressed=true] {
+  background: var(--color-surface);
+  color: var(--color-ink);
+  box-shadow: 0 1px 3px #0001, 0 0 0 1px var(--color-line);
+}
+.plan-ready span { color: var(--color-accent); }
+.plan-zoom button:disabled, .plan-modes button:disabled { opacity: .6; }
+.plan-viewport {
+  cursor: grab;
+  background-image: radial-gradient(color-mix(in srgb, var(--color-ink) 8%, transparent) .8px, transparent .9px);
+  background-size: 22px 22px;
+}
+.plan-viewport:active { cursor: grabbing; }
+.plan-viewport:focus-visible { outline-offset: -3px; }
+.plan-node {
+  position: absolute;
+  translate: -50% -50%;
+  width: 224px;
+  padding: 16px 18px;
+  border-radius: 13px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-line-strong);
+  font-size: 16px;
+  line-height: 1.32;
+  font-weight: 500;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.plan-node:hover, .plan-selected { border-color: var(--color-accent); box-shadow: 0 0 0 3px var(--color-accent-soft); }
+.plan-center {
+  width: 342px;
+  padding: 22px 26px;
+  font-size: 19px;
+  letter-spacing: -.02em;
+  font-weight: 550;
+  border: 1.5px solid var(--color-accent);
+}
+/* Two ideas side by side always fit the width of a phone. */
+.plan-compact .plan-node { width: min(174px, calc(50cqw - 21px)); padding: 14px 10px; }
+.plan-compact .plan-center { width: min(290px, calc(100cqw - 32px)); padding: 18px; }
+.plan-now { background: var(--color-accent-soft); border-color: var(--color-accent); }
+.plan-now > span { color: var(--color-accent); }
+.plan-anchor { outline: 2px solid var(--color-accent); outline-offset: 4px; }
+.plan-footer { height: 66px; border-top: 1px solid var(--color-line); font-size: 13px; color: var(--color-ink-2); }
+@container (max-width: 1030px) {
+  .plan-rail { width: 222px; padding-inline: 8px; }
+  .plan-heading, .plan-toolbar, .plan-footer { padding-inline: 16px; }
+  .plan-modes button, .plan-zoom button { padding-inline: 8px; font-size: 13px; }
+  .plan-modes svg { display: none; }
+}
+@container (max-width: 780px) {
+  .plan-rail { width: 193px; }
+  .plan-step { font-size: 14px; padding: 10px 6px; gap: 7px; }
+  .plan-number { width: 24px; height: 25px; }
+  .plan-toolbar { height: 102px; flex-direction: column; align-items: start; gap: 6px; padding-bottom: 8px; }
+  .plan-heading { height: 125px; align-items: start; padding-top: 10px; }
+  .plan-heading h2 { font-size: 22px; -webkit-line-clamp: 3; }
+  .plan-heading p { flex-wrap: wrap; gap: 4px; }
+  .plan-find { padding: 0 8px; font-size: 13px; }
+}
+
+/* What the learner can do with an idea stays in reach while its details scroll. */
+[data-plan-details] > :last-child { padding-bottom: max(18px, env(safe-area-inset-bottom)); }
+[data-plan-details] > :last-child:has(.plan-actions) { padding-bottom: 0; }
+.plan-actions {
+  position: sticky;
+  bottom: 0;
+  margin-inline: -18px;
+  padding: 10px 18px max(12px, env(safe-area-inset-bottom));
+  background: var(--color-surface);
+  border-top: 1px solid var(--color-line);
+}
+
+/* A little of the Plan, in place below the answer that changed it. */
+.idea-progress { container-type: inline-size; overflow-wrap: anywhere; }
+.idea-map {
+  position: relative;
+  overflow: hidden;
+  padding: 14px 16px;
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  background: radial-gradient(color-mix(in srgb, var(--color-ink) 9%, transparent) .8px, transparent .9px) 0 0 / 16px 16px var(--color-canvas);
+}
+.idea-path {
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  max-width: 550px;
+  margin: 24px auto 12px;
+}
+.idea-node {
+  flex: 1;
+  min-width: 0;
+  max-width: 320px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  font-size: 16px;
+  line-height: 1.35;
+  font-weight: 550;
+  text-wrap: balance;
+}
+.idea-node > div { margin-bottom: 5px; font-weight: 500; }
+.idea-earned {
+  border-color: color-mix(in srgb, var(--color-known) 45%, transparent);
+  background: var(--color-known-soft);
+}
+.idea-connection {
+  position: relative;
+  align-self: center;
+  width: 12%;
+  height: 2px;
+  background: var(--color-known);
+  transform-origin: left;
+}
+.idea-connection::after {
+  content: "";
+  position: absolute;
+  right: 1px;
+  top: -3px;
+  width: 8px;
+  height: 8px;
+  border-top: 2px solid var(--color-known);
+  border-right: 2px solid var(--color-known);
+  transform: rotate(45deg);
+}
+@container (max-width: 480px) {
+  .idea-path { flex-direction: column; margin: 16px auto 0; }
+  .idea-node { padding: 10px 12px; max-width: none; }
+  .idea-connection { width: 2px; height: 24px; transform-origin: top; }
+  .idea-connection::after { top: auto; bottom: 1px; right: -3px; transform: rotate(135deg); }
+}
+.celebration-burst { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .idea-map { animation: rise 280ms ease-out, idea-fold 360ms ease-in calc(var(--idea-duration) - 360ms) forwards; }
+  .idea-earned { animation: idea-pop 540ms 120ms both; }
+  .idea-check { animation: idea-pop 500ms 180ms both; }
+  .idea-connection { animation: idea-trace 580ms ease-out 650ms both; }
+  .idea-unlocked { animation: rise 380ms ease-out 1100ms both; }
+  .milestone-earned [data-earned] { animation: idea-pop 460ms ease-out 180ms both; }
+  .milestone-earned [data-unlocked] { animation: idea-pop 460ms ease-out 740ms both; }
+  .celebration-burst {
+    --spread: 64px;
+    --lift: 46px;
+    --fall: 36px;
+    display: block;
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    pointer-events: none;
+    z-index: 1;
   }
+  .burst-milestone, .burst-goal { top: 30%; --spread: 250px; --lift: 90px; --fall: 100px; }
+  .burst-goal { --spread: 360px; --lift: 155px; --fall: 180px; }
+  .celebration-burst i {
+    position: absolute;
+    width: 4px;
+    height: 8px;
+    border-radius: 1px;
+    animation: idea-confetti 920ms both;
+  }
+  .burst-milestone i { animation-duration: 1250ms; }
+  .burst-goal i { animation-duration: 1650ms; }
+}
+@keyframes idea-confetti {
+  0% { opacity: 0; transform: scale(.3); animation-timing-function: ease-out; }
+  12% { opacity: 1; }
+  45% {
+    opacity: .95;
+    transform: translate(calc(var(--x) * var(--spread)), calc((var(--y) - .55) * var(--lift))) rotate(var(--spin));
+    animation-timing-function: ease-in;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(var(--x) * var(--spread) * 1.25), calc(var(--y) * var(--lift) + var(--fall))) rotate(calc(var(--spin) * 2));
+  }
+}
+@keyframes idea-pop {
+  0% { opacity: .4; transform: scale(.91); }
+  65% { opacity: 1; transform: scale(1.035); }
+  100% { transform: scale(1); }
+}
+@keyframes idea-trace { from { scale: 0; } to { scale: 1; } }
+@keyframes idea-fold {
+  from { max-height: 350px; }
+  to { max-height: 32px; opacity: 0; }
 }

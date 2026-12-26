@@ -7,18 +7,20 @@ import { Markdown } from "../lib/markdown.tsx";
 import { carryMark, feltOnSubmit, KNOW_DESCRIPTION, KNOW_WAITING, MARK_DESCRIPTION, MARK_FOOTNOTE, MARK_LABEL, type PaceModel, paceModel, takeCarriedMark } from "../lib/pace.ts";
 import { rpc } from "../lib/rpc.ts";
 import { materialSummary } from "../lib/material.ts";
+import { isTouch, usePhone, useTouch } from "../lib/useNarrow.ts";
 import { unescapeNewlines } from "../lib/unescape.ts";
 import { AskDialog } from "./AskDialog.tsx";
+import { BackgroundDialog, canAdaptLesson } from "./BackgroundDialog.tsx";
 import { HelpPopover } from "./HelpPopover.tsx";
 import { anchorBelow, Menu, type MenuAnchor, type MenuItem } from "./Menu.tsx";
-import { toast } from "./Toaster.tsx";
+import { toast } from "../lib/toast.ts";
 import { useCardEvents } from "./useCardEvents.ts";
 
 const KIND: Record<Card["kind"], { label: string; icon: typeof Lightbulb; tone: string }> = {
   measure: { label: "Where you are", icon: CircleHelp, tone: "text-accent" },
   probe: { label: "In your own words", icon: PenLine, tone: "text-accent" },
   predict: { label: "Predict", icon: Lightbulb, tone: "text-parked" },
-  check: { label: "Check", icon: Check, tone: "text-accent" },
+  check: { label: "Your turn", icon: PenLine, tone: "text-accent" },
   problem: { label: "Problem", icon: Puzzle, tone: "text-accent" },
 };
 
@@ -29,16 +31,16 @@ const isGuess = (a: CardAnswer | null) => !!a && !a.dontKnow && guessed(a.confid
  * Unsent answers per card, so switching chats (or a refresh of the list) doesn't lose what was typed or picked. `felt`
  * is the Pace mark ("Too easy" / "Too hard"), sent with the answer.
  */
-const drafts = new Map<string, { choice: string | null; text: string; confidence: Confidence | null; revealed: boolean; felt: Felt | null }>();
+const drafts = new Map<string, { picks: string[]; text: string; confidence: Confidence | null; revealed: boolean; felt: Felt | null }>();
 
 /**
- * A card's choices start out of focus, in their place, so the thinking box comes first. They sharpen after a moment in
- * view, or at once on hover, a tap, a key or the first words. Never with reduced motion.
+ * Prototype: a card's choices start out of focus, in their place, so the thinking box comes first. They sharpen after a
+ * moment in view, or at once on hover, a tap, a key or the first words. Never with reduced motion.
  */
 const CHOICES_AFTER_THINKING = true;
 const CHOICES_SHARPEN_MS = 2500;
 const SHARPEN = "600ms cubic-bezier(0.16, 1, 0.3, 1)";
-const media = (query: string) => typeof matchMedia === "function" && matchMedia(query).matches;
+const reducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** "I know this already" picked from the keyboard on this card: its inline Undo takes focus once it's drawn. */
 let focusUndoFor: string | null = null;
@@ -64,18 +66,23 @@ export function CardView(props: {
   onBackToLesson?: () => void;
 }) {
   const { card, chatId } = props;
-  const meta = KIND[card.kind];
+  const meta = card.diagnostic ? { ...KIND.predict, label: "Background · ungraded" } : KIND[card.kind];
+  // Shortcuts need a keyboard: none on a phone or touch screen.
+  const touch = useTouch();
+  const phone = usePhone();
+  const [background, setBackground] = useState<string | null>(null);
+  const adapts = canAdaptLesson(card);
   const Icon = meta.icon;
   const isProblem = card.kind === "problem";
   const open = props.active && (card.answer === null || (isProblem && card.verdict === null));
   const locked = props.locked ?? false;
-  const [asking, setAsking] = useState(false);
+  const [asking, setAsking] = useState<string | null>(null);
   // An open card is one focus scope: clicking anywhere on it (header, question, form) brings its keys back.
   const scopeRef = useRef<HTMLDivElement>(null);
   const events = useCardEvents({ chatId, card, open, locked, scopeRef });
 
   // The Pace control: on the open card only, where it has something to offer.
-  const pace = open && chatId ? paceModel(card, props.oldGoal ?? false) : null;
+  const pace = open && chatId && !card.diagnostic ? paceModel(card) : null;
   const [felt, setFelt] = useState<Felt | null>(() => drafts.get(card.id)?.felt ?? null);
   const [submitting, setSubmitting] = useState(false);
   const [knowing, setKnowing] = useState(false);
@@ -107,12 +114,12 @@ export function CardView(props: {
 
   return (
     <div>
-      {open && events.cue && (
-        <p className="mb-1.5 px-1 text-[12.5px] text-ink-3">
-          Picking up where you left off
+      {open && (events.cue || props.onBackToLesson) && (
+        <p className="mt-7 mb-1.5 px-1 text-[12.5px] text-ink-3">
+          {events.cue && "Picking up where you left off"}
           {props.onBackToLesson && (
             <>
-              {" · "}
+              {events.cue && " · "}
               <button type="button" onClick={props.onBackToLesson} className="text-ink-2 underline-offset-2 transition hover:text-ink hover:underline">
                 Back to the lesson <ArrowUp size={12} className="inline align-[-1px]" />
               </button>
@@ -128,28 +135,41 @@ export function CardView(props: {
         aria-label={open ? meta.label : undefined}
         className="rise my-1 scroll-mb-4 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.03)] outline-none"
       >
-        <div className="flex items-center gap-2 border-b border-line/70 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2 border-b border-line/70 px-5 py-3 max-md:px-4 max-md:py-1 max-md:pr-2">
           <Icon size={14} className={meta.tone} />
-          <span className="text-[12px] font-medium tracking-wide text-ink-2 uppercase">{meta.label}</span>
+          <span className="text-[13px] font-medium text-ink">{meta.label}</span>
           {open && props.progress && <span className="text-[12px] text-ink-2 tabular-nums">· {props.progress}</span>}
           <div className="ml-auto flex items-center gap-1">
-            {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && !card.gradedByCriteria && isGuess(card.answer)} unconfirmed={card.unconfirmed === true} />}
+            {card.verdict && <VerdictBadge verdict={card.verdict} guess={card.kind !== "predict" && !card.gradedByCriteria && isGuess(card.answer)} />}
             {props.chatId && (
               <button
                 type="button"
-                onClick={() => setAsking(true)}
+                onClick={() => setAsking("")}
                 title="Something unclear? Ask a quick question about this card"
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-ink-2 transition hover:bg-raised hover:text-ink"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-ink-2 transition hover:bg-raised hover:text-ink tap max-md:px-2.5 max-md:text-[13px]"
               >
                 <MessageCircleQuestion size={13} /> Ask
               </button>
             )}
             {pace && <PaceControl model={pace} felt={felt} onFelt={setFelt} waiting={locked || submitting || knowing} onKnow={(keyboard) => void know(keyboard)} />}
-            {open && <KeysHelp card={card} />}
+            {open && !touch && !phone && <KeysHelp card={card} />}
           </div>
         </div>
-        {asking && props.chatId && <AskDialog chatId={props.chatId} card={card} open={open} onClose={() => setAsking(false)} />}
-        <div className="px-4 pt-3 pb-4">
+        {asking !== null && chatId && <AskDialog chatId={chatId} card={card} open={open} suggestion={asking} onClose={() => setAsking(null)}
+          onBackground={open && adapts && !locked ? (text) => { setAsking(null); setBackground(text.slice(0, 1000)); } : undefined} />}
+        {background !== null && open && chatId && (
+          <BackgroundDialog chatId={chatId} card={card} initial={background} onClose={() => setBackground(null)} />
+        )}
+        <div className="px-5 pt-4 pb-5 max-md:px-4">
+          {card.background && (
+            <div className="mb-3 rounded-lg bg-accent-soft px-3 py-2 text-[12.5px] leading-relaxed text-ink-2">
+              <p className="font-medium text-accent">Background · {card.background.path[0]}</p>
+              {card.background.reason && <p>{card.background.reason}</p>}
+              <p>Then back to {card.background.path.slice(1).join(" → ")}</p>
+            </div>
+          )}
+          {card.diagnostic && <p className="mb-2 text-[13px] text-ink-2">Let’s check one step first · {card.diagnostic}</p>}
+          {card.pausedForBackground && <p className="mb-2 text-[12.5px] text-ink-3">Paused for background · No grade</p>}
           {card.framing && <p className="mb-2 border-l-2 border-line pl-2.5 text-[12.5px] leading-snug text-ink-2">{card.framing}</p>}
           {card.material && <MaterialBox text={card.material} open={open} />}
           <Markdown text={unescapeNewlines(card.question)} />
@@ -165,6 +185,22 @@ export function CardView(props: {
                     <span className="selectable whitespace-pre-wrap">{card.answer.reveal ? "Asked for the solution" : card.answer.dontKnow ? "Asked for a hint" : card.answer.text}</span>
                   )}
                 </div>
+              )}
+              {chatId && (
+                <details className="group mt-2 text-[12.5px] text-ink-2">
+                  <summary className="tap inline-flex cursor-pointer list-none items-center gap-1 rounded-md py-1 hover:text-accent max-md:text-[13.5px] [&::-webkit-details-marker]:hidden">
+                    Need help? <ChevronRight className="group-open:rotate-90" size={13} />
+                  </summary>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                  <button type="button" disabled={locked || submitting || knowing} onClick={() => setBackground("")}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-accent/30 bg-accent-soft px-2.5 py-1 tap text-[12px] font-medium max-md:text-[13px] text-accent hover:border-accent disabled:opacity-50">
+                    <Puzzle size={13} /> I’m missing some background
+                  </button>
+                    {(card.kind === "measure" || card.kind === "probe" || (card.kind === "check" && card.isTarget) ? ["Rephrase the question", "What’s given?"] : ["Rephrase", "Another example", "Why does this matter?"]).map((label) => (
+                    <button key={label} type="button" className="rounded-full border border-line px-2.5 py-1 tap text-[12px] text-ink-2 max-md:text-[13px] hover:border-accent hover:text-accent" onClick={() => setAsking(label)}>{label}</button>
+                    ))}
+                    </div>
+                </details>
               )}
               <AnswerForm
                 card={card}
@@ -237,7 +273,7 @@ function PaceControl(props: { model: PaceModel; felt: Felt | null; onFelt: (f: F
         aria-haspopup="menu"
         aria-expanded={anchor !== null}
         className={cx(
-          "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] transition",
+          "tap inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] transition max-md:px-2.5 max-md:text-[13px]",
           mark ? "bg-accent-soft/70 text-accent hover:bg-accent-soft" : "text-ink-2 hover:bg-raised hover:text-ink",
           anchor && !mark && "bg-raised text-ink",
         )}
@@ -251,20 +287,13 @@ function PaceControl(props: { model: PaceModel; felt: Felt | null; onFelt: (f: F
   );
 }
 
-function VerdictBadge({ verdict, guess, unconfirmed }: { verdict: NonNullable<Card["verdict"]>; guess: boolean; unconfirmed: boolean }) {
+function VerdictBadge({ verdict, guess }: { verdict: NonNullable<Card["verdict"]>; guess: boolean }) {
   const map = {
     correct: { label: "Got it", cls: "bg-known-soft text-known", icon: Check },
     partial: { label: "Partly", cls: "bg-parked-soft text-parked", icon: CircleHelp },
     wrong: { label: "Not yet", cls: "bg-sunken text-ink-2", icon: X },
   } as const;
-  // Right, but given as a guess: say so, since the idea isn't marked known (Teach checks it again, Practice resets).
-  // Right, but held back on a big idea (cards from before clicks only placed ideas).
-  const v =
-    verdict === "correct" && guess
-      ? { label: "Right, but a guess", cls: "bg-parked-soft text-parked", icon: CircleHelp }
-      : verdict === "correct" && unconfirmed
-        ? { label: "Right · not counted yet", cls: "bg-parked-soft text-parked", icon: CircleHelp }
-        : map[verdict];
+  const v = verdict === "correct" && guess ? { label: "Right, but a guess", cls: "bg-parked-soft text-parked", icon: CircleHelp } : map[verdict];
   return (
     <span className={cx("inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium", v.cls)}>
       <v.icon size={11} strokeWidth={2.6} />
@@ -277,6 +306,10 @@ function AnsweredView({ card, chatId }: { card: Card; chatId?: string }) {
   const a = card.answer!;
   // Asked for the solution: show it, no second click.
   const [showKey, setShowKey] = useState(Boolean(a.reveal));
+  if (a.moveOn) return <div className="mt-3 text-[13px] text-ink-2">
+    {a.text && <p className="mb-1 whitespace-pre-wrap">{a.text}</p>}
+    {card.isTarget ? "Paused" : "Set aside"} · No grade
+  </div>;
   if (a.knownAlready) return <KnownView card={card} chatId={chatId} />;
   return (
     <div className="mt-3 space-y-2">
@@ -379,7 +412,7 @@ function ThoughtAloud({ text }: { text: string }) {
       <div className="text-[11.5px] text-ink-3">Thought aloud</div>
       <div className={cx("selectable mt-0.5 whitespace-pre-wrap text-ink-2", long && !all && "line-clamp-3")}>{text}</div>
       {long && (
-        <button type="button" onClick={() => setAll((v) => !v)} className="mt-0.5 text-[12px] text-ink-2 underline underline-offset-2 transition hover:text-ink">
+        <button type="button" onClick={() => setAll((v) => !v)} className="mt-0.5 text-[12px] text-ink-2 underline underline-offset-2 transition hover:text-ink max-md:min-h-9">
           {all ? "Show less" : "Show all"}
         </button>
       )}
@@ -429,11 +462,11 @@ function AnswerForm(props: {
 }) {
   const { card, onAnswer, locked, scopeRef, felt, onInput } = props;
   const saved = drafts.get(card.id);
-  const [choice, setChoiceRaw] = useState<string | null>(saved?.choice ?? null);
+  const [picks, setPicks] = useState<string[]>(saved?.picks ?? []);
   const [text, setText] = useState(saved?.text ?? "");
   const [confidence, setConfidenceRaw] = useState<Confidence | null>(saved?.confidence ?? null);
   // A card attempted before (a practice problem) has shown its choices already.
-  const [startsRevealed] = useState(() => !CHOICES_AFTER_THINKING || !card.choices || card.answer !== null || media("(prefers-reduced-motion: reduce)"));
+  const [startsRevealed] = useState(() => !CHOICES_AFTER_THINKING || !card.choices || card.answer !== null || reducedMotion());
   const [revealed, setRevealed] = useState(saved?.revealed ?? false);
   const hidden = !startsRevealed && !revealed;
   const sharpen = () => setRevealed(true);
@@ -456,16 +489,16 @@ function AnswerForm(props: {
   // A pick by the learner (not a reset) counts as input.
   const setChoice = (c: string) => {
     onInput();
-    setChoiceRaw(c);
+    setPicks((prev) => !card.multiple ? [c] : prev.includes(c) ? prev.filter((p) => p !== c) : [...prev, c]);
   };
   const setConfidence = (c: Confidence) => {
     onInput();
     setConfidenceRaw(c);
   };
   useEffect(() => {
-    if (choice === null && !text && confidence === null && (startsRevealed || !revealed) && felt === null) drafts.delete(card.id);
-    else drafts.set(card.id, { choice, text, confidence, revealed, felt });
-  }, [card.id, choice, text, confidence, revealed, startsRevealed, felt]);
+    if (!picks.length && !text && confidence === null && (startsRevealed || !revealed) && felt === null) drafts.delete(card.id);
+    else drafts.set(card.id, { picks, text, confidence, revealed, felt });
+  }, [card.id, picks, text, confidence, revealed, startsRevealed, felt]);
   const [busy, setBusy] = useState(false);
   const onBusy = props.onBusy;
   useEffect(() => onBusy(busy), [busy, onBusy]);
@@ -476,7 +509,7 @@ function AnswerForm(props: {
   const isProblem = card.kind === "problem";
   // Confidence matters for every graded answer: a right guess shouldn't count as recall.
   const needsConfidence = !isPredict;
-  const hasAnswer = card.choices ? choice !== null : text.trim().length > 0;
+  const hasAnswer = card.choices ? picks.length > 0 : text.trim().length > 0;
   const canSubmit = !busy && !locked && hasAnswer && (!needsConfidence || confidence !== null);
   // Answered but not said how sure: Answer stays clickable, and a click says what's missing.
   const missingConfidence = !busy && !locked && hasAnswer && needsConfidence && confidence === null;
@@ -496,7 +529,8 @@ function AnswerForm(props: {
       const sentFelt = feltOnSubmit(card.kind, how, felt);
       await onAnswer({
         text: card.choices ? "" : work ? said : "",
-        choice: work ? choice : null,
+        choice: work && !card.multiple ? picks[0] ?? null : null,
+        ...(card.multiple && work && { selections: picks }),
         confidence: plain ? confidence : null,
         reasoning: card.choices ? (reveal ? "" : said) : how === "skip" ? said : "",
         dontKnow,
@@ -510,7 +544,7 @@ function AnswerForm(props: {
       // After a hint, the work so far (text, pick) stays to carry on with.
       if (how !== "hint") {
         setText("");
-        setChoiceRaw(null);
+        setPicks([]);
         props.onFelt(null);
       }
       setConfidenceRaw(null);
@@ -535,8 +569,8 @@ function AnswerForm(props: {
     if (el?.closest("[data-pace-menu]")) return;
     const typingElsewhere = el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value.trim().length > 0 : false;
     if (typingElsewhere) return;
-    // On a touch screen, focusing the box would pop the keyboard over the question: the card takes focus instead.
-    (media("(pointer: coarse)") ? scopeRef.current : textRef.current)?.focus({ preventScroll: true });
+    // On a touch screen, focusing the answer box would pop the keyboard over the lesson: the card takes focus instead.
+    (isTouch() ? scopeRef.current : textRef.current)?.focus({ preventScroll: true });
   }, [locked, scopeRef]);
 
   // Keys while focus is in this card: A–D pick a choice and 1–5 say how sure (not while typing), ⌘↵ answers.
@@ -612,46 +646,49 @@ function AnswerForm(props: {
             // Starting over clears the "pick how sure" nudge until they try to answer again.
             else setTried(false);
           }}
-          rows={card.choices ? 2 : isProblem ? 4 : 3}
+          rows={card.choices || card.shortAnswer ? 2 : isProblem ? 4 : 3}
           placeholder={
             card.choices
               ? "What’s going through your head? Say it or type it."
-              : isPredict
-                ? "Your guess, and what makes you think so."
-                : isProblem
-                  ? "Work it through here. Say when it's your final answer."
-                  : "Your answer, and how you got there. Thinking out loud is fine."
+              : card.shortAnswer
+                ? "Your answer in a phrase, and anything you thought on the way."
+                : isPredict
+                  ? "Your guess, and what makes you think so."
+                  : isProblem
+                    ? "Work it through here. Say when it’s your final answer."
+                    : "Your answer, and everything you thought on the way to it."
           }
           // Grows with what's said, where the browser can size a field to its content.
           className={cx(
             "block max-h-72 w-full resize-none rounded-lg border border-line-strong bg-canvas px-3 py-2.5 text-[15px] leading-relaxed [field-sizing:content] placeholder:text-ink-3 max-md:text-[16px]",
-            card.choices ? "min-h-[4.5rem]" : isProblem ? "min-h-[7.5rem]" : "min-h-24",
+            card.choices || card.shortAnswer ? "min-h-[4.5rem]" : isProblem ? "min-h-[7.5rem]" : "min-h-24",
           )}
         />
       </div>
       {card.choices && (
         <div ref={choicesRef} onPointerEnter={sharpen} onPointerDown={sharpen}>
-          <div inert={hidden} className="grid gap-1.5" role="radiogroup" aria-label="Choices">
+          <div inert={hidden} className="grid gap-1.5" role={card.multiple ? "group" : "radiogroup"} aria-label={card.multiple ? "Select all that apply" : "Choices"}>
+            {card.multiple && <span className="text-[12.5px] font-medium text-ink-2">Select all that apply</span>}
             {card.choices.map((c, i) => (
               <button
                 key={i}
                 type="button"
-                role="radio"
-                aria-checked={choice === c}
+                role={card.multiple ? "checkbox" : "radio"}
+                aria-checked={picks.includes(c)}
                 onClick={() => setChoice(c)}
                 // Coming into focus one after another; hover and pick colors stay quick.
                 style={{ transition: `filter ${SHARPEN} ${i * 70}ms, opacity ${SHARPEN} ${i * 70}ms, background-color 150ms, border-color 150ms` }}
                 className={cx(
-                  "flex items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-[13.5px]",
-                  choice === c ? "border-accent bg-accent-soft text-ink" : "border-line hover:border-line-strong hover:bg-raised",
+                  "flex items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-[13.5px] max-md:py-3",
+                  picks.includes(c) ? "border-accent bg-accent-soft text-ink" : "border-line hover:border-line-strong hover:bg-raised",
                   hidden && "opacity-70 blur-[5px]",
                 )}
               >
-                <span className={cx("mt-px grid size-5 shrink-0 place-items-center rounded-full border text-[11px] font-semibold", choice === c ? "border-accent bg-accent text-accent-ink" : "border-line-strong text-ink-3")}>
-                  {String.fromCharCode(65 + i)}
+                <span className={cx("mt-px grid size-5 shrink-0 place-items-center border text-[11px] font-semibold", card.multiple ? "rounded" : "rounded-full", picks.includes(c) ? "border-accent bg-accent text-accent-ink" : "border-line-strong text-ink-3")}>
+                  {card.multiple && picks.includes(c) ? <Check size={14} /> : String.fromCharCode(65 + i)}
                 </span>
                 <span className="min-w-0">
-                  <Markdown text={unescapeNewlines(c)} className="!text-[13.5px] !leading-snug" />
+                  <Markdown text={unescapeNewlines(c)} className="!text-[13.5px] !leading-snug max-md:!text-[15px]" />
                 </span>
               </button>
             ))}
@@ -660,7 +697,7 @@ function AnswerForm(props: {
       )}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         {needsConfidence && <ConfidenceScale value={confidence} onChange={setConfidence} nudge={tried && missingConfidence} guessZone={!card.gradedByCriteria} />}
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-2 max-md:w-full max-md:flex-wrap max-md:justify-end">
           {isProblem ? (
             <>
               <QuietButton disabled={busy || locked} locked={locked} onClick={() => void submit("hint")} title="The smallest nudge that gets you moving; your work so far goes with it">
@@ -671,9 +708,27 @@ function AnswerForm(props: {
               </QuietButton>
             </>
           ) : (
-            <QuietButton disabled={busy || locked} locked={locked} onClick={() => void submit("skip")} title={isPredict ? "Skip the guess and go straight to the explanation" : undefined}>
-              {isPredict ? "Just explain it" : "I don't know"}
-            </QuietButton>
+            <>
+              {(card.kind === "check" || card.kind === "probe") && (
+                <QuietButton disabled={busy || locked} locked={locked}
+                  title={card.isTarget ? "Return to the plan without a grade" : "Set this idea aside without a grade"}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      await onAnswer({ moveOn: true, text: "", reasoning: "", choice: null, confidence: null, dontKnow: false });
+                      drafts.delete(card.id);
+                      props.onSubmitted();
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}>
+                  {card.isTarget ? "Pause task" : "Move on"}
+                </QuietButton>
+              )}
+              <QuietButton disabled={busy || locked} locked={locked} onClick={() => void submit("skip")} title={isPredict ? "Skip the guess and go straight to the explanation" : undefined}>
+                {isPredict ? "Just explain it" : "I don't know"}
+              </QuietButton>
+            </>
           )}
           <button
             type="button"
@@ -681,7 +736,7 @@ function AnswerForm(props: {
             title={locked ? "Wait for the tutor to finish" : missingConfidence ? "Say how sure you are first" : "⌘↵"}
             onClick={() => (canSubmit ? void submit("answer") : setTried(true))}
             className={cx(
-              "rounded-lg px-3.5 py-1.5 text-[13px] font-medium transition",
+              "tap rounded-lg px-3.5 py-1.5 text-[13px] font-medium transition max-md:min-h-12 max-md:w-full max-md:text-[15px]",
               canSubmit
                 ? "bg-accent text-accent-ink hover:opacity-90"
                 : // Only "how sure" is missing: still a button (a click says what's missing), just not the go-ahead yet.
@@ -690,7 +745,7 @@ function AnswerForm(props: {
                   : "bg-sunken text-ink-3",
             )}
           >
-            {isPredict ? "Commit guess" : isProblem ? "Submit" : "Answer"}
+            {card.diagnostic ? "Send without a grade" : isPredict ? "Commit guess" : isProblem ? "Submit" : "Answer"}
           </button>
         </div>
       </div>
@@ -718,7 +773,7 @@ function ConfidenceScale({ value, onChange, nudge, guessZone }: { value: Confide
     if (value !== null && refs.current.includes(document.activeElement as HTMLButtonElement)) refs.current[value - 1]?.focus();
   }, [value]);
   return (
-    <div className="flex items-center gap-2.5">
+    <div className="flex items-center gap-2.5 max-md:w-full max-md:flex-wrap max-md:gap-y-2">
       <span className="flex items-center">
         <span id={labelId} className="text-[12.5px] text-ink-2">
           How sure?
@@ -729,7 +784,7 @@ function ConfidenceScale({ value, onChange, nudge, guessZone }: { value: Confide
             : "How sure are you? It's recorded with your answer; this one is graded on its criteria."}
         </HelpPopover>
       </span>
-      <div role="radiogroup" aria-labelledby={labelId} className="flex overflow-hidden rounded-lg border border-line-strong">
+      <div role="radiogroup" aria-labelledby={labelId} className="flex overflow-hidden rounded-lg border border-line-strong max-md:order-last max-md:w-full">
         {CONFIDENCE_LEVELS.map((c, i) => {
           const filled = value !== null && c.id <= value;
           const zone = guessZone && c.id < CONFIDENT;
@@ -753,7 +808,7 @@ function ConfidenceScale({ value, onChange, nudge, guessZone }: { value: Confide
                 move(i + step);
               }}
               className={cx(
-                "grid h-7 w-7 place-items-center text-[12px] tabular-nums outline-none transition focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-accent/50 focus-visible:ring-inset",
+                "grid h-7 w-7 place-items-center text-[12px] tabular-nums outline-none transition max-md:h-11 max-md:flex-1 max-md:text-[15px] pointer-coarse:h-11 pointer-coarse:min-w-11 focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-accent/50 focus-visible:ring-inset",
                 i > 0 && "border-l border-line",
                 // A filled step's focus ring contrasts with its fill.
                 filled
@@ -770,7 +825,7 @@ function ConfidenceScale({ value, onChange, nudge, guessZone }: { value: Confide
           );
         })}
       </div>
-      <span className={cx("text-[12px] leading-tight", (value !== null || nudge) && "w-[10.5rem]")} aria-live="polite">
+      <span className={cx("text-[12px] leading-tight", (value !== null || nudge) && "w-[10.5rem] max-md:ml-auto max-md:w-auto max-md:text-right")} aria-live="polite">
         {value !== null ? (
           <>
             <span className="font-medium text-ink">{confidenceLabel(value)}</span>
@@ -795,7 +850,7 @@ function QuietButton(props: { children: React.ReactNode; onClick: () => void; di
       disabled={props.disabled}
       title={props.locked ? "Wait for the tutor to finish" : props.title}
       onClick={props.onClick}
-      className="rounded-lg px-2.5 py-1.5 text-[12.5px] whitespace-nowrap text-ink-2 transition hover:bg-raised hover:text-ink disabled:opacity-60"
+      className="rounded-lg px-2.5 py-1.5 text-[12.5px] whitespace-nowrap text-ink-2 transition hover:bg-raised hover:text-ink disabled:opacity-60 tap max-md:min-h-11 max-md:flex-1 max-md:text-[14px]"
     >
       {props.children}
     </button>
@@ -810,7 +865,7 @@ function KeysHelp({ card }: { card: Card }) {
       <div className="space-y-1">
         {card.choices && (
           <div>
-            <Kbd>A</Kbd>–<Kbd>{String.fromCharCode(64 + card.choices.length)}</Kbd> pick an answer
+            <Kbd>A</Kbd>–<Kbd>{String.fromCharCode(64 + card.choices.length)}</Kbd> {card.multiple ? "toggle choices" : "pick an answer"}
           </div>
         )}
         {confidence && (
@@ -824,7 +879,7 @@ function KeysHelp({ card }: { card: Card }) {
           </div>
         )}
         <div>
-          <Kbd>⌘↵</Kbd> {card.kind === "predict" ? "commit your guess" : card.kind === "problem" ? "submit" : "answer"}
+          <Kbd>⌘↵</Kbd> {card.diagnostic ? "send without a grade" : card.kind === "predict" ? "commit your guess" : card.kind === "problem" ? "submit" : "answer"}
         </div>
       </div>
     </HelpPopover>

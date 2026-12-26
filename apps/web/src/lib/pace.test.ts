@@ -4,21 +4,20 @@ import { carryMark, feltOnSubmit, paceModel, takeCarriedMark } from "./pace.ts";
 describe("paceModel", () => {
   it("offers both marks and I know this on a non-target teach card", () => {
     for (const kind of ["predict", "check", "probe"] as const) {
-      expect(paceModel({ kind }, false)).toEqual({ trigger: "Pace", marks: ["easy", "hard"], know: true, note: null });
+      expect(paceModel({ kind })).toEqual({ trigger: "Pace", marks: ["easy", "hard"], know: true, note: null });
     }
   });
 
   it("offers both marks but no I know this on a target's prediction", () => {
-    expect(paceModel({ kind: "predict", isTarget: true }, false)).toEqual({ trigger: "Pace", marks: ["easy", "hard"], know: false, note: null });
+    expect(paceModel({ kind: "predict", isTarget: true })).toEqual({ trigger: "Pace", marks: ["easy", "hard"], know: false, note: null });
   });
 
   it("offers only too hard and a note on a target's check", () => {
-    expect(paceModel({ kind: "check", isTarget: true }, false)).toEqual({ trigger: "Pace", marks: ["hard"], know: false, note: "A milestone is reached by answering its check." });
-    expect(paceModel({ kind: "check", isTarget: true }, true)?.note).toBe("This one is reached by answering it.");
+    expect(paceModel({ kind: "check", isTarget: true })).toEqual({ trigger: "Pace", marks: ["hard"], know: false, note: "A milestone is reached by answering its check." });
   });
 
   it("offers only too hard on the final task", () => {
-    expect(paceModel({ kind: "check", isTarget: true, isFinalTask: true }, false)).toEqual({
+    expect(paceModel({ kind: "check", isTarget: true, isFinalTask: true })).toEqual({
       trigger: "Pace",
       marks: ["hard"],
       know: false,
@@ -27,12 +26,12 @@ describe("paceModel", () => {
   });
 
   it("offers only I know this on a Measure click card, as Already know?", () => {
-    expect(paceModel({ kind: "measure" }, false)).toEqual({ trigger: "Already know?", marks: [], know: true, note: null });
+    expect(paceModel({ kind: "measure" })).toEqual({ trigger: "Already know?", marks: [], know: true, note: null });
   });
 
   it("is hidden on problems and on Measure's written target probe", () => {
-    expect(paceModel({ kind: "problem" }, false)).toBeNull();
-    expect(paceModel({ kind: "probe", isTarget: true }, false)).toBeNull();
+    expect(paceModel({ kind: "problem" })).toBeNull();
+    expect(paceModel({ kind: "probe", isTarget: true })).toBeNull();
   });
 });
 

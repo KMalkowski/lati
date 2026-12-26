@@ -2,11 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile, chmod } from "node:fs/promises"
 import path from "node:path";
 import type { AcpRpcError } from "../acp/rpc.ts";
 
-/**
- * Lati's private Antigravity profile and the environment agy runs with, after T3 Code's `antigravityAuthSupport`.
- * Lati owns the whole profile: nothing of the learner's own ~/.gemini is linked in (no skills, rules, MCP servers or
- * hooks), the same way the Claude tutor runs with `settingSources: []`.
- */
+/** Lati owns the whole profile: nothing of the learner's own ~/.gemini is linked in. */
 
 export const APP_DATA_DIR = "antigravity-acp";
 
@@ -14,7 +10,7 @@ export function profileDir(dataDir: string): string {
   return path.join(dataDir, "providers", "antigravity", "profile");
 }
 
-export function stateFile(dataDir: string): string {
+function stateFile(dataDir: string): string {
   return path.join(dataDir, "providers", "antigravity", "state.json");
 }
 
@@ -23,6 +19,7 @@ export function acpArgs(profile: string): string[] {
   return ["acp", "--gemini-dir", profile, "--app-data-dir", APP_DATA_DIR];
 }
 
+/** Keys and projects that would bypass the profile's Google sign-in. */
 const REMOVED = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -46,11 +43,7 @@ const REMOVED = new Set([
   "WAYLAND_DISPLAY",
 ]);
 
-/**
- * agy's complete environment. `SSH_CONNECTION` keeps the Google sign-in in this profile: agy 1.5 otherwise keeps it
- * in one Keychain entry every profile shares (T3 Code, antigravityAuthSupport.ts), so Lati would use, and sign out
- * of, the learner's own login. `BROWSER` can open nothing: sign-in links are opened by Lati.
- */
+/** SSH_CONNECTION keeps agy 1.5.14's sign-in in this profile; 1.5.17 ignores it and uses the shared Keychain entry. */
 export function agyEnv(base: Record<string, string | undefined>, profile: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(base)) {
@@ -71,7 +64,6 @@ export function agyEnv(base: Record<string, string | undefined>, profile: string
 
 const SETTINGS = `${JSON.stringify({ auth: { type: "oauth-personal" } })}\n`;
 
-/** The profile folder (0700) and its settings, which name the sign-in method and never hold a credential. */
 export async function prepareProfile(profile: string): Promise<void> {
   const acp = path.join(profile, APP_DATA_DIR);
   await mkdir(acp, { recursive: true, mode: 0o700 });
@@ -79,26 +71,24 @@ export async function prepareProfile(profile: string): Promise<void> {
   const file = path.join(acp, "settings.json");
   const current = await readFile(file, "utf8").catch(() => null);
   if (current === SETTINGS) return;
-  // Other turns' agy may be reading it: replaced whole, never half-written.
+  // Another turn's agy may be reading it: replaced whole.
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   await writeFile(temp, SETTINGS, { mode: 0o600 });
   await rename(temp, file);
 }
 
-/** agy answers this way when it has no sign-in (T3 Code's `isAntigravitySignInRequiredError`). */
 export function isSignInRequired(error: AcpRpcError): boolean {
   return error.code === -32000 || (error.code === -32603 && error.message.startsWith("No browser is available here"));
 }
 
-/** Printed on stdout instead of an answer when agy wants a browser sign-in. */
-export const SIGN_IN_PREFIX = "Open the following link to authenticate the ACP server: ";
+/** Printed on stdout instead of an answer. */
+const SIGN_IN_PREFIX = "Open the following link to authenticate the ACP server: ";
 
 export const isSignInLine = (line: string) => line.startsWith(SIGN_IN_PREFIX);
 
-/** Session ids that are safe as file names. */
+/** Safe as a file name. */
 export const SESSION_ID = /^[\w-]+$/;
 
-/** A throwaway session's files in Lati's own profile (after T3 Code's `removeAntigravitySessionFiles`). */
 export async function removeSessionFiles(profile: string, sessionId: string | null): Promise<void> {
   if (!sessionId || !SESSION_ID.test(sessionId)) return;
   const acp = path.join(profile, APP_DATA_DIR);
@@ -110,11 +100,10 @@ export async function removeSessionFiles(profile: string, sessionId: string | nu
   );
 }
 
-export interface AgyState {
+interface AgyState {
   authenticated: boolean | null;
   models: { value: string; name: string }[];
   checkedAt: string | null;
-  /** The system prompt (as a hash) each recent session was opened with: a resumed session keeps its first one. */
   sessions?: Record<string, string>;
 }
 
@@ -134,12 +123,10 @@ export async function readState(dataDir: string): Promise<AgyState> {
 
 let writing: Promise<void> = Promise.resolve();
 
-/** Updates the state file (one write at a time, replaced whole). */
 export function updateState(dataDir: string, patch: (state: AgyState) => AgyState): Promise<void> {
   writing = writing.then(async () => {
     const next = patch(await readState(dataDir));
     const sessions = Object.entries(next.sessions ?? {});
-    // Only recent sessions matter.
     if (sessions.length > 400) next.sessions = Object.fromEntries(sessions.slice(-300));
     const file = stateFile(dataDir);
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });

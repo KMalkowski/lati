@@ -2,24 +2,11 @@ import type { Card, CardEvent } from "@lati/contracts";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { rpc } from "../lib/rpc.ts";
 
-/** Cards drawn without a verdict this session: the first time one is drawn with a verdict, that's `verdict_rendered`. */
 const awaitingVerdict = new Set<string>();
-/** Cards already logged as answerable this session. */
 const answerableLogged = new Set<string>();
-/**
- * The latest `returned` per card. Focus and visibility often change together, and a remount (StrictMode, a quick
- * re-render) repeats the mount: within a second, one return, one reply. A second `returned` would also hide the cue,
- * since the server reads the latest event's age.
- */
+// Focus, visibility and remounts come together: a second `returned` within a second would hide the cue.
 const lastReturned = new Map<string, { at: number; reply: Promise<boolean> }>();
 
-/**
- * The card's instruments (flow.md §4), logged fire-and-forget, and the resume cue (§5), asked only at a return: when
- * the open card mounts or opens, or the window becomes visible or focused again. Never on a periodic reload.
- *
- * Returns whether to show the cue (for this visit, until the card is answered), and `input` and `submitted`, which the
- * form calls on the first pick or keystroke and once the answer is sent.
- */
 export function useCardEvents(opts: { chatId: string | undefined; card: Card; open: boolean; locked: boolean; scopeRef: RefObject<HTMLElement | null> }) {
   const { chatId, card, open, locked, scopeRef } = opts;
   const cardId = card.id;
@@ -46,7 +33,6 @@ export function useCardEvents(opts: { chatId: string | undefined; card: Card; op
     fire("answerable");
   }, [open, locked, cardId, fire]);
 
-  // The cue is for this visit: answering the card ends it.
   useEffect(() => {
     if (!open) setCue(false);
   }, [open]);
@@ -55,10 +41,9 @@ export function useCardEvents(opts: { chatId: string | undefined; card: Card; op
     const el = scopeRef.current;
     if (!open || !chatId || !el) return;
     let inView = false;
-    // In view, focused and visible right now (one stretch logs one `exposed`), and seen since the last `left`.
     let stretch = false;
     let seen = false;
-    // `exposed` waits for the `returned` before it: the server reads the latest event to decide the cue.
+    // `exposed` waits for `returned`: the server reads the latest event to decide the cue.
     let gate: Promise<unknown> = Promise.resolve();
     let live = true;
 
@@ -123,7 +108,7 @@ export function useCardEvents(opts: { chatId: string | undefined; card: Card; op
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
-      // Unmounted (another chat, the Plan tab) while still open: that's leaving. Answered isn't.
+      // Unmounted while still open is leaving; answered isn't.
       if (openRef.current) leave();
     };
   }, [open, chatId, cardId, scopeRef, log, fire]);

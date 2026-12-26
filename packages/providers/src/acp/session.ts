@@ -1,131 +1,93 @@
 import { Cause, Effect, Queue, Schema, type Scope, Stream } from "effect";
 import { AcpConnection, AcpRpcError, type AcpSpawn, type IncomingMessage } from "./rpc.ts";
 
-/**
- * One ACP agent process with one session: the generic layer, after T3 Code's `AcpSessionRuntime`, slimmed to what one
- * Lati turn needs. Nothing here is Antigravity-specific; vendor behaviour comes in through the options.
- */
-
-export type { AcpSpawn } from "./rpc.ts";
-
-/** Why a session couldn't start or a prompt couldn't finish. */
 export class AcpFailure extends Schema.TaggedError<AcpFailure>()("AcpFailure", {
   kind: Schema.Literals(["signin", "sessionLost", "validation", "transport", "request", "timeout"]),
   message: Schema.String,
-  code: Schema.optional(Schema.Number),
 }) {}
 
 export interface InitializeResult {
-  protocolVersion?: number;
   agentCapabilities?: {
     sessionCapabilities?: { resume?: unknown } | null;
-    auth?: { logout?: unknown } | null;
     _meta?: Record<string, unknown> | null;
   } | null;
-  agentInfo?: { name?: string; version?: string } | null;
-  authMethods?: { id: string }[] | null;
+  agentInfo?: { version?: string } | null;
 }
 
-export interface SelectOption {
+interface SelectOption {
   value: string;
   name?: string;
 }
 
-export interface ConfigOption {
+interface ConfigOption {
   id: string;
-  name?: string;
-  category?: string | null;
-  type?: string;
   currentValue?: unknown;
-  options?: (SelectOption | { group?: string; name?: string; options: SelectOption[] })[];
+  options?: (SelectOption | { options: SelectOption[] })[];
 }
 
-/** The values a select config option offers, groups flattened. */
 export function selectValues(option: ConfigOption | undefined): SelectOption[] {
   if (!option?.options) return [];
   return option.options.flatMap((entry) => ("options" in entry && Array.isArray(entry.options) ? entry.options : "value" in entry ? [entry as SelectOption] : []));
 }
 
-export interface PermissionOption {
+interface PermissionOption {
   optionId: string;
-  name?: string;
-  kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" | string;
+  kind: string;
 }
 
 export interface PermissionRequest {
-  sessionId?: string;
-  toolCall: { toolCallId: string; title?: string | null; kind?: string | null; rawInput?: unknown; status?: string | null };
+  toolCall: { toolCallId: string; title?: string | null; rawInput?: unknown };
   options: PermissionOption[];
 }
 
-export type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
+type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
 
 export type AcpTurnEvent =
   | { type: "text-delta"; text: string }
   | { type: "thought" }
-  /** A tool call starting or changing. `isNew` the first time this call id is seen. */
   | { type: "tool"; id: string; title: string; kind: string | null; status: string | null; rawInput: unknown; isNew: boolean }
-  /** The agent asks before acting; answer through `reply` (once). Comes out in order with the updates before it. */
   | { type: "permission"; request: PermissionRequest; reply: (outcome: PermissionOutcome) => void }
   | { type: "other" }
-  /** The prompt ended; the last event of the stream. */
   | { type: "stop"; stopReason: string };
 
-export interface AcpSessionOptions {
+interface AcpSessionOptions {
   spawn: AcpSpawn;
   clientInfo: { name: string; title: string; version: string };
-  /** Advertise `fs.readTextFile`, so reads come to Lati (and are refused) instead of the agent's own reader. */
-  clientFileReads: boolean;
-  /** Sent eagerly, right after initialize. */
   authMethodId: string;
-  /** ACP shape: env and headers are { name, value }[]. */
   mcpServers: unknown[];
-  sessionMeta?: (init: InitializeResult) => Record<string, unknown> | undefined;
-  /** Right after initialize; a message fails the start with `validation`. */
+  sessionMeta?: Record<string, unknown>;
   checkAgent?: (init: InitializeResult) => string | null;
-  /** Classifies agent errors that mean "sign in first". */
   isSignInRequired?: (error: AcpRpcError) => boolean;
-  /** A raw stdout line that means "sign in first" (it's printed instead of answering). */
   isSignInLine?: (line: string) => boolean;
-  /** An error answer to session/resume that means the session is gone. */
-  isUnknownSession?: (error: AcpRpcError) => boolean;
+  isUnknownSession?: (message: string) => boolean;
   resume: string | null;
-  onStderr?: (chunk: string) => void;
-  /** Milliseconds to wait for initialize and session setup. */
-  startTimeoutMs?: number;
 }
 
 export interface AcpSession {
   readonly sessionId: string;
-  readonly init: InitializeResult;
-  readonly agentVersion: string | null;
   currentMode(): string | null;
   configOptions(): ConfigOption[];
   setConfigOption(id: string, value: string): Effect.Effect<ConfigOption[], AcpFailure>;
   setMode(modeId: string): Effect.Effect<void, AcpFailure>;
-  /** One prompt; ends after its `stop` event. Interrupting it cancels the prompt (on scope close). */
   prompt(text: string): Stream.Stream<AcpTurnEvent, AcpFailure>;
-  /** ACP logout, when the agent advertises it. */
-  logout(): Effect.Effect<void, AcpFailure>;
 }
+
+const START_TIMEOUT_MS = 90_000;
 
 type Sink = (event: AcpTurnEvent) => void;
 
 const failureOf = (error: unknown, options: Pick<AcpSessionOptions, "isSignInRequired">): AcpFailure => {
   if (error instanceof AcpRpcError) {
-    if (error.kind === "signin" || options.isSignInRequired?.(error)) return new AcpFailure({ kind: "signin", message: error.message, ...(error.code !== null ? { code: error.code } : {}) });
-    if (error.kind === "timeout") return new AcpFailure({ kind: "timeout", message: error.message });
-    if (error.kind === "request") return new AcpFailure({ kind: "request", message: error.message, ...(error.code !== null ? { code: error.code } : {}) });
+    if (error.kind === "signin" || options.isSignInRequired?.(error)) return new AcpFailure({ kind: "signin", message: error.message });
+    if (error.kind === "timeout" || error.kind === "request") return new AcpFailure({ kind: error.kind, message: error.message });
     return new AcpFailure({ kind: "transport", message: error.message });
   }
   return new AcpFailure({ kind: "transport", message: error instanceof Error ? error.message : String(error) });
 };
 
-const asRecord = (value: unknown): Record<string, unknown> | undefined => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
+export const asRecord = (value: unknown): Record<string, unknown> | undefined => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
 
-/** Opens the agent and its session for the caller's scope. Closing the scope cancels a running prompt and ends the process. */
 export const openAcpSession = Effect.fnUntraced(function* (options: AcpSessionOptions): Effect.fn.Return<AcpSession, AcpFailure, Scope.Scope> {
-  const startTimeout = options.startTimeoutMs ?? 90_000;
   let sink: Sink | null = null;
   let promptRunning: Promise<unknown> | null = null;
   let sessionId: string | null = null;
@@ -195,12 +157,11 @@ export const openAcpSession = Effect.fnUntraced(function* (options: AcpSessionOp
             conn.respondError(message.id, -32601, `Method not found: ${message.method}`);
           },
           ...(options.isSignInLine ? { onForeignLine: options.isSignInLine } : {}),
-          ...(options.onStderr ? { onStderr: options.onStderr } : {}),
         }),
     ),
     (connection) =>
       Effect.promise(async () => {
-        // A prompt still running is cancelled first (agents drop a cancel sent before their prompt), briefly.
+        // Agents drop a cancel sent before their prompt, so a running one is cancelled first, briefly.
         if (promptRunning && sessionId && !connection.isEnded) {
           connection.notify("session/cancel", { sessionId });
           await Promise.race([promptRunning.catch(() => {}), new Promise((r) => setTimeout(r, 500))]);
@@ -209,12 +170,13 @@ export const openAcpSession = Effect.fnUntraced(function* (options: AcpSessionOp
       }),
   );
 
-  const call = (method: string, params: unknown, timeoutMs: number | null = startTimeout) =>
+  const call = (method: string, params: unknown, timeoutMs: number | null = START_TIMEOUT_MS) =>
     Effect.tryPromise({ try: () => conn.request(method, params, timeoutMs), catch: (error) => failureOf(error, options) });
 
   const init = (yield* call("initialize", {
     protocolVersion: 1,
-    clientCapabilities: { fs: { readTextFile: options.clientFileReads, writeTextFile: false }, terminal: false },
+    // File reads are advertised so they come to Lati, which refuses them, instead of the agent's own reader.
+    clientCapabilities: { fs: { readTextFile: true, writeTextFile: false }, terminal: false },
     clientInfo: options.clientInfo,
   })) as InitializeResult;
   const problem = options.checkAgent?.(init);
@@ -222,8 +184,7 @@ export const openAcpSession = Effect.fnUntraced(function* (options: AcpSessionOp
 
   yield* call("authenticate", { methodId: options.authMethodId });
 
-  const meta = options.sessionMeta?.(init);
-  const setup = { cwd: options.spawn.cwd, mcpServers: options.mcpServers, ...(meta ? { _meta: meta } : {}) };
+  const setup = { cwd: options.spawn.cwd, mcpServers: options.mcpServers, ...(options.sessionMeta ? { _meta: options.sessionMeta } : {}) };
   let result: Record<string, unknown> | undefined;
   if (options.resume) {
     // A resumed session gets its prompt without a recap: never fall back to a blank one.
@@ -232,15 +193,7 @@ export const openAcpSession = Effect.fnUntraced(function* (options: AcpSessionOp
     }
     result = asRecord(
       yield* call("session/resume", { sessionId: options.resume, ...setup }).pipe(
-        Effect.catchIf(
-          (failure) => failure.kind === "request",
-          (failure) =>
-            Effect.fail(
-              options.isUnknownSession?.(new AcpRpcError(failure.message, failure.code ?? null, "request"))
-                ? new AcpFailure({ kind: "sessionLost", message: failure.message })
-                : failure,
-            ),
-        ),
+        Effect.mapError((failure) => (failure.kind === "request" && options.isUnknownSession?.(failure.message) ? new AcpFailure({ kind: "sessionLost", message: failure.message }) : failure)),
       ),
     );
     sessionId = options.resume;
@@ -256,8 +209,6 @@ export const openAcpSession = Effect.fnUntraced(function* (options: AcpSessionOp
 
   const session: AcpSession = {
     sessionId: id,
-    init,
-    agentVersion: init.agentInfo?.version ?? null,
     currentMode: () => mode,
     configOptions: () => configs,
     setConfigOption: (configId, value) =>
@@ -274,7 +225,6 @@ export const openAcpSession = Effect.fnUntraced(function* (options: AcpSessionOp
           ? session.setConfigOption("mode", modeId).pipe(Effect.asVoid)
           : call("session/set_mode", { sessionId: id, modeId }).pipe(Effect.asVoid),
       ).pipe(Effect.tap(() => Effect.sync(() => (mode = modeId)))),
-    logout: () => call("logout", {}).pipe(Effect.asVoid),
     prompt: (text) =>
       Stream.callback<AcpTurnEvent, AcpFailure>((queue) =>
         Effect.gen(function* () {

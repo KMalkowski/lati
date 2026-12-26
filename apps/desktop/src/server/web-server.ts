@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
 import type { ServerEvent } from "@lati/contracts";
+import type { Caller } from "./handlers.ts";
 import { SESSION_MS, type WebAccess } from "./web-access.ts";
 
 const TYPES: Record<string, string> = {
@@ -14,7 +15,7 @@ const TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 const COOKIE = "lati_session";
-/** How this computer is addressed on the local network: by IPv4 address or .local name. Never a public domain name, so DNS rebinding can't pass. */
+/** An IPv4 address or .local name, never a public domain name, so DNS rebinding can't pass. */
 const LAN_HOST = /^(\d{1,3}(\.\d{1,3}){3}|[a-z0-9-]+\.local)(:\d+)?$/i;
 
 const signInPage = (error: string | null): string => `<!doctype html>
@@ -35,34 +36,27 @@ ${error ? `<p class="error" role="alert">${error}</p>` : ""}
 <button>Sign in</button></form></body></html>`;
 
 const MAX_BODY = 5 * 1024 * 1024;
+const MAX_BACKLOG = 4 * 1024 * 1024;
 /** Keeps idle event streams open through proxies. */
 const PING_MS = 20_000;
 
 export interface WebServerOptions {
-  /** The built web app. */
   distDir: string;
-  /** Every origin the app is opened at on this computer, or through a proxy on it that decides who gets in. Requests for any other host, or sent by another site's page, are refused. */
+  /** Trusted without sign-in: this computer, or a proxy on it that decides who gets in. */
   origins: string[];
-  /**
-   * The https address `publicServer` is reached at, through a tunnel on this computer (such as `tailscale funnel`).
-   * Tunnelled requests come from 127.0.0.1 like this computer's own, so they get a server of their own, where every
-   * browser has to sign in.
-   */
+  /** Tunnelled requests come from 127.0.0.1 like this computer's own, so they get a server where every browser signs in. */
   publicOrigin?: string;
-  /** Lets other devices in, one signed-in browser at a time. Without it, only this computer is served. */
   access?: WebAccess;
-  /** Whether the local network can reach `server` (told to `pnpm web:code`, which prints the addresses). */
   lan?: boolean;
-  handle(method: string, input: unknown): Promise<{ ok: true; value: unknown } | { ok: false; error: string }>;
+  handle(method: string, input: unknown, caller: Caller): Promise<{ ok: true; value: unknown } | { ok: false; error: string }>;
 }
 
-/** The UI's files, its calls (POST /rpc/<method>) and its events (GET /events, server-sent). */
 export function createWebServer(options: WebServerOptions): { server: Server; publicServer: Server; emit(event: ServerEvent): void } {
   const origins = new Set(options.origins.map((o) => new URL(o).origin));
   const hosts = new Set([...origins].map((o) => new URL(o).host));
   const root = path.resolve(options.distDir);
-  /** Open event streams, and whether each belongs to a signed-in device (rather than this computer). */
-  const streams = new Map<ServerResponse, boolean>();
+  /** Open event streams, with the session each came in on (null: this computer). */
+  const streams = new Map<ServerResponse, string | null>();
   const access = options.access;
   const publicOrigin = options.publicOrigin ? new URL(options.publicOrigin) : null;
   if (publicOrigin && publicOrigin.protocol !== "https:") throw new Error("Lati's public address must be https.");
@@ -83,6 +77,12 @@ export function createWebServer(options: WebServerOptions): { server: Server; pu
     }
     return Buffer.concat(chunks).toString("utf8");
   };
+  /** A session that ended, or a device that stopped reading, loses its stream: it reconnects and reloads if it may. */
+  const push = (stream: ServerResponse, chunk: string) => {
+    const session = streams.get(stream);
+    if ((session && !access?.allows(session)) || stream.writableLength > MAX_BACKLOG) stream.destroy();
+    else stream.write(chunk);
+  };
   const page = (res: ServerResponse, status: number, error: string | null) => {
     // Not no-referrer: with it, browsers send the form with "Origin: null".
     res.writeHead(status, {
@@ -95,36 +95,36 @@ export function createWebServer(options: WebServerOptions): { server: Server; pu
     res.end(signInPage(error));
   };
 
-  /** A request from another device: true when it's from a signed-in browser; otherwise it has been answered here. */
-  const admit = async (req: IncomingMessage, res: ServerResponse, pathname: string, origin: string): Promise<boolean> => {
+  const admit = async (req: IncomingMessage, res: ServerResponse, pathname: string, origin: string): Promise<string | null> => {
     const secure = origin.startsWith("https:");
     // Over https, the prefix keeps other sites on the domain from setting it.
     const cookie = secure ? `__Host-${COOKIE}` : COOKIE;
-    if (!access) return text(res, 403, "Forbidden"), false;
+    if (!access) return text(res, 403, "Forbidden"), null;
     if (req.method === "POST" && pathname === "/access/sign-in") {
-      if (req.headers.origin !== origin) return text(res, 403, "Forbidden"), false;
+      if (req.headers.origin !== origin) return text(res, 403, "Forbidden"), null;
       const token = access.signIn(new URLSearchParams((await readBody(req, 1024)) ?? "").get("code") ?? "");
-      if (!token) return page(res, 401, "That code didn't work. It may have expired or been used: get a new one and try again."), false;
+      if (!token) return page(res, 401, "That code didn't work. It may have expired or been used: get a new one and try again."), null;
       res.writeHead(303, { location: "/", "cache-control": "no-store", "set-cookie": `${cookie}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure ? "; Secure" : ""}` });
       res.end();
-      return false;
+      return null;
     }
     const token = (req.headers.cookie ?? "").split(/;\s*/).find((c) => c.startsWith(`${cookie}=`))?.slice(cookie.length + 1) ?? null;
-    if (access.allows(token)) return true;
+    if (access.allows(token)) return token;
     if (req.method === "GET" && pathname === "/") page(res, 200, null);
     else text(res, 401, "Sign in first");
-    return false;
+    return null;
   };
 
   const route = async (req: IncomingMessage, res: ServerResponse, isPublic: boolean): Promise<void> => {
     // Judged by the server and connection it came in on, never by a header the other side can choose.
     const local = !isPublic && req.socket.remoteAddress === "127.0.0.1";
     const host = req.headers.host ?? "";
-    // The host check stops DNS rebinding; the origin check stops other sites' pages calling in.
+    // The host check stops DNS rebinding; the origin check below stops other sites' pages calling in.
     if (isPublic ? host !== publicOrigin?.host : local ? !hosts.has(host) : !LAN_HOST.test(host)) return text(res, 403, "Forbidden");
-    const { pathname } = new URL(req.url ?? "/", "http://lati");
+    const [pathname = "/"] = (req.url ?? "/").split("?");
     const deviceOrigin = isPublic ? publicOrigin!.origin : `http://${host}`;
-    if (!local && !(await admit(req, res, pathname, deviceOrigin))) return;
+    const session = local ? null : await admit(req, res, pathname, deviceOrigin);
+    if (!local && !session) return;
     const sameOrigin = local ? origins.has(req.headers.origin ?? "") : req.headers.origin === deviceOrigin;
 
     // Codes are made on this computer only.
@@ -132,31 +132,34 @@ export function createWebServer(options: WebServerOptions): { server: Server; pu
       if (pathname === "/access/code" || pathname === "/access/reusable-code") return send(res, 200, "application/json", JSON.stringify({ code: pathname === "/access/code" ? access.newCode() : access.newReusableCode(), publicOrigin: publicOrigin?.origin ?? null, lan: options.lan ?? false }));
       if (pathname === "/access/sign-out-all") {
         access.revokeAll();
-        for (const [stream, device] of streams) if (device) stream.destroy();
+        for (const [stream, signedIn] of streams) if (signedIn) stream.destroy();
         return text(res, 200, "ok");
       }
     }
 
     if (pathname.startsWith("/rpc/")) {
       if (req.method !== "POST") return text(res, 405, "Method not allowed");
+      // JSON only: a plain form post from another site needs no preflight.
       if (!sameOrigin || req.headers["content-type"] !== "application/json") return text(res, 403, "Forbidden");
       const body = await readBody(req, MAX_BODY);
       if (body === null) return text(res, 413, "Too large");
+      // Signed out while the body was still arriving.
+      if (session && !access?.allows(session)) return text(res, 401, "Sign in first");
       let input: unknown;
       try {
         input = JSON.parse(body);
       } catch {
         return text(res, 400, "Bad request");
       }
-      return send(res, 200, "application/json", JSON.stringify(await options.handle(pathname.slice("/rpc/".length), input)));
+      return send(res, 200, "application/json", JSON.stringify(await options.handle(pathname.slice("/rpc/".length), input, local ? "owner" : "device")));
     }
 
     if (req.method !== "GET") return text(res, 405, "Method not allowed");
     if (pathname === "/events") {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
       res.write(": connected\n\n");
-      streams.set(res, !local);
-      const ping = setInterval(() => res.write(": ping\n\n"), PING_MS);
+      streams.set(res, session);
+      const ping = setInterval(() => push(res, ": ping\n\n"), PING_MS);
       res.on("close", () => {
         clearInterval(ping);
         streams.delete(res);
@@ -174,9 +177,8 @@ export function createWebServer(options: WebServerOptions): { server: Server; pu
     const body = await readFile(file).catch(() => null);
     if (!body) return text(res, 404, "Not found");
     const type = TYPES[path.extname(file)] ?? "application/octet-stream";
-    // The tag tells the page to talk to this server (apps/web/src/lib/web-bridge.ts).
-    if (file === path.join(root, "index.html")) return send(res, 200, type, body.toString("utf8").replace("</head>", '<meta name="lati-server" content="http" /></head>'));
-    // Built assets have their content's hash in the name.
+    // Tells the page to talk to this server, and who it is (apps/web/src/lib/web-bridge.ts).
+    if (file === path.join(root, "index.html")) return send(res, 200, type, body.toString("utf8").replace("</head>", `<meta name="lati-server" content="${local ? "owner" : "device"}" /></head>`));
     send(res, 200, type, body, pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-store");
   };
 
@@ -192,7 +194,7 @@ export function createWebServer(options: WebServerOptions): { server: Server; pu
     server: serve(false),
     publicServer: serve(true),
     emit: (event) => {
-      for (const res of streams.keys()) res.write(`data: ${JSON.stringify(event)}\n\n`);
+      for (const stream of streams.keys()) push(stream, `data: ${JSON.stringify(event)}\n\n`);
     },
   };
 }

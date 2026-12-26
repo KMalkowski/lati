@@ -1,21 +1,4 @@
-import type { ClaimStatus, Stage } from "@lati/contracts";
-
-export const STAGES: { id: Stage; label: string }[] = [
-  { id: "draft", label: "Draft" },
-  { id: "measure", label: "Measure" },
-  { id: "plan", label: "Plan" },
-  { id: "teach", label: "Teach" },
-  { id: "done", label: "Done" },
-];
-
-export const STAGE_HINT: Record<Stage, string> = {
-  draft: "Sizing your goal: breaking it into the ideas it rests on.",
-  measure: "Sizing your goal: finding what you already know, so only what's left counts.",
-  plan: "Your path. Mark what you already know, set aside what you don't need, then start from the plan in the chat.",
-  teach: "Each idea you really understand pushes your line down.",
-  paused: "Paused between milestones: nothing runs until you start the next one.",
-  done: "Goal reached. What you learned now feeds Practice.",
-};
+import type { ClaimStatus } from "@lati/contracts";
 
 export const STATUS_LABEL: Record<ClaimStatus, string> = {
   known: "Known",
@@ -34,6 +17,15 @@ export function relativeTime(iso: string): string {
   const d = Math.round(h / 24);
   if (d < 7) return `${d}d`;
   return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+export function shortDay(iso: string): string {
+  const d = new Date(iso);
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: d.getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+}
+
+export function longDay(date = new Date()): string {
+  return date.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
 }
 
 export function dueLabel(iso: string | null): string {

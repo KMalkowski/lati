@@ -3,11 +3,11 @@ import { confidenceLabel, isGuess } from "@lati/contracts/confidence";
 import { useNavigate } from "@tanstack/react-router";
 import { ArrowDown, ArrowUp, BookOpen, Dumbbell, X } from "lucide-react";
 import { cx, dueLabel, relativeTime, STATUS_LABEL } from "../lib/format.ts";
-import { rpc, useAction, useRpc } from "../lib/rpc.ts";
+import { useAction } from "../lib/action.ts";
+import { rpc, useRpc } from "../lib/rpc.ts";
 
 const EVIDENCE_LABEL: Record<EvidenceType, string> = {
   taught: "Taught",
-  explained_back: "Explained back",
   checked_correct: "Checked: right",
   checked_wrong: "Checked: not yet",
   recalled: "Recalled in practice",
@@ -32,7 +32,7 @@ export function ClaimPanel({ claimId, onClose, onSelect, overlay = false }: { cl
       onPointerDown={(e) => e.stopPropagation()}
     >
       <div className={cx("flex shrink-0 items-center justify-end px-3", overlay ? "h-10" : "drag h-[52px]")}>
-        <button type="button" onClick={onClose} className="no-drag grid size-7 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink" title="Close">
+        <button type="button" onClick={onClose} className="no-drag grid size-7 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink max-md:size-10" title="Close" aria-label="Close">
           <X size={15} />
         </button>
       </div>
@@ -71,7 +71,7 @@ export function ClaimPanel({ claimId, onClose, onSelect, overlay = false }: { cl
                       <span
                         className={cx(
                           "size-1.5 shrink-0 translate-y-[-1px] rounded-full",
-                          (e.type === "checked_correct" || e.type === "recalled" || e.type === "explained_back") && !isGuess(e.confidence)
+                          (e.type === "checked_correct" || e.type === "recalled") && !isGuess(e.confidence)
                             ? "bg-known"
                             : e.type === "checked_wrong" || e.type === "missed" || isGuess(e.confidence)
                               ? "bg-parked"

@@ -5,23 +5,16 @@ import { Effect, type Scope } from "effect";
 import { z } from "zod";
 import type { TurnTool } from "./types.ts";
 
-/**
- * The turn's tools as a small MCP server on loopback, for agents that run their own tool loop (Antigravity). It speaks
- * JSON-RPC over plain POSTs: one message in, its answer out. Agents reach it through the stdio bridge below, so the
- * token never sits in the agent's own environment or session records. Lives for one turn.
- */
-
 const MAX_BODY = 2 * 1024 * 1024;
 const PROTOCOL = "2025-06-18";
 
-export interface McpEndpoint {
+interface McpEndpoint {
   url: string;
   token: string;
 }
 
-export interface McpEndpointOptions {
+interface McpEndpointOptions {
   tools: TurnTool[];
-  /** Waits until the call may run (the delivery barrier); a message rejects it as a tool error. */
   beforeCall: (toolName: string) => Promise<string | null>;
 }
 
@@ -29,7 +22,6 @@ const digest = (value: string) => createHash("sha256").update(value).digest();
 
 type RpcMessage = { jsonrpc?: string; id?: string | number | null; method?: string; params?: unknown };
 
-/** Serves the tools for the caller's scope; closing it drops open connections and stops listening. */
 export const serveMcpEndpoint = Effect.fnUntraced(function* (options: McpEndpointOptions): Effect.fn.Return<McpEndpoint, never, Scope.Scope> {
   const token = randomBytes(32).toString("base64url");
   const expected = digest(`Bearer ${token}`);
@@ -80,6 +72,7 @@ export const serveMcpEndpoint = Effect.fnUntraced(function* (options: McpEndpoin
       req.resume();
     };
     const auth = req.headers.authorization ?? "";
+    // Only this turn's bridge may call: Host and Origin keep web pages out, the token other local processes.
     if (req.method !== "POST" || req.headers.origin !== undefined || req.headers.host !== `127.0.0.1:${port}`) return reject(403);
     if (!timingSafeEqual(digest(auth), expected)) return reject(401);
     let size = 0;
@@ -100,7 +93,6 @@ export const serveMcpEndpoint = Effect.fnUntraced(function* (options: McpEndpoin
         res.writeHead(400).end();
         return;
       }
-      // A notification gets no answer.
       if (message.id === undefined || message.id === null) {
         res.writeHead(202).end();
         return;
@@ -138,11 +130,8 @@ export const serveMcpEndpoint = Effect.fnUntraced(function* (options: McpEndpoin
   return { url: `http://127.0.0.1:${port}/`, token };
 });
 
-/**
- * The stdio side, run by the agent as an MCP server: `node -e BRIDGE_SOURCE` with LATI_MCP_URL and LATI_MCP_TOKEN in its
- * environment. Each stdin line goes out as one POST; each answer comes back as one stdout line.
- */
-export const BRIDGE_SOURCE = `
+/** agy takes only stdio MCP servers, and this way the token stays out of its own environment. */
+const BRIDGE_SOURCE = `
 const url = process.env.LATI_MCP_URL, auth = "Bearer " + process.env.LATI_MCP_TOKEN;
 let buffer = "";
 const send = async (line) => {
@@ -170,13 +159,13 @@ process.stdin.on("data", (chunk) => {
 process.stdin.on("end", () => process.exit(0));
 `;
 
-/** The ACP entry for the bridge: the agent starts it as a stdio MCP server named `name`. */
 export function bridgeServer(name: string, endpoint: McpEndpoint, nodePath: string = process.execPath) {
   return {
     name,
     command: nodePath,
     args: ["-e", BRIDGE_SOURCE],
     env: [
+      // In the desktop app, process.execPath is Electron.
       { name: "ELECTRON_RUN_AS_NODE", value: "1" },
       { name: "LATI_MCP_URL", value: endpoint.url },
       { name: "LATI_MCP_TOKEN", value: endpoint.token },

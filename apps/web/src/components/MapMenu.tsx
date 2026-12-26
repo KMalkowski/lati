@@ -1,38 +1,25 @@
 import type { DeletePlan, GraphView } from "@lati/contracts";
 import { Crosshair, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { useAction } from "../lib/action.ts";
 import { rpc } from "../lib/rpc.ts";
+import { toast } from "../lib/toast.ts";
+import { plural } from "../lib/tree.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import type { MapMenuTarget } from "./IslandMap.tsx";
 import { Menu, type MenuAnchor } from "./Menu.tsx";
-import { toast } from "./Toaster.tsx";
 
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
-
-/**
- * The knowledge map's right-click menu: open an idea or a topic, or delete it, after saying what goes with it (asked
- * of the server first, so the dialog never promises less than the delete does).
- */
 export function useMapMenu({ view, onOpen, onDeleted }: { view: GraphView | undefined; onOpen: (target: MapMenuTarget) => void; onDeleted: (target: MapMenuTarget) => void }) {
   const [menu, setMenu] = useState<{ anchor: MenuAnchor; target: MapMenuTarget } | null>(null);
-  // The name is kept with the dialog: once deleted, the map no longer has it to show in the toast.
+  // The name is kept: once deleted, the map no longer has it for the toast.
   const [confirm, setConfirm] = useState<{ target: MapMenuTarget; plan: DeletePlan; name: string; title: string; body: ReactNode } | null>(null);
 
   const nameOf = (target: MapMenuTarget) =>
     "claimId" in target ? (view?.nodes.find((n) => n.id === target.claimId)?.name ?? "this idea") : (view?.topics.find((t) => t.id === target.topicId)?.name ?? "this topic");
 
-  const askDelete = async (target: MapMenuTarget) => {
-    let plan: DeletePlan;
-    try {
-      plan = await rpc("graph.planDelete", target);
-    } catch (e) {
-      toast(e instanceof Error ? e.message : "Couldn't delete");
-      return;
-    }
-    if (plan.blocked) {
-      toast(plan.blocked);
-      return;
-    }
+  const askDelete = useAction(async (target: MapMenuTarget) => {
+    const plan = await rpc("graph.planDelete", target);
+    if (plan.blocked) throw new Error(plan.blocked);
     const name = nameOf(target);
     if ("claimId" in target) {
       const plans = plan.goals.filter((g) => !g.lostTarget);
@@ -95,7 +82,7 @@ export function useMapMenu({ view, onOpen, onDeleted }: { view: GraphView | unde
         </>
       ),
     });
-  };
+  });
 
   const open = (target: MapMenuTarget, x: number, y: number) => setMenu({ anchor: { x, y, align: "left", above: y }, target });
 
@@ -109,7 +96,7 @@ export function useMapMenu({ view, onOpen, onDeleted }: { view: GraphView | unde
           items={[
             { label: "claimId" in menu.target ? "Open idea" : "Open topic", icon: <Crosshair size={13} />, onSelect: () => onOpen(menu.target) },
             "separator",
-            { label: "claimId" in menu.target ? "Delete idea…" : "Delete topic…", icon: <Trash2 size={13} />, danger: true, onSelect: () => void askDelete(menu.target) },
+            { label: "claimId" in menu.target ? "Delete idea…" : "Delete topic…", icon: <Trash2 size={13} />, danger: true, onSelect: () => void askDelete.run(menu.target) },
           ]}
         />
       )}

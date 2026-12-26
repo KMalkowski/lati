@@ -3,11 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { AppHost } from "./app.ts";
 
-/**
- * Secrets for a Lati running without Electron's Keychain access: AES-256-GCM, with a key only this user can read, kept
- * away from the database. A copied database or backup doesn't give the token away; someone with this user's files does
- * have it.
- */
+/** The key is kept away from the database: a copied database or backup doesn't give the token away. */
 export function fileSecrets(keyFile: string): NonNullable<AppHost["secrets"]> {
   const key = (): Buffer => {
     try {

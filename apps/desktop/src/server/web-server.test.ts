@@ -1,10 +1,10 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { request } from "node:http";
+import { request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { WebAccess } from "./web-access.ts";
+import { SESSION_MS, WebAccess } from "./web-access.ts";
 import { createWebServer } from "./web-server.ts";
 
 const ORIGIN = "https://lati.example:8444";
@@ -20,8 +20,8 @@ beforeEach(async () => {
   web = createWebServer({
     distDir: dir,
     origins: [ORIGIN],
-    handle: async (method, input) => {
-      calls.push([method, input]);
+    handle: async (method, input, caller) => {
+      calls.push([method, input, caller]);
       return { ok: true, value: 1 };
     },
   });
@@ -33,16 +33,17 @@ afterEach(() => {
   rmSync(dir, { recursive: true });
 });
 
-const call = (method: string, url: string, headers: Record<string, string>, body?: string) =>
-  new Promise<{ status: number; body: string }>((resolve, reject) => {
-    const req = request({ port: (web.server.address() as AddressInfo).port, host: "127.0.0.1", method, path: url, headers }, (res) => {
+const send = (server: Server, method: string, url: string, headers: Record<string, string>, body?: string) =>
+  new Promise<{ status: number; cookie: string; body: string }>((resolve, reject) => {
+    const req = request({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", method, path: url, headers }, (res) => {
       let out = "";
       res.on("data", (d) => (out += d));
-      res.on("end", () => resolve({ status: res.statusCode!, body: out }));
+      res.on("end", () => resolve({ status: res.statusCode!, cookie: res.headers["set-cookie"]?.[0] ?? "", body: out }));
     });
     req.on("error", reject);
     req.end(body);
   });
+const call = (method: string, url: string, headers: Record<string, string>, body?: string) => send(web.server, method, url, headers, body);
 const json = { "content-type": "application/json" };
 
 describe("the web server", () => {
@@ -50,7 +51,11 @@ describe("the web server", () => {
     expect((await call("GET", "/", { host: HOST })).body).toContain('name="lati-server"');
     const res = await call("POST", "/rpc/chats.list", { host: HOST, origin: ORIGIN, ...json }, "{}");
     expect(JSON.parse(res.body)).toEqual({ ok: true, value: 1 });
-    expect(calls).toEqual([["chats.list", {}]]);
+    expect(calls).toEqual([["chats.list", {}, "owner"]]);
+  });
+
+  it("answers an odd path like any missing file", async () => {
+    expect((await call("GET", "//", { host: HOST })).status).toBe(404);
   });
 
   it("refuses unknown hosts, other sites' pages and form posts", async () => {
@@ -88,16 +93,7 @@ describe("the public server", () => {
   const pub = { host: "lati.public" };
   let access: WebAccess;
   let gated: ReturnType<typeof createWebServer>;
-  const send = (method: string, url: string, headers: Record<string, string>, body?: string) =>
-    new Promise<{ status: number; cookie: string; body: string }>((resolve, reject) => {
-      const req = request({ port: (gated.publicServer.address() as AddressInfo).port, host: "127.0.0.1", method, path: url, headers }, (res) => {
-        let out = "";
-        res.on("data", (d) => (out += d));
-        res.on("end", () => resolve({ status: res.statusCode!, cookie: res.headers["set-cookie"]?.[0] ?? "", body: out }));
-      });
-      req.on("error", reject);
-      req.end(body);
-    });
+  const callPublic = (method: string, url: string, headers: Record<string, string>, body?: string) => send(gated.publicServer, method, url, headers, body);
 
   beforeEach(async () => {
     access = new WebAccess(path.join(dir, "sessions.json"));
@@ -106,8 +102,8 @@ describe("the public server", () => {
       origins: [ORIGIN],
       publicOrigin: PUBLIC,
       access,
-      handle: async (method) => {
-        calls.push(method);
+      handle: async (method, _input, caller) => {
+        calls.push(`${method} as ${caller}`);
         return { ok: true, value: 1 };
       },
     });
@@ -119,25 +115,54 @@ describe("the public server", () => {
   });
 
   it("doesn't trust 127.0.0.1, and can't be passed off as this computer", async () => {
-    expect((await send("GET", "/", pub)).body).toContain("Sign in to Lati");
-    expect((await send("GET", "/index.html", pub)).status).toBe(401);
-    expect((await send("GET", "/events", pub)).status).toBe(401);
-    expect((await send("POST", "/rpc/chats.list", { ...pub, origin: PUBLIC, ...json }, "{}")).status).toBe(401);
-    expect((await send("POST", "/access/code", { ...pub, origin: PUBLIC })).status).toBe(401);
-    expect((await send("POST", "/access/code", { host: HOST, origin: ORIGIN })).status).toBe(403);
-    expect((await send("POST", "/rpc/chats.list", { host: HOST, origin: ORIGIN, ...json }, "{}")).status).toBe(403);
+    expect((await callPublic("GET", "/", pub)).body).toContain("Sign in to Lati");
+    expect((await callPublic("GET", "/index.html", pub)).status).toBe(401);
+    expect((await callPublic("GET", "/events", pub)).status).toBe(401);
+    expect((await callPublic("POST", "/rpc/chats.list", { ...pub, origin: PUBLIC, ...json }, "{}")).status).toBe(401);
+    expect((await callPublic("POST", "/access/code", { ...pub, origin: PUBLIC })).status).toBe(401);
+    expect((await callPublic("POST", "/access/code", { host: HOST, origin: ORIGIN })).status).toBe(403);
+    expect((await callPublic("POST", "/rpc/chats.list", { host: HOST, origin: ORIGIN, ...json }, "{}")).status).toBe(403);
     expect(calls).toEqual([]);
   });
 
   it("lets a browser in with a code, but not make codes for others", async () => {
-    const res = await send("POST", "/access/sign-in", { ...pub, origin: PUBLIC }, `code=${access.newCode()}`);
+    const res = await callPublic("POST", "/access/sign-in", { ...pub, origin: PUBLIC }, `code=${access.newCode()}`);
     expect(res.status).toBe(303);
     expect(res.cookie).toMatch(/^__Host-lati_session=.*HttpOnly; SameSite=Strict; Path=\/;.*; Secure$/);
     const cookie = res.cookie.split(";")[0]!;
-    expect((await send("POST", "/rpc/chats.list", { ...pub, cookie, origin: PUBLIC, ...json }, "{}")).status).toBe(200);
-    expect((await send("POST", "/rpc/chats.list", { ...pub, cookie, origin: "https://evil.example", ...json }, "{}")).status).toBe(403);
-    expect((await send("POST", "/access/code", { ...pub, cookie, origin: PUBLIC })).status).toBe(405);
-    expect((await send("POST", "/access/reusable-code", { ...pub, cookie, origin: PUBLIC })).status).toBe(405);
-    expect(calls).toEqual(["chats.list"]);
+    expect((await callPublic("POST", "/rpc/chats.list", { ...pub, cookie, origin: PUBLIC, ...json }, "{}")).status).toBe(200);
+    expect((await callPublic("POST", "/rpc/chats.list", { ...pub, cookie, origin: "https://evil.example", ...json }, "{}")).status).toBe(403);
+    expect((await callPublic("POST", "/access/code", { ...pub, cookie, origin: PUBLIC })).status).toBe(405);
+    expect((await callPublic("POST", "/access/reusable-code", { ...pub, cookie, origin: PUBLIC })).status).toBe(405);
+    expect(calls).toEqual(["chats.list as device"]);
+    expect((await callPublic("GET", "/", { ...pub, cookie })).body).toContain('content="device"');
+  });
+
+  it("ends a device's event stream as soon as its session is over", async () => {
+    let now = 1_000_000;
+    access = new WebAccess(path.join(dir, "expiring.json"), () => now);
+    const server = createWebServer({ distDir: dir, origins: [ORIGIN], publicOrigin: PUBLIC, access, handle: async () => ({ ok: true, value: 1 }) });
+    await new Promise<void>((r) => server.publicServer.listen(0, "127.0.0.1", r));
+    const cookie = `__Host-lati_session=${access.signIn(access.newCode())}`;
+    const seen = await new Promise<string>((resolve, reject) => {
+      let got = "";
+      const req = request({ port: (server.publicServer.address() as AddressInfo).port, host: "127.0.0.1", path: "/events", headers: { ...pub, cookie } }, (res) => {
+        res.on("data", (d: Buffer) => {
+          got += String(d);
+          if (got.endsWith("connected\n\n")) server.emit({ type: "chats.changed" });
+          else {
+            now += SESSION_MS;
+            server.emit({ type: "graph.changed" });
+          }
+        });
+        res.on("error", () => {});
+        res.on("close", () => resolve(got));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    expect(seen).toContain("chats.changed");
+    expect(seen).not.toContain("graph.changed");
+    server.publicServer.close();
   });
 });

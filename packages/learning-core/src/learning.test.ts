@@ -4,13 +4,10 @@ import { choiceKey } from "./tools.ts";
 import {
   decideAfterCheck,
   firstSchedule,
-  goalDone,
   isKnown,
-  isReached,
   nextSchedule,
   planOrder,
   type GoalClaimState,
-  setAsideCount,
 } from "./learning.ts";
 import { parseLhGraph } from "./learnharness.ts";
 import { DEFAULT_PROMPTS, promptHash } from "./prompts.ts";
@@ -39,7 +36,6 @@ describe("graph rules", () => {
   it("measures depth from targets by the longest path", () => {
     const d = depthsFromTargets(["c"], ["a", "b", "c"], edges);
     expect(Object.fromEntries(d)).toEqual({ c: 0, b: 1, a: 2 });
-    // A shortcut a → c doesn't make a shallower.
     expect(depthsFromTargets(["c"], ["a", "b", "c"], [...edges, e("a", "c")]).get("a")).toBe(2);
   });
 
@@ -51,6 +47,9 @@ describe("graph rules", () => {
     expect(normalizeStatement("x'' is the second derivative")).not.toBe(normalizeStatement("x is the second derivative"));
     expect(normalizeStatement('"Energy" is conserved.')).toBe(normalizeStatement("energy is conserved"));
     expect(normalizeStatement("The 'chain rule' composes.")).toBe(normalizeStatement("the chain rule composes"));
+    expect(normalizeStatement("n items can be ordered in n!")).not.toBe(normalizeStatement("n items can be ordered in n"));
+    expect(normalizeStatement("It is (a + b)!.")).toBe(normalizeStatement("It is (a + b)!"));
+    expect(normalizeStatement("Energy is conserved!")).toBe(normalizeStatement("Energy is conserved."));
     expect(normalizeStatement("Light travels FAST.")).toBe(normalizeStatement("light  travels fast"));
   });
 });
@@ -59,40 +58,19 @@ describe("known rule", () => {
   it("needs a positive verdict that isn't a guess", () => {
     expect(isKnown([{ type: "checked_correct", confidence: 5, createdAt: t(1) }])).toBe(true);
     expect(isKnown([{ type: "checked_correct", confidence: 1, createdAt: t(1) }])).toBe(false);
-    // On the 1–5 scale, 1 and 2 are guesses; 3 and up count.
     expect(isKnown([{ type: "checked_correct", confidence: 2, createdAt: t(1) }])).toBe(false);
     expect(isKnown([{ type: "checked_correct", confidence: 3, createdAt: t(1) }])).toBe(true);
     expect(isKnown([{ type: "self_reported", confidence: null, createdAt: t(1) }])).toBe(true);
   });
 
-  it("never counts a 'Where you are' click, and reaches a target only in writing", () => {
+  it("never counts a 'Where you are' click", () => {
     expect(isKnown([{ type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "measure" }])).toBe(false);
-    // A later click doesn't undo what a check showed either.
     expect(
       isKnown([
         { type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "check" },
         { type: "checked_wrong", confidence: 5, createdAt: t(2), cardKind: "measure" },
       ]),
     ).toBe(true);
-    expect(isReached([{ type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "check", written: false }])).toBe(false);
-    expect(isReached([{ type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "probe", written: true }])).toBe(true);
-    expect(isReached([{ type: "self_reported", confidence: null, createdAt: t(1), written: false }])).toBe(true);
-    // A pick can't reach it, but a picked miss still undoes a written pass.
-    expect(
-      isReached([
-        { type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "probe", written: true },
-        { type: "missed", confidence: 4, createdAt: t(2), cardKind: "problem", written: false },
-      ]),
-    ).toBe(false);
-    // A right guess picked from choices still undoes it (it isn't known), like a miss.
-    expect(
-      isReached([
-        { type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "probe", written: true },
-        { type: "recalled", confidence: 1, createdAt: t(2), cardKind: "problem", written: false },
-      ]),
-    ).toBe(false);
-    // An old answer no card could vouch for as written doesn't reach it.
-    expect(isReached([{ type: "checked_correct", confidence: 5, createdAt: t(1), cardKind: "check", written: null }])).toBe(false);
   });
 
   it("uses the latest verdict and ignores later 'taught' entries", () => {
@@ -117,10 +95,8 @@ describe("goal flow", () => {
     target: false,
     parked: false,
     known: false,
-    measured: false,
     ...o,
   });
-  // target T rests on A and B; A rests on L.
   const edges = [e("A", "T"), e("B", "T"), e("L", "A")];
 
   it("plans unknown claims premises first", () => {
@@ -128,10 +104,9 @@ describe("goal flow", () => {
     expect(planOrder(claims, edges)).toEqual(["A", "T"]);
   });
 
-  it("stops at a placed claim like a known one, and doesn't plan or count it", () => {
+  it("stops at a placed claim like a known one, and doesn't plan it", () => {
     const claims = [s("T", { target: true }), s("A", { placed: true }), s("B"), s("L")];
     expect(planOrder(claims, edges)).toEqual(["B", "T"]);
-    expect(setAsideCount(claims, edges)).toBe(0);
   });
 
   it("doesn't plan premises of known claims", () => {
@@ -139,20 +114,15 @@ describe("goal flow", () => {
     expect(planOrder(claims, edges)).toEqual(["B", "T"]);
   });
 
-  it("is done when every target is known or parked", () => {
-    expect(goalDone([s("T", { target: true, parked: true }), s("A")])).toBe(true);
-    expect(goalDone([s("T", { target: true })])).toBe(false);
-  });
-
   it("follows the recheck → propose → park ladder", () => {
-    const base = { known: false, proposals: 0, depth: 1, isProposedPremise: false };
+    const base = { known: false, proposals: 0, backgroundLevels: 0 };
     expect(decideAfterCheck({ ...base, known: true, checkAttempts: 1 })).toEqual({ type: "advance" });
     expect(decideAfterCheck({ ...base, checkAttempts: 1 })).toEqual({ type: "recheck", attempt: 2 });
     expect(decideAfterCheck({ ...base, checkAttempts: 2 })).toEqual({ type: "recheck", attempt: 3 });
     expect(decideAfterCheck({ ...base, checkAttempts: 3 })).toEqual({ type: "propose_premise" });
-    expect(decideAfterCheck({ ...base, checkAttempts: 4, proposals: 2 })).toEqual({ type: "park", reason: "proposals" });
-    expect(decideAfterCheck({ ...base, checkAttempts: 3, depth: 4 })).toEqual({ type: "park", reason: "depth" });
-    expect(decideAfterCheck({ ...base, checkAttempts: 3, isProposedPremise: true })).toEqual({ type: "park", reason: "depth" });
+    expect(decideAfterCheck({ ...base, checkAttempts: 3, backgroundLevels: 1 })).toEqual({ type: "propose_premise" });
+    expect(decideAfterCheck({ ...base, checkAttempts: 4, proposals: 2 })).toEqual({ type: "park" });
+    expect(decideAfterCheck({ ...base, checkAttempts: 3, backgroundLevels: 2 })).toEqual({ type: "park" });
   });
 });
 
@@ -202,7 +172,6 @@ describe("LearnHarness import", () => {
 
   it("refuses a newer graph format", () => {
     expect(() => parseLhGraph({ nodesJsonl: "", chainsJsonl: null, formatJson: '{"version":2}' })).toThrow(/version 2/);
-    // An odd optional field drops that field, not the node (or the chains on it).
     const odd = [
       JSON.stringify({ id: "a", statement: "A holds.", aliases: null, provenance: { chatId: "c", messageId: "m" } }),
       JSON.stringify({ id: "b", statement: "B holds.", aliases: ["Bee", 3], provenance: [{ chatId: "c", messageId: "m" }, "x"] }),
@@ -225,20 +194,6 @@ describe("tools and prompts", () => {
   it("has a stable hash per prompt", () => {
     expect(promptHash(DEFAULT_PROMPTS.core.body)).toBe(promptHash(DEFAULT_PROMPTS.core.body));
     expect(promptHash("a")).not.toBe(promptHash("b"));
-  });
-});
-
-describe("setAsideCount", () => {
-  const st = (claimId: string, o: Partial<{ target: boolean; known: boolean; parked: boolean }> = {}) => ({ claimId, target: false, known: false, parked: false, measured: false, ...o });
-  const edges = [
-    { premiseId: "m", claimId: "t" },
-    { premiseId: "p", claimId: "m" },
-  ];
-  it("counts a parked claim and what's only needed through it", () => {
-    expect(setAsideCount([st("t", { target: true }), st("m", { parked: true }), st("p")], edges)).toBe(2);
-  });
-  it("keeps a set-aside idea listed after the target it served is known (what's only behind it isn't needed)", () => {
-    expect(setAsideCount([st("t", { target: true, known: true }), st("m", { parked: true }), st("p")], edges)).toBe(1);
   });
 });
 

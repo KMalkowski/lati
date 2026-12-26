@@ -36,7 +36,6 @@ export const FILTERS: { id: MapFilter; label: string }[] = [
 export const matchesFilter = (n: GraphNodeView, f: MapFilter) =>
   f === "all" || (f === "due" ? n.due : f === "parked" ? n.status === "parked" : n.status === "unknown" || n.status === "pending");
 
-/** Topic colour token; topics keep their colour by order, "other" stays neutral. */
 export function topicColor(topics: readonly GraphTopicView[], id: string | null): string {
   const i = topics.findIndex((t) => t.id === id);
   if (i < 0 || topics[i]!.kind === "other") return "var(--color-topic-x)";
@@ -69,7 +68,6 @@ interface Camera {
 
 const MIN_K = 0.12;
 const FIT_MIN_K = 0.005;
-/** Zoom at which claim labels are comfortably readable. */
 const READ_K = 1.05;
 const MAX_K = 3;
 const LABEL_PX = 11.5;
@@ -78,9 +76,7 @@ const LABEL_LINE = 14;
 const LABEL_MAX_W = 156;
 const NODE_R = 6.5;
 const LOOSE_R = 4.6;
-/** Screen height of an island caption (name and stats). */
 const CAPTION_PX = 58;
-/** Widest a topic name gets inside a bridge pill before it truncates. */
 const PILL_NAME_MAX = 180;
 
 const nodeR = (p: PlacedNode) => (p.unlinked ? LOOSE_R : NODE_R);
@@ -97,7 +93,6 @@ function textWidth(s: string): number {
   return w;
 }
 
-/** Up to two lines within the label width; the second ends in an ellipsis if it must. */
 function wrap(name: string): string[] {
   if (textWidth(name) <= LABEL_MAX_W) return [name];
   const words = name.split(/\s+/);
@@ -133,7 +128,6 @@ interface Rect {
 }
 const overlaps = (a: Rect, b: Rect) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 
-/** Island-centre-outward radial curve between two claims of the same island; `trim` stops short of the target. */
 function treeEdgePath(island: Island, a: PlacedNode, b: PlacedNode, trim = 0): string {
   const ra = Math.hypot(a.x - island.x, a.y - island.y);
   const rb = Math.hypot(b.x - island.x, b.y - island.y);
@@ -146,7 +140,6 @@ function treeEdgePath(island: Island, a: PlacedNode, b: PlacedNode, trim = 0): s
   return `M${a.x},${a.y} C${c1x},${c1y} ${c2x},${c2y} ${ex},${ey}`;
 }
 
-/** From a claim out through its island's rim, across the bridge, and in through the other rim. */
 function bundledPath(a: PlacedNode, b: PlacedNode, rimA: Point, mid: Point, rimB: Point, trim = 0): string {
   const [ex, ey] = pullBack(rimB.x, rimB.y, b.x, b.y, trim);
   return `M${a.x},${a.y} Q${rimA.x},${rimA.y} ${mid.x},${mid.y} Q${rimB.x},${rimB.y} ${ex},${ey}`;
@@ -157,14 +150,13 @@ function crossEdgePath(a: PlacedNode, b: PlacedNode, via: { x: number; y: number
   return `M${a.x},${a.y} Q${via.x},${via.y} ${ex},${ey}`;
 }
 
-/** Moves the end point (x, y) back toward its last control point by `by`, along the curve's final direction. */
 function pullBack(cx0: number, cy0: number, x: number, y: number, by: number): [number, number] {
   if (by === 0) return [x, y];
   const d = Math.hypot(x - cx0, y - cy0) || 1;
   return [x - ((x - cx0) / d) * by, y - ((y - cy0) / d) * by];
 }
 
-export interface IslandMapProps {
+interface IslandMapProps {
   view: GraphView;
   focus: string | null;
   selected: string | null;
@@ -174,13 +166,9 @@ export interface IslandMapProps {
   onFocus: (topicId: string | null) => void;
   onSelect: (claimId: string | null) => void;
   onCrossLinks: (on: boolean) => void;
-  /** Screen space the toolbar covers at the top of the canvas. */
   insetTop?: number;
-  /** Screen space an overlay (the claim panel) covers on the right. */
   insetRight?: number;
-  /** Opened from a goal's plan: light that goal's claims and ring its targets. */
   goalLinked?: boolean;
-  /** A right-click on an idea or an island, at that point on screen. */
   onMenu?: (target: MapMenuTarget, x: number, y: number) => void;
 }
 
@@ -196,7 +184,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
   const camRef = useRef(cam);
   camRef.current = cam;
   const anim = useRef<number | null>(null);
-  /** Where the camera is heading (equal to `cam` when nothing is animating). */
+  // Where the camera is heading; equals `cam` when nothing is animating.
   const goal = useRef<Camera>(cam);
   const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
   const [unlinkedOpen, setUnlinkedOpen] = useState<string | null>(null);
@@ -212,7 +200,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
   }, []);
 
   const aspect = size.w > 0 && size.h > 0 ? Math.min(2.2, Math.max(0.8, size.w / size.h)) : 1.5;
-  // Re-arrange only when the graph's shape changes (not on every refresh) or the pane changes shape a lot.
+  // Only the graph's shape re-arranges the map, not every refresh.
   const aspectBucket = Math.round(aspect * 2) / 2;
   const shape = useMemo(
     () => `${view.topics.map((t) => t.id).join("\u0000")}|${view.nodes.map((n) => `${n.id}:${n.topicId}:${n.links}`).join(",")}|${view.edges.map((e) => `${e.premiseId}>${e.claimId}`).join(",")}`,
@@ -239,13 +227,11 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
   const topicById = useMemo(() => new Map(view.topics.map((t) => [t.id, t])), [view]);
   const color = useCallback((topicId: string | null) => topicColor(view.topics, topicId), [view.topics]);
 
-  // ─── Camera ────────────────────────────────────────────────────────────
   const fitTo = useCallback(
     (b: IslandLayout["bounds"], animate: boolean, pad = 48) => {
       if (size.w === 0 || size.h === 0) return;
       const bw = Math.max(1, b.maxX - b.minX);
       const bh = Math.max(1, b.maxY - b.minY);
-      // Leave room for the toolbar and the topmost captions above, and the legend below.
       const top = insetTop + CAPTION_PX;
       const bottom = 52;
       const w = size.w - insetRight;
@@ -280,7 +266,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
   };
 
   const focusIsland = focus ? layout.islands.get(focus) : undefined;
-  // From a goal's plan with no island chosen, frame just the islands that hold the goal's claims.
   const goalBounds = useMemo(() => {
     if (!goalLinked) return null;
     const ids = new Set(view.nodes.filter((n) => n.inGoal).map((n) => n.topicId ?? "other"));
@@ -289,8 +274,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     const bs = list.map(islandBounds);
     return { minX: Math.min(...bs.map((b) => b.minX)), minY: Math.min(...bs.map((b) => b.minY)), maxX: Math.max(...bs.map((b) => b.maxX)), maxY: Math.max(...bs.map((b) => b.maxY)) };
   }, [goalLinked, view.nodes, layout]);
-  // In goal view on the overview, islands holding none of the goal's claims step back.
-  // (Only while nothing else is asked for: a selection, search or filter lights its own claims anywhere.)
   const goalIslands = useMemo(
     () => (goalLinked && !selected && !query.trim() && filter === "all" && view.nodes.some((n) => n.inGoal) ? new Set(view.nodes.filter((n) => n.inGoal).map((n) => n.topicId ?? "other")) : null),
     [goalLinked, view.nodes, selected, query, filter],
@@ -300,8 +283,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     [fitTo, focusIsland, layout.bounds, goalBounds],
   );
 
-  // Keep the selected claim and its path on screen at a zoom where they can be named, with room for
-  // their labels, judged against where the camera is heading.
   const revealSelected = useCallback(
     (animate: boolean) => {
       if (!selected || !layout.nodes.has(selected)) return;
@@ -332,12 +313,9 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
         const k = Math.min((w - 2 * padX) / Math.max(1, maxX - minX), (size.h - top - 52 - 2 * padY) / Math.max(1, maxY - minY));
         return { minX, minY, maxX, maxY, k };
       };
-      // The whole path if it can be read; otherwise the claim and what it directly links to (the rest stays lit).
       let frame = ids;
       let frameBox = boxOf(ids);
       if (frameBox.k < READ_K * 0.85) {
-        // The claim and its direct links; if even those can't be read together, the nearest of them that can
-        // (the panel lists the rest, one click away).
         const me = layout.nodes.get(selected)!;
         const near = view.edges
           .flatMap((e) => (e.premiseId === selected ? [e.claimId] : e.claimId === selected ? [e.premiseId] : []))
@@ -352,7 +330,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       }
       if (!frame.some(off) && c.k >= READ_K * 0.85) return;
       const { minX, minY, maxX, maxY } = frameBox;
-      // Zoom in to reading size if the frame fits there, never past what fits, and never out past the user's zoom unless needed.
       const fitK = frameBox.k;
       const k = Math.max(FIT_MIN_K, Math.min(fitK, Math.max(c.k, READ_K)));
       autoMoved.current = true;
@@ -361,12 +338,9 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     [selected, layout, view.edges, size.w, size.h, insetTop, insetRight, focus],
   );
 
-  // Frame the focused island (or everything) when the focus changes, a topic appears or goes, or the
-  // window resizes. A data refresh alone never moves the camera, so exploring isn't interrupted.
+  // A data refresh alone never moves the camera, so exploring isn't interrupted.
   const framed = useRef<{ focus: string | null; goal: string | null; islands: number; w: number; h: number; top: number; right: number } | null>(null);
-  /** The camera was last moved by the map (to show a selection), not by the user. */
   const autoMoved = useRef(false);
-  /** The user has panned or zoomed since the last fit. */
   const userMoved = useRef(false);
   useEffect(() => {
     if (size.w === 0) return;
@@ -374,7 +348,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     const goalKey = goalLinked ? (view.goal?.id ?? "goal") : null;
     framed.current = { focus, goal: goalKey, islands: layout.islands.size, w: size.w, h: size.h, top: insetTop, right: insetRight };
     if (prev && prev.focus === focus && prev.goal === goalKey && prev.islands === layout.islands.size && prev.w === size.w && prev.h === size.h) {
-      // Only the chrome moved. Untouched view: refit. Otherwise follow the toolbar by its change in height.
       if (prev.top !== insetTop) {
         if (!userMoved.current) fitCurrent(false);
         else {
@@ -382,7 +355,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
           flyTo({ ...c, y: c.y + (insetTop - prev.top) }, false);
         }
       }
-      // The panel closed after the map moved itself to show a selection: settle back.
       if (prev.right > 0 && insetRight === 0 && autoMoved.current) fitCurrent(true);
       return;
     }
@@ -390,18 +362,16 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     fitCurrent(animate);
     autoMoved.current = false;
     userMoved.current = false;
-    // Keep a chosen claim's path in view after any refit.
     revealSelected(animate);
   }, [focus, layout, size.w, size.h, insetTop, insetRight, goalLinked, view.goal?.id]);
 
-  // Reveal on selection, and when a claim the server just added (past the size cap) appears.
   const selectedPlaced = selected !== null && layout.nodes.has(selected);
   const revealedOnce = useRef(false);
   useEffect(() => {
     if (size.w === 0) return;
     if (!revealedOnce.current) {
       revealedOnce.current = true;
-      if (framed.current !== null) return; // the first framing already showed it
+      if (framed.current !== null) return;
     }
     revealSelected(true);
   }, [selected, selectedPlaced, size.w > 0]);
@@ -436,12 +406,11 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     setCam(next);
   };
 
-  // Wheel: pinch (ctrl) or ⌘-scroll zooms; plain scrolling pans, as in other macOS canvases.
+  // A trackpad pinch arrives as ctrl+wheel; plain scrolling pans, as in other macOS canvases.
   useEffect(() => {
     const el = box.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      // Lists over the map (the unlinked list) scroll normally.
       if (e.target instanceof Element && e.target.closest("[data-map-scroll]")) return;
       e.preventDefault();
       if (anim.current !== null) {
@@ -466,13 +435,39 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     return () => el.removeEventListener("wheel", onWheel);
   }, []);
 
-  // Drag to pan; a press that doesn't move is a click.
   const drag = useRef<{ x: number; y: number; cx: number; cy: number; moved: boolean } | null>(null);
+  const touches = useRef(new Map<number, { x: number; y: number }>());
+  const pinch = useRef<number | null>(null);
+  const spread = () => {
+    const [a, b] = [...touches.current.values()];
+    return a && b ? { d: Math.hypot(a.x - b.x, a.y - b.y), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : null;
+  };
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
+    if (e.pointerType === "touch") {
+      touches.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.current.size === 2) {
+        pinch.current = spread()?.d ?? null;
+        stopFlight();
+        setHover(null);
+        if (drag.current) drag.current.moved = true;
+        (e.currentTarget as Element).setPointerCapture(e.pointerId);
+        return;
+      }
+    }
     drag.current = { x: e.clientX, y: e.clientY, cx: camRef.current.x, cy: camRef.current.y, moved: false };
   };
   const onPointerMove = (e: React.PointerEvent) => {
+    if (e.pointerType === "touch" && touches.current.has(e.pointerId)) {
+      touches.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const s = pinch.current !== null ? spread() : null;
+      if (s && pinch.current) {
+        const rect = (e.currentTarget as Element).getBoundingClientRect();
+        if (s.d > 0) zoomAt(s.d / pinch.current, s.x - rect.left, s.y - rect.top);
+        pinch.current = s.d;
+        return;
+      }
+    }
     const d = drag.current;
     if (!d) return;
     const dx = e.clientX - d.x;
@@ -491,17 +486,24 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     }
   };
   const wasDrag = () => drag.current?.moved === true;
-  const onPointerUp = () => {
+  const onPointerUp = (e: React.PointerEvent) => {
+    touches.current.delete(e.pointerId);
+    if (pinch.current !== null) {
+      pinch.current = null;
+      const [rest] = [...touches.current.values()];
+      if (rest) {
+        drag.current = { x: rest.x, y: rest.y, cx: camRef.current.x, cy: camRef.current.y, moved: true };
+        return;
+      }
+    }
     setDragging(false);
     setTimeout(() => (drag.current = null), 0);
   };
 
-  // ─── Emphasis: selection path, search and filter ───────────────────────
   const trail = useMemo(() => (selected && nodeById.has(selected) ? trailOf(selected, view.edges) : null), [selected, view.edges, nodeById]);
   const path = trail?.all ?? null;
   const q = query.trim().toLowerCase();
   const matches = useMemo(() => {
-    // From a goal's plan with nothing else asked for: the goal's own claims stand out.
     if (!q && filter === "all") return goalLinked && view.nodes.some((n) => n.inGoal) ? new Set(view.nodes.filter((n) => n.inGoal).map((n) => n.id)) : null;
     const s = new Set<string>();
     for (const n of view.nodes) {
@@ -511,7 +513,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     }
     return s;
   }, [view.nodes, q, filter, goalLinked]);
-  // A selected path and search/filter matches both stay visible; the path gets the stronger emphasis.
   const lit = useCallback((id: string) => (path || matches ? Boolean(path?.has(id) || matches?.has(id)) : true), [path, matches]);
   const degree = useMemo(() => {
     const d = new Map<string, number>();
@@ -521,7 +522,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     }
     return d;
   }, [view.edges]);
-  // Landmarks first: most connected, then known.
   const ranked = useMemo(
     () =>
       [...layout.nodes.values()]
@@ -536,7 +536,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     return m;
   }, [layout]);
 
-  // Where each island's caption sits on screen (name above, stats below), estimated from its text.
   const captionRect = useCallback(
     (id: string): Rect => {
       const i = layout.islands.get(id)!;
@@ -545,7 +544,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const half = Math.max(textWidth(t?.name ?? "") * 1.18 + 44, textWidth(stats)) / 2 + 10;
       let ix = i.x * cam.k + cam.x;
       let top = (i.y - i.r) * cam.k + cam.y;
-      // The focused island's caption stays on screen even when a selection pulls the camera away.
       if (focus === id) {
         ix = Math.min(Math.max(ix, half + 8), Math.max(half + 8, size.w - insetRight - half - 8));
         top = Math.max(top, insetTop + CAPTION_PX);
@@ -555,7 +553,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     [layout, topicById, cam, unlinkedCount, focus, size.w, insetRight, insetTop],
   );
 
-  // Bridge pill size, from its text: "N links", or "N links to <topic>" when one end is focused.
   const pillHalf = useCallback(
     (b: IslandLayout["bridges"][number], compact = false) => {
       const other = compact ? null : focus === b.a ? b.b : focus === b.b ? b.a : null;
@@ -566,11 +563,9 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     [focus, topicById],
   );
 
-  // Bridge pills in screen space, slid along each bridge until clear of the island captions, and kept on screen.
   const pills = useMemo(() => {
     const out = new Map<string, { x: number; y: number; anchor: { x: number; y: number }; half: number; compact: boolean; hidden: boolean }>();
     const placedPills: Rect[] = [];
-    // Claims a pill must not cover: those in view and not faded out.
     const dots: Rect[] = [];
     for (const p of layout.nodes.values()) {
       if (focus !== null && p.topicId !== focus && !path?.has(p.id)) continue;
@@ -585,13 +580,11 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const ay = b.pa.y * cam.k + cam.y;
       const bx = b.pb.x * cam.k + cam.x;
       const by = b.pb.y * cam.k + cam.y;
-      // Only captions actually showing matter (in focus, the other island's caption is hidden).
       const captionRects = [b.a, b.b].filter((id) => focus === null || focus === id).map((id) => captionRect(id));
       const len = Math.hypot(bx - ax, by - ay) || 1;
       const nx = -(by - ay) / len;
       const ny = (bx - ax) / len;
       const named = focus === b.a || focus === b.b;
-      // Try along the bridge (full, then compact), then a short step to the side; never far from the bridge.
       const along: [number, number][] = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9].map((t) => [t, 0]);
       const aside: [number, number][] = [1, -1].flatMap((side) => [60, 90, 120].map((off) => [0.5, side * off] as [number, number]));
       const forms = named ? [false, true] : [false];
@@ -599,7 +592,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const clampY = (y: number) => Math.min(Math.max(y, insetTop + 14), size.h - 64);
       const fits = (x: number, y: number, h: number) => {
         const r = { x0: x - h, y0: y - 14, x1: x + h, y1: y + 14 };
-        // The pill's centre stays off the islands (it may overlap a rim a little), and it never covers a claim or caption.
         const onIsland = [...layout.islands.values()].some((i) => Math.hypot(x - (i.x * cam.k + cam.x), y - (i.y * cam.k + cam.y)) < i.r * cam.k + 4);
         return !onIsland && !dots.some((d) => overlaps(d, r)) && !captionRects.some((c) => overlaps(c, r)) && !placedPills.some((other) => overlaps(other, r));
       };
@@ -608,7 +600,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
         for (const compact of forms) {
           const h = pillHalf(b, compact);
           for (const [t, off] of spots) {
-            // Judge each spot where it would really land, after keeping it on screen.
             const x = clampX(ax + (bx - ax) * t + nx * off, h);
             const y = clampY(ay + (by - ay) * t + ny * off);
             if (fits(x, y, h)) {
@@ -618,7 +609,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
           }
         }
       }
-      // A bridge entirely off screen, or with nowhere clear to put its pill, shows no pill (the toolbar's Cross-links still works).
       const mx = (ax + bx) / 2;
       const my = (ay + by) / 2;
       const w0 = size.w - insetRight;
@@ -633,18 +623,16 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     return out;
   }, [layout, cam, captionRect, pillHalf, size.w, size.h, insetTop, insetRight, focus, path]);
 
-  // ─── Labels, placed in screen space every frame ────────────────────────
   const labels = useMemo(() => {
     if (size.w === 0) return [] as PlacedLabel[];
     const { k, x: ox, y: oy } = cam;
     const detailed = focus !== null || k >= 1.05;
     const w0 = size.w - insetRight;
-    // Hard limits: the toolbar, the legend, the zoom controls and the panel.
+    // The legend, then the zoom controls.
     const blocked: Rect[] = [
       { x0: 0, y0: size.h - 52, x1: Math.min(w0, 640), y1: size.h },
       { x0: w0 - 56, y0: size.h - 120, x1: w0, y1: size.h },
     ];
-    // Captions and bridge pills sit on top of the canvas, so labels never go under them.
     for (const i of layout.islands.values()) if (focus === null || focus === i.topicId) blocked.push(captionRect(i.topicId));
     for (const b of layout.bridges) {
       if (focus !== null && focus !== b.a && focus !== b.b) continue;
@@ -652,9 +640,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       if (!hidden) blocked.push({ x0: sx - half, y0: sy - 14, x1: sx + half, y1: sy + 14 });
     }
     const inBounds = (r: Rect) => r.x0 >= 4 && r.x1 <= w0 - 4 && r.y0 >= insetTop - 8 && r.y1 <= size.h - 4 && !blocked.some((b) => overlaps(b, r));
-    // Soft limits: things already drawn that labels shouldn't cover.
     const taken: Rect[] = [];
-    // Labels don't cover the claims they sit beside (dimmed claims don't count), or island cores.
     for (const p of layout.nodes.values()) {
       if (focus && p.topicId !== focus && !path?.has(p.id)) continue;
       if ((path || matches) && !lit(p.id)) continue;
@@ -669,7 +655,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const r = i.coreR * k + 4;
       taken.push({ x0: sx - r, y0: sy - r, x1: sx + r, y1: sy + r });
     }
-    // Nor cross an island's progress ring.
     const rims = [...layout.islands.values()].map((i) => ({ x: i.x * k + ox, y: i.y * k + oy, r: i.r * k }));
     const crossesRim = (rect: Rect) =>
       rims.some(({ x, y, r }) => {
@@ -685,22 +670,20 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       if (sx < -40 || sy < -40 || sx > w0 + 40 || sy > size.h + 40) continue;
       let prio: number;
       if (p.id === selected) prio = 1e6;
-      else if (trail?.direct.has(p.id)) prio = 2e5 + d; // what the panel lists comes first
+      else if (trail?.direct.has(p.id)) prio = 2e5 + d;
       else if (path?.has(p.id)) prio = 1e5 + d;
       else if (focus && p.topicId !== focus) continue;
       else if (matches?.has(p.id)) prio = 1e4 + d;
       else if (path) continue;
-      else if (matches || !detailed) continue; // the overview shows islands, not claim names
-      else prio = p.unlinked ? d : 1e3 + d; // the tree before the orbit
+      else if (matches || !detailed) continue;
+      else prio = p.unlinked ? d : 1e3 + d;
       candidates.push({ p, prio });
     }
     candidates.sort((a, b) => b.prio - a.prio);
     const out: PlacedLabel[] = [];
     const placed: Rect[] = [];
-    // Claims a fallback label must never cover.
     const brightDots: { id: string; rect: Rect }[] = [];
     for (const p of layout.nodes.values()) {
-      // Lit claims (the selected path, or what search/filter lights) stay uncovered by fallback labels.
       if (!lit(p.id) || (focus && p.topicId !== focus && !path?.has(p.id))) continue;
       const sx = p.x * k + ox;
       const sy = p.y * k + oy;
@@ -715,7 +698,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const sx = p.x * k + ox;
       const sy = p.y * k + oy;
       const side = nodeR(p) * k + 6;
-      const gap = nodeR(p) * k + 3; // above and below, labels hug their dot
+      const gap = nodeR(p) * k + 3;
       const cos = Math.cos(p.angle);
       const sin = Math.sin(p.angle);
       type Spot = { anchor: PlacedLabel["anchor"]; x: number; top: number };
@@ -730,7 +713,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const outSide = cos >= 0 ? right : left;
       const inSide = cos >= 0 ? left : right;
       const outVert = sin < 0 ? above : below;
-      // Beside the dot reads best; orbit claims sit near the rim, so theirs go inward.
       const order = p.unlinked
         ? [inSide, outVert === above ? below : above, outSide, outVert]
         : Math.abs(cos) < 0.3
@@ -740,22 +722,19 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const rectOf = ({ anchor, x, top }: Spot): Rect =>
         anchor === "start" ? { x0: x - 2, y0: top - 1, x1: x + w + 2, y1: top + h + 1 } : anchor === "end" ? { x0: x - w - 2, y0: top - 1, x1: x + 2, y1: top + h + 1 } : { x0: x - w / 2 - 2, y0: top - 1, x1: x + w / 2 + 2, y1: top + h + 1 };
       const clear = (rect: Rect) => !taken.some((t) => overlaps(t, rect));
-      // Fallbacks keep a small gap from other labels, so two never stack into one block, and stay off bright claims.
       const pad = (r: Rect, by: number): Rect => ({ x0: r.x0 - by, y0: r.y0 - by, x1: r.x1 + by, y1: r.y1 + by });
       const apart = (rect: Rect, by: number) => !placed.some((t) => overlaps(t, pad(rect, by)));
       const clearOfLabels = (sp: Spot, rect: Rect) => apart(owned(sp, rect), 3) && !brightDots.some((d) => d.id !== p.id && overlaps(d.rect, owned(sp, rect)));
       const diagonal = (sp: Spot) => sp === aboveRight || sp === aboveLeft || sp === belowRight || sp === belowLeft;
-      // A label centred above or below must not also sit right against the next dot over, or it's unclear whose it is.
+      // Not right beside the next dot either, or it's unclear whose label it is.
       const owned = (sp: Spot, rect: Rect) => {
         if (sp === right || sp === left) return rect;
         const v = sp.top < sy ? { ...rect, y0: rect.y0 - 8 } : { ...rect, y1: rect.y1 + 8 };
-        // A diagonal label must not start right beside another dot either, or it reads as that dot's name.
         if (sp.anchor === "start") return { ...v, x0: v.x0 - 14 };
         if (sp.anchor === "end") return { ...v, x1: v.x1 + 14 };
         return v;
       };
-      // Strict first. The chosen claim and its path may cross a ring. Its direct neighbours may sit over
-      // faded claims. The chosen claim is always named.
+      // Strict first; path labels may cross a ring, neighbours may cover faded claims, the chosen one always shows.
       const spot =
         spots.find((sp) => !diagonal(sp) && inBounds(rectOf(sp)) && clear(owned(sp, rectOf(sp))) && apart(rectOf(sp), 3) && !crossesRim(rectOf(sp))) ??
         (prio >= 1e5 ? spots.find((sp) => inBounds(rectOf(sp)) && clear(pad(rectOf(sp), 4))) : undefined) ??
@@ -770,12 +749,10 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     return out;
   }, [cam, size.w, size.h, layout, ranked, nodeById, focus, selected, path, trail, matches, insetTop, insetRight, pills, pillHalf, captionRect, lit]);
 
-  // Node callbacks read the latest camera and pane through a ref: the memoised node layer
-  // doesn't re-render on every resize, so closing over props would go stale.
+  // The memoised node layer doesn't re-render with these, so its callbacks read them through a ref.
   const latest = useRef({ size, insetTop, insetRight, selected, layout, onSelect });
   latest.current = { size, insetTop, insetRight, selected, layout, onSelect };
   const onKeyFocusStable = useCallback((id: string) => {
-    // Tabbing to a claim off screen (or under the panel) brings it into view.
     const { size: sz, insetTop: top, insetRight: right, layout: l } = latest.current;
     const p = l.nodes.get(id);
     if (!p) return;
@@ -792,7 +769,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     pick(id === sel ? null : id);
   }, []);
 
-  // ─── Rendering ─────────────────────────────────────────────────────────
   const hovered = hover ? nodeById.get(hover.id) : undefined;
   const onBackground = () => {
     if (wasDrag()) return;
@@ -863,7 +839,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
             onMenu={onMenuStable}
           />
         </g>
-        {/* A pill that had to step off its bridge keeps a short leader back to it. */}
         <g className="pointer-events-none">
           {layout.bridges.map((b) => {
             const pill = pills.get(b.key)!;
@@ -873,7 +848,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
           })}
         </g>
         <g className="pointer-events-none">
-          {/* The chosen claim's label, and its path's, sit on a solid backing, so links running past never strike through them. */}
           {labels
             .filter((l) => l.tone === "selected" || (l.tone === "strong" && path !== null))
             .map((l) => {
@@ -905,7 +879,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
         </g>
       </svg>
 
-      {/* Island captions and bridge pills live in screen space so they stay crisp and clickable. */}
+      {/* HTML in screen space, so captions and pills stay crisp and clickable. */}
       {[...layout.islands.values()].map((i) => {
         const t = topicById.get(i.topicId)!;
         const hidden = focus !== null && focus !== i.topicId;
@@ -1056,7 +1030,6 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
 
 const cssId = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, "_");
 
-/** SVG arc from fraction `from` to `to` of a full turn, clockwise from 12 o'clock. */
 function arc(cx0: number, cy0: number, r: number, from: number, to: number): string {
   const span = Math.min(to - from, 0.9999);
   const a0 = -Math.PI / 2 + from * 2 * Math.PI;
@@ -1068,8 +1041,7 @@ function arc(cx0: number, cy0: number, r: number, from: number, to: number): str
   return `M${x0},${y0} A${r},${r} 0 ${span > 0.5 ? 1 : 0} 1 ${x1},${y1}`;
 }
 
-
-export function statusText(n: GraphNodeView): string {
+function statusText(n: GraphNodeView): string {
   if (n.status === "pending") return "Being added";
   const due = n.due ? " · due for review" : "";
   if (n.status === "parked") return `Still to crack${due}`;
@@ -1135,8 +1107,6 @@ function Legend() {
   );
 }
 
-// ─── SVG layers (memoised: they don't move with the camera) ──────────────
-
 const IslandShape = memo(function IslandShape({
   island: i,
   topic,
@@ -1157,7 +1127,6 @@ const IslandShape = memo(function IslandShape({
     e.stopPropagation();
     onMenu({ topicId: i.topicId }, e.clientX, e.clientY);
   };
-  // Known and current, then due (which Practice will bring back), as shares of the topic.
   const dueKnown = topic.dueKnown;
   const known = topic.claims ? (topic.known - dueKnown) / topic.claims : 0;
   const due = topic.claims ? dueKnown / topic.claims : 0;
@@ -1169,13 +1138,11 @@ const IslandShape = memo(function IslandShape({
         <circle key={d} cx={i.x} cy={i.y} r={r} vectorEffect="non-scaling-stroke" style={{ fill: "none", stroke: "var(--color-line-strong)", strokeWidth: 1, strokeDasharray: "2 5" }} className="pointer-events-none" />
       ))}
       {i.orbitR !== null && <circle cx={i.x} cy={i.y} r={i.orbitR} vectorEffect="non-scaling-stroke" style={{ fill: "none", stroke: "var(--color-line)", strokeWidth: 1 }} className="pointer-events-none" />}
-      {/* Progress ring: known (topic colour), then due (amber), on a quiet track. Real arcs, so they stay true at any zoom. */}
       <g className="pointer-events-none" style={{ fill: "none" }}>
         <circle cx={i.x} cy={i.y} r={i.r} vectorEffect="non-scaling-stroke" style={{ stroke: "var(--color-line-strong)", strokeWidth: 1.5 }} />
         {known > 0 && <path d={arc(i.x, i.y, i.r, 0, known)} vectorEffect="non-scaling-stroke" style={{ stroke: color, strokeWidth: 3, strokeLinecap: "round" }} />}
         {due > 0 && <path d={arc(i.x, i.y, i.r, known, known + due)} vectorEffect="non-scaling-stroke" style={{ stroke: "var(--color-map-due)", strokeWidth: 3, strokeLinecap: "round" }} />}
       </g>
-      {/* Branches start at the core: core → junction → each branch's foundations. */}
       <g className="pointer-events-none" style={{ stroke: color, strokeOpacity: 0.28, fill: "none" }}>
         {i.branches.map((b, j) => (
           <line key={j} x1={i.x} y1={i.y} x2={b.junction.x} y2={b.junction.y} vectorEffect="non-scaling-stroke" strokeWidth={1.2} />
@@ -1272,7 +1239,6 @@ const CrossEdges = memo(function CrossEdges({
         const onPath = trail !== null && onTrail(trail, e);
         if (!show && !onPath) return null;
         const bridge = bridgeOf.get(pairKey(a.topicId, b.topicId));
-        // Fan the links slightly where they enter and leave each island, so the bundle doesn't become one thick line.
         const fan = (rim: Point, island: string) => {
           if (!bridge) return rim;
           const list = bridge.edges;
@@ -1292,7 +1258,6 @@ const CrossEdges = memo(function CrossEdges({
             d={d}
             vectorEffect="non-scaling-stroke"
             markerEnd={onPath ? "url(#map-arrow)" : undefined}
-            // On the path the link is solid (colour and arrowhead already mark it); dashes are for the quiet cross-links view.
             style={{
               stroke: onPath ? "var(--color-ink)" : color(a.topicId),
               strokeOpacity: onPath ? 0.8 : dimAll && !(lit(e.premiseId) && lit(e.claimId)) ? 0.07 : focus !== null && a.topicId !== focus && b.topicId !== focus ? 0.1 : 0.5,
@@ -1364,7 +1329,7 @@ const Nodes = memo(
               }}
               onPointerLeave={() => onHover(null, 0, 0)}
             >
-              {/* A generous invisible target, so small dots are easy to hit. */}
+              {/* An invisible target, so small dots are easy to hit. */}
               <circle cx={p.x} cy={p.y} r={r + 7} style={{ fill: "transparent" }} />
               {n.status === "known" && <circle cx={p.x} cy={p.y} r={r * 2.6} style={{ fill: `url(#halo-${cssId(p.topicId)})` }} className="pointer-events-none" />}
               {n.inGoal && goalLinked && p.id !== selected && (

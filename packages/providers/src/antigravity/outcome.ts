@@ -4,15 +4,9 @@ import { DatabaseSync } from "node:sqlite";
 import type { FailureClass } from "@lati/contracts";
 import { APP_DATA_DIR, SESSION_ID } from "./profile.ts";
 
-/**
- * agy reports an upstream API failure as an ordinary assistant message, then `end_turn`. Its session log ends that
- * turn with an error step, so the outcome is read from there: only the last step this prompt added, read-only.
- * Ported from T3 Code's `AntigravityTurnOutcome`.
- */
+/** agy reports an upstream failure as an ordinary message, then `end_turn`: only its session log shows it. */
 
-// CORTEX_STEP_TYPE_ERROR_MESSAGE.
 const ERROR_STEP_TYPE = 17;
-// CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 const API_ERROR = /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
@@ -29,7 +23,7 @@ const UNIT_MS: Record<string, number> = { ns: 1e-6, us: 1e-3, µs: 1e-3, μs: 1e
 
 export const FALLBACK_MESSAGE = "Antigravity stopped this turn because of an error.";
 
-export interface TurnOutcomeFailure {
+interface TurnOutcomeFailure {
   failure: FailureClass;
   message: string;
   sessionLost?: boolean;
@@ -41,7 +35,7 @@ interface LastStep {
   reachedModel: boolean;
 }
 
-/** The session's log file, if it's a regular file inside the profile with no link on the way. */
+/** No link on the way, so only a log inside Lati's profile is read. */
 function logFile(profile: string, sessionId: string): string | null {
   if (!SESSION_ID.test(sessionId)) return null;
   const segments = [APP_DATA_DIR, "conversations", `${sessionId}.db`];
@@ -76,7 +70,6 @@ function readSteps<A>(file: string, read: (db: DatabaseSync) => A): A | undefine
   }
 }
 
-/** The index of the session's last step before the prompt (−1 when there's none yet); null when it can't be read. */
 export function baseline(profile: string, sessionId: string): number | null {
   const file = logFile(profile, sessionId);
   if (!file) return null;
@@ -117,7 +110,6 @@ function resetText(text: string, now: Date): string {
   return at ? ` It resets at ${at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.` : "";
 }
 
-/** The failure an error step (or a `refusal`) means, or null for a clean turn. */
 export function classify(stopReason: string, step: LastStep | undefined, now = new Date()): TurnOutcomeFailure | null {
   const errorText = step?.type === ERROR_STEP_TYPE ? new TextDecoder().decode(step.payload ?? new Uint8Array()) : undefined;
   if (errorText === undefined && stopReason !== "refusal") return null;
@@ -145,7 +137,6 @@ export function classify(stopReason: string, step: LastStep | undefined, now = n
   return { failure: "provider_error", message: message!.trim() || FALLBACK_MESSAGE };
 }
 
-/** After the prompt: the failure its last step means, or null. A log that can't be read reports nothing. */
 export function outcome(profile: string, sessionId: string, base: number | null, stopReason: string): TurnOutcomeFailure | null {
   const step = base === null ? undefined : lastStepAfter(profile, sessionId, base);
   return classify(stopReason, step);

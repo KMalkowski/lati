@@ -1,16 +1,20 @@
+import { execFile } from "node:child_process";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeTheme, safeStorage, session, shell } from "electron";
 import { IPC_EVENT, IPC_INVOKE, type RpcMethod, type ServerEvent } from "@lati/contracts";
 import { Antigravity, ClaudeProvider } from "@lati/providers";
 import { Effect, Layer, ManagedRuntime } from "effect";
+import { readMaterial } from "./material.ts";
 import { Lati, type LatiApp, RpcError } from "./server/app.ts";
+import { Devices } from "./server/devices.ts";
 import { loadShellEnv } from "./server/shell-env.ts";
 
 const DEV_URL = app.isPackaged ? undefined : process.env.LATI_DEV_URL;
 const isDev = Boolean(DEV_URL);
 const INDEX_FILE = path.join(import.meta.dirname, "..", "..", "web", "dist", "index.html");
-/** The one document the app may show and accept IPC from (hash routes aside). */
+/** The one document the app may show and accept IPC from. */
 const APP_URL = DEV_URL ? new URL(DEV_URL).href : pathToFileURL(INDEX_FILE).href;
 const isAppUrl = (url: string): boolean => {
   try {
@@ -23,14 +27,12 @@ const isAppUrl = (url: string): boolean => {
 };
 
 app.setName("Lati");
-// One Lati per Mac: a second process would treat the first one's running jobs as crashed,
-// so it exits before any startup code runs (app.quit() alone is asynchronous).
+// A second process would treat the first one's running jobs as crashed, and app.quit() alone is asynchronous.
 const isPrimary = app.requestSingleInstanceLock();
 if (!isPrimary) app.exit(0);
 app.on("second-instance", () => showWindow());
 let mainWindow: BrowserWindow | null = null;
 
-/** The app window, reopened if it was closed (macOS keeps the app running without one). */
 function showWindow(): BrowserWindow | null {
   if (!app.isReady() || !lati) return null;
   if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createWindow();
@@ -55,7 +57,7 @@ function createWindow(): BrowserWindow {
     title: "Lati",
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 16, y: 18 },
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#121211" : "#efefec",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#131412" : "#fbfcf9",
     show: false,
     webPreferences: {
       preload: path.join(import.meta.dirname, "preload.cjs"),
@@ -70,7 +72,7 @@ function createWindow(): BrowserWindow {
     if (mainWindow === win) mainWindow = null;
   });
 
-  // Links open in the browser; the app window never navigates away.
+  // A page with Lati's bridge never navigates away: links open in the browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) void shell.openExternal(url);
     return { action: "deny" };
@@ -86,15 +88,12 @@ function createWindow(): BrowserWindow {
   if (DEV_URL) void win.loadURL(`${DEV_URL}#${route}`);
   else void win.loadFile(INDEX_FILE, { hash: route });
 
-  // Dev tool: LATI_SCREENSHOT=/path.png captures the window once loaded, then quits. Not in packaged builds.
   const shot = app.isPackaged ? undefined : process.env.LATI_SCREENSHOT;
   if (shot) {
     win.webContents.once("did-finish-load", () => {
       setTimeout(async () => {
-        // LATI_SCREENSHOT_JS runs in the page first (say, to click an option), so interactive states can be captured.
         const js = process.env.LATI_SCREENSHOT_JS;
         if (js) {
-          // A failing script still gets its screenshot (and the app still quits); the error goes to the log.
           await win.webContents.executeJavaScript(js).catch((error: unknown) => console.error("LATI_SCREENSHOT_JS failed:", error));
           await new Promise((r) => setTimeout(r, 400));
         }
@@ -127,7 +126,7 @@ function buildMenu(): void {
     {
       label: "File",
       submenu: [
-        { label: "New Goal", accelerator: "Cmd+N", click: () => emitNavigate("/") },
+        { label: "New Goal", accelerator: "Cmd+N", click: () => emitNavigate("/new") },
         { type: "separator" },
         { role: "close" },
       ],
@@ -162,43 +161,53 @@ function emitNavigate(to: string): void {
 }
 
 function hardenSessions(): void {
-  // The CSP lives in the built index.html as a meta tag (apps/web/vite.config.ts):
-  // header hooks don't apply to file:// pages, so that tag is the source of truth.
+  // Header hooks don't apply to file:// pages: the CSP is a meta tag (apps/web/vite.config.ts).
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
 }
 
 if (isPrimary) app.whenReady().then(async () => {
-  // Dev tool: LATI_THEME=dark|light forces a theme for screenshots. Not in packaged builds.
   const theme = app.isPackaged ? undefined : process.env.LATI_THEME;
   nativeTheme.themeSource = theme === "dark" || theme === "light" ? theme : "system";
   hardenSessions();
   buildMenu();
 
-  // Read the login-shell PATH in the background; the window doesn't wait for it.
   const env = Effect.runPromise(loadShellEnv(process.env));
   const dataDir = process.env.LATI_DATA_DIR ?? path.join(app.getPath("userData"), "data");
-  // The server is built with its runtime (database opened, interrupted work recovered, the provider detected) and
-  // closed with it when Lati quits.
+  let devices: Devices | null = null;
   const runtime = ManagedRuntime.make(
     Lati.layer({
       dataDir,
       env,
       host: {
+        devices: (input) => {
+          if (!devices) throw new Error("Device access is starting.");
+          return devices.control(input);
+        },
         homeDir: app.getPath("home"),
         copyText: (text) => clipboard.writeText(text),
-        // Only Google's sign-in page (the Antigravity sign-in), only over https.
+        // Only Google's sign-in page (the Antigravity sign-in) may be opened.
         openExternal: async (url) => {
           if (!url.startsWith("https://accounts.google.com/")) throw new Error("Lati only opens Google's sign-in page here.");
           await shell.openExternal(url);
         },
-        // The proxy token is kept encrypted with the macOS Keychain.
         secrets: {
+          locked: async () =>
+            process.platform === "darwin" &&
+            (await promisify(execFile)(path.join(import.meta.dirname, "keychain-status"), [], { timeout: 2000 })).stdout.trim() === "locked",
           encrypt: async (plain) => {
             if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error("The Keychain isn't available to store the token.");
             return (await safeStorage.encryptStringAsync(plain)).toString("base64");
           },
           decrypt: async (cipher) => (await safeStorage.decryptStringAsync(Buffer.from(cipher, "base64"))).result,
+        },
+        pickMaterial: async () => {
+          const selected = await dialog.showOpenDialog(mainWindow!, {
+            title: "Choose study material",
+            properties: ["openFile"],
+            filters: [{ name: "Study material", extensions: ["pdf", "txt", "md", "png", "jpg", "jpeg", "heic"] }],
+          });
+          return selected.canceled || !selected.filePaths[0] ? null : readMaterial(selected.filePaths[0]);
         },
         pickFolder: async (title, defaultPath) => {
           const res = await dialog.showOpenDialog(mainWindow!, {
@@ -217,7 +226,15 @@ if (isPrimary) app.whenReady().then(async () => {
       antigravity: new Antigravity(dataDir),
     }).pipe(Layer.provide(ClaudeProvider.layer)),
   );
-  lati = await runtime.runPromise(Lati.use((server) => Effect.succeed(server)));
+  try {
+    lati = await runtime.runPromise(Lati.use((server) => Effect.succeed(server)));
+  } catch (error) {
+    dialog.showErrorBox("Lati can't open", error instanceof Error ? error.message : String(error));
+    app.exit(1);
+    return;
+  }
+  devices = new Devices(lati, path.dirname(INDEX_FILE));
+  devices.restore();
 
   ipcMain.handle(IPC_INVOKE, async (event, method: RpcMethod, input: unknown) => {
     // Only the app document, in the main window's top frame, may call in.
@@ -229,7 +246,6 @@ if (isPrimary) app.whenReady().then(async () => {
       return { ok: true, value: await lati!.handle(method, input) };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // A call that couldn't be made (bad input, Lati closing) is expected; anything a handler threw is logged.
       if (!(error instanceof RpcError)) console.error(`[lati] ${method} failed:`, error);
       return { ok: false, error: message };
     }
@@ -237,21 +253,17 @@ if (isPrimary) app.whenReady().then(async () => {
 
   mainWindow = createWindow();
 
-  // On the way out (after any running turns were stopped): stop the engine and close the database. Every quit
-  // request waits for that one cleanup, then the app exits. It exits rather than calling quit() again: a quit
-  // started again after will-quit was prevented never finished (the windows were gone, the process stayed).
+  // Exits rather than calling quit() again: a quit restarted after will-quit was prevented never finishes.
   let disposing: Promise<void> | null = null;
   app.on("will-quit", (event) => {
     event.preventDefault();
-    disposing ??= runtime.dispose().finally(() => app.exit(0));
+    disposing ??= (devices ? devices.close() : Promise.resolve()).finally(() => runtime.dispose()).finally(() => app.exit(0));
   });
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) showWindow();
   });
 
-  // Quitting mid-step: stop running turns (closing the Claude Code process), let them record
-  // themselves as stopped, then quit. Queued inputs stay queued for the next launch.
   let quitting = false;
   app.on("before-quit", (event) => {
     if (quitting || !lati?.engine.anyRunning()) return;
@@ -259,10 +271,9 @@ if (isPrimary) app.whenReady().then(async () => {
     quitting = true;
     void lati.engine.shutdown().finally(() => {
       app.quit();
-      // Still running a few seconds later means something called the quit off: carry on.
+      // Still running a few seconds later: something called the quit off.
       setTimeout(() => {
         quitting = false;
-        // Not once Lati is closing for good (the engine refuses then too).
         if (!disposing) lati?.engine.resume();
       }, 5000).unref();
     });

@@ -1,24 +1,17 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 
-/**
- * Newline-delimited JSON-RPC 2.0 over a child process's stdio: the transport the Agent Client Protocol uses. One reader
- * handles stdout line by line, so the agent's notifications and its requests reach `onMessage` in the order it wrote
- * them (the guarantee the delivery barrier rests on). Protocol-only: what the messages mean is the session's business.
- */
+/** One reader, so notifications and requests arrive in stdout order: the delivery barrier depends on it. */
 
 export interface AcpSpawn {
   command: string;
   args: string[];
   cwd: string;
-  /** The child's complete environment (nothing is inherited). */
   env: Record<string, string>;
 }
 
-/** An error the agent answered with, or one the transport hit. */
 export class AcpRpcError extends Error {
   constructor(
     message: string,
-    /** JSON-RPC error code; null for transport failures (exit, timeout, bad output). */
     readonly code: number | null,
     readonly kind: "request" | "exit" | "timeout" | "transport" | "signin",
   ) {
@@ -30,25 +23,35 @@ export type IncomingMessage =
   | { type: "notification"; method: string; params: unknown }
   | { type: "request"; id: string | number; method: string; params: unknown };
 
-export interface ConnectionHandlers {
-  /** Every notification and request from the agent, in stdout order. A request must be answered with `respond`. */
+interface ConnectionHandlers {
   onMessage(message: IncomingMessage): void;
-  /** A raw stdout line that isn't JSON-RPC; return true to fail the connection with `signin` (a sign-in prompt). */
   onForeignLine?(line: string): boolean;
-  onStderr?(chunk: string): void;
-  /** The process ended (or couldn't start). Pending requests have already failed. */
   onExit?(error: AcpRpcError): void;
 }
 
 const MAX_LINE = 16 * 1024 * 1024;
 const STDERR_TAIL = 4_000;
 
-/** Removes things that look like secrets or long query strings from text shown to the learner or logged. */
-export function redact(text: string): string {
+/** Keeps secrets out of text shown to the learner or logged. */
+function redact(text: string): string {
   return text
     .replace(/([?&][^=\s&]*=)[^\s&"']+/g, "$1…")
     .replace(/\b(Bearer)\s+[\w.~+/-]+=*/gi, "$1 …")
     .replace(/\bya29\.[\w-]+/g, "…");
+}
+
+/** Signals a `detached` child's whole process group. */
+export function signalGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+  if (child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // Already gone.
+    }
+  }
 }
 
 export class AcpConnection {
@@ -74,10 +77,7 @@ export class AcpConnection {
     this.child.stdout.setEncoding("utf8");
     this.child.stderr.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
-    this.child.stderr.on("data", (chunk: string) => {
-      this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL);
-      handlers.onStderr?.(chunk);
-    });
+    this.child.stderr.on("data", (chunk: string) => (this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL)));
     // A closed stdin (the agent exited) must not crash Lati.
     this.child.stdin.on("error", () => {});
     this.exited = new Promise((resolve) => {
@@ -92,16 +92,11 @@ export class AcpConnection {
     });
   }
 
-  get pid(): number | undefined {
-    return this.child.pid;
-  }
-
   get isEnded(): boolean {
     return this.ended !== null;
   }
 
-  /** The last lines the agent wrote to stderr, redacted, for error messages. */
-  stderrSuffix(): string {
+  private stderrSuffix(): string {
     const tail = redact(this.stderrTail.trim()).split("\n").slice(-6).join("\n");
     return tail ? `\n${tail}` : "";
   }
@@ -134,28 +129,13 @@ export class AcpConnection {
     this.write({ jsonrpc: "2.0", id, error: { code, message } });
   }
 
-  /** Closes stdin, then SIGTERM to the group, then SIGKILL after `forceAfterMs`. Resolves once it's gone (or gave up). */
   async kill(forceAfterMs = 500): Promise<void> {
     if (this.child.exitCode !== null || this.child.signalCode !== null || this.child.pid === undefined) return;
     this.child.stdin.end();
-    this.signal("SIGTERM");
-    const forced = setTimeout(() => this.signal("SIGKILL"), forceAfterMs);
+    signalGroup(this.child, "SIGTERM");
+    const forced = setTimeout(() => signalGroup(this.child, "SIGKILL"), forceAfterMs);
     await Promise.race([this.exited, new Promise((r) => setTimeout(r, forceAfterMs + 300))]);
     clearTimeout(forced);
-  }
-
-  private signal(signal: NodeJS.Signals): void {
-    const pid = this.child.pid;
-    if (pid === undefined) return;
-    try {
-      process.kill(-pid, signal);
-    } catch {
-      try {
-        this.child.kill(signal);
-      } catch {
-        // Already gone.
-      }
-    }
   }
 
   private write(message: unknown): void {
@@ -206,7 +186,6 @@ export class AcpConnection {
     }
   }
 
-  /** Fails the connection (pending requests reject with `error`) and closes the process. */
   fail(error: AcpRpcError): void {
     this.end(error);
     void this.kill();

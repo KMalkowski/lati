@@ -1,185 +1,268 @@
 import type { ChatView, MilestoneView, Stage, TreeIdea, TreeView } from "@lati/contracts";
-import { Check, Lock, Maximize2, Minus, Play, Plus, RotateCcw, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronRight, Crosshair, Flag, GitBranch, List as ListIcon, Lock, Network, Play, RotateCcw, Search, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { cx } from "../lib/format.ts";
 import { rpc } from "../lib/rpc.ts";
 import {
-  allDropped,
-  deriveStates,
-  droppedMilestones,
-  edgeKey,
-  furtherOn,
-  joinNames,
-  keptMilestones,
-  litEdges,
-  lowerFirst,
-  milestoneName,
-  moreToGo,
-  plural,
-  readyNow,
-  restsOn,
-  selectedMilestone,
-  supports,
-  unlocks,
-  type IdeaState,
+  allDropped, defaultMilestone, deriveStates, droppedMilestones, furtherOn, joinNames, keptMilestones,
+  lowerFirst, milestoneName, moreToGo, plural, readyNow, restsOn, selectedMilestone, supports, unlocks, type IdeaState,
 } from "../lib/tree.ts";
-import { composePlan, layoutBranch, milestoneArc, pathThrough, type Size } from "../lib/treeLayout.ts";
-import { useNarrow } from "../lib/useNarrow.ts";
-import { toast } from "./Toaster.tsx";
+import { focusGraph, focusIdea, fullGraph, ideaLabels, milestoneStatus, topic, type PlanNode } from "../lib/planGraph.ts";
+import { PlanCanvas, type Camera } from "./PlanCanvas.tsx";
+import { usePhone, useSmallScreen, useTouch } from "../lib/useNarrow.ts";
+import { toast } from "../lib/toast.ts";
 import { startBlocked, type TreeActions } from "./TreeActions.tsx";
 
-const topic = (order: number) => `var(--color-topic-${((order % 8) + 8) % 8})`;
+type Mode = "Focus" | "List" | "Full map";
+const modes = [["Focus", GitBranch], ["List", ListIcon], ["Full map", Network]] as const;
+const order: IdeaState[] = ["now", "ready", "locked", "aside", "placed", "known"];
+const number = (i: number) => String(i + 1).padStart(2, "0");
 
-const IDEA_STATE_LABEL: Record<IdeaState, string> = {
-  known: "known",
-  placed: "you showed this",
-  ready: "ready now",
-  now: "learning now",
-  locked: "not yet",
-  aside: "set aside",
-};
-
-/**
- * A started tree goal, drawn as a tree: the final task on top with one stem, the milestones in rows in their order,
- * and the selected milestone's branch in its own panel below (laid out with dagre, premises below what rests on
- * them). Selecting an idea opens a sheet: what it rests on, what learning it unblocks, what's further on.
- */
 export function TreePlan(props: {
   view: ChatView;
   tree: TreeView;
   actions: TreeActions;
   selected: string | null;
+  initialIdea?: string;
   onSelect: (key: string) => void;
   adding: boolean;
   onAdding: (open: boolean) => void;
+  onLesson: () => void;
 }) {
   const { view, tree, actions } = props;
-  const goalId = view.goal?.goal.id ?? "";
   const kept = keptMilestones(tree);
   const dropped = droppedMilestones(tree);
-  const milestone = selectedMilestone(tree, props.selected);
-  const key = milestone?.key ?? null;
-  const ideas = useMemo(() => (key ? (tree.branches[key] ?? null) : null), [tree, key]);
-  const [ideaId, setIdeaId] = useState<string | null>(null);
-  useEffect(() => setIdeaId(null), [key]);
-  const idea = ideas?.find((i) => i.id === ideaId) ?? null;
-  const blocked = startBlocked(view);
-  // A done goal starts nothing from the Plan: "Keep going" (in ⋯) reopens it first.
+  const m = selectedMilestone(tree, props.selected);
+  const key = m?.key ?? "";
+  const ideas = tree.branches[key];
   const finished = view.goal?.goal.stage === "done";
+  const blocked = startBlocked(view);
+  const [mode, setMode] = useState<Mode>("Focus");
+  const [readyOnly, setReadyOnly] = useState(false);
+  const [details, setDetails] = useState<{ branch: string; id: string } | null>(null);
+  const [centers, setCenters] = useState(() => new Map<string, string>(props.initialIdea ? [[key, props.initialIdea]] : []));
+  const cameras = useRef(new Map<string, Camera>());
+  const rail = useRef<HTMLElement>(null);
+  const [recenter, setRecenter] = useState(0);
+  const opener = useRef<HTMLElement | null>(null);
+  const center = ideas && focusIdea(ideas, centers.get(key));
+  const graph = useMemo(() => {
+    if (!m || mode === "List") return null;
+    if (mode === "Full map") return fullGraph(tree, m, center?.id);
+    return ideas && center ? focusGraph(m, ideas, center.id) : null;
+  }, [m, mode, ideas, center, tree]);
+  const ready = ideas && !finished && m?.step !== "measure" ? readyNow(ideas) : [];
+  const sheetBranch = kept.find((x) => x.key === details?.branch);
+  const sheetIdeas = sheetBranch && tree.branches[sheetBranch.key];
+  const idea = sheetIdeas?.find((i) => i.id === details?.id);
+  const cap = tree.capstone;
+  const touch = useTouch();
+  const phone = usePhone();
+  const small = useSmallScreen();
 
-  // Escape closes the sheet (menus and dialogs take it first).
+  useEffect(() => {
+    rail.current?.querySelector('[aria-current="step"]')?.scrollIntoView({ block: "nearest", inline: "center" });
+  }, [key, phone, recenter]);
+  const close = () => {
+    setDetails(null);
+    opener.current?.focus({ preventScroll: true });
+  };
   useEffect(() => {
     if (!idea) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      const el = e.target as HTMLElement | null;
-      if (el?.tagName === "INPUT" || el?.tagName === "TEXTAREA") return;
-      setIdeaId(null);
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) close();
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
   }, [idea]);
 
-  const select = (k: string) => {
-    props.onSelect(k);
-    setIdeaId(null);
+  const changeMode = (next: Mode, filter = false) => {
+    setMode(next);
+    setReadyOnly(filter);
+    setDetails(null);
+  };
+  const select = (branch: string) => {
+    props.onSelect(branch);
+    changeMode(mode === "Full map" ? "Full map" : "Focus");
+  };
+  const focus = (branch: string, id: string) => {
+    props.onSelect(branch);
+    setCenters((previous) => new Map(previous).set(branch, id));
+    changeMode("Focus");
+  };
+  const findCurrent = () => {
+    if (cap?.state === "current") return props.onLesson();
+    const current = defaultMilestone(tree);
+    if (!current) return;
+    props.onSelect(current);
+    setCenters((previous) => {
+      const next = new Map(previous);
+      next.delete(current);
+      return next;
+    });
+    const target = focusIdea(tree.branches[current] ?? []);
+    cameras.current.delete(JSON.stringify([current, "Focus", target?.id]));
+    setRecenter((n) => n + 1);
+    changeMode("Focus");
+  };
+  const inspect = (branch: string, id: string) => {
+    opener.current = document.activeElement as HTMLElement | null;
+    setDetails({ branch, id });
+  };
+  const openNode = (node: PlanNode) => {
+    if (node.final) {
+      rail.current?.querySelector<HTMLElement>("[data-final]")?.focus();
+    } else if (node.milestone && mode === "Full map") {
+      props.onSelect(node.branch);
+      changeMode("Focus");
+    } else if (mode === "Focus" && node.id !== center?.id && !node.milestone) {
+      focus(node.branch, node.id);
+    } else {
+      inspect(node.branch, node.id);
+    }
   };
 
-  const ready = ideas ? readyNow(ideas) : [];
-  const narrow = useNarrow(1180);
+  const address = JSON.stringify([key, mode, mode === "Focus" ? center?.id : null]);
+  const toolbar = <div className="plan-modes" role="group" aria-label="Plan view">
+    {modes.map(([name, Icon]) => (
+      <button key={name} type="button" aria-pressed={mode === name}
+        disabled={name === "List" && !ideas?.length} title={name === "List" && !ideas?.length ? "Ideas appear when this milestone starts" : undefined}
+        onClick={() => changeMode(name)}>
+        <Icon size={16} />{name}
+      </button>
+    ))}
+    <button type="button" aria-pressed={readyOnly} disabled={!ready.length && !readyOnly}
+      onClick={() => changeMode("List", !readyOnly)} className="plan-ready">
+      Ready now <span className="tabular-nums">{ready.length}</span>
+    </button>
+  </div>;
+
+  const startFinal = cap?.state === "open" && !finished && <button type="button" disabled={!!blocked || actions.busy !== null} onClick={() => void actions.startCapstone()}
+    className="tap rounded-lg bg-accent px-3 py-2 font-medium text-accent-ink disabled:opacity-60">Start the final task</button>;
+  // A milestone with no ideas yet keeps its action beside what it covers, except on a small screen: there it's always in the bar.
+  const nextAction = !m || finished || !(ideas?.length || small) ? null
+    : m.state === "stuck" ? <StuckActions milestone={m} actions={actions} blocked={blocked} />
+    : m.state === "ready" ? <StartAction started={!!ideas?.length} tree={tree} milestone={m} actions={actions} blocked={blocked} /> : null;
+  // Beside another action on a small screen, the icon is enough.
+  const find = <button type="button" className="plan-find" onClick={findCurrent}>
+    <Crosshair size={16} /> <span className={cx(small && (nextAction || startFinal) && "sr-only")}>Find current</span>
+  </button>;
+  const backToLesson = m?.state === "current" && <button className="tap ml-auto inline-flex shrink-0 items-center gap-1 rounded-lg bg-accent px-3.5 py-2 font-medium text-accent-ink" onClick={props.onLesson}>
+    Back to lesson <ChevronRight size={15} />
+  </button>;
 
   return (
-    <div className="relative flex min-h-0 flex-1">
-      <div className="relative flex min-w-0 flex-1 flex-col">
-        {/* No ideas, nothing to be ready: a milestone not started says what it covers in its panel instead. */}
-        {!finished && milestone && ideas && ideas.length > 0 && <Toolbar tree={tree} milestone={milestone} ideas={ideas} ready={ready} selectedIdea={ideaId} onIdea={setIdeaId} />}
+    <div data-small={small || undefined} className="plan-shell relative flex min-h-0 flex-1">
+      <nav ref={rail} aria-label="Milestones" className="plan-rail">
+        <div className="flex items-center justify-between px-3 pt-1 pb-4 text-sm">
+          <h2 className="font-semibold">Milestones</h2>
+          <span className="text-[13px] text-ink-2 tabular-nums">{tree.reached} of {tree.kept}</span>
+        </div>
+        {kept.map((item, index) => {
+          const waits = item.waitsOn.map((id) => kept.findIndex((k) => k.key === id)).filter((i) => i >= 0);
+          return <button key={item.key} type="button" aria-current={item.key === key ? "step" : undefined}
+            title={item.canDo} onClick={() => select(item.key)} className="plan-step">
+            <span className="plan-number" style={{ "--stage": topic(item.order) } as React.CSSProperties}>{number(index)}</span>
+            <span>
+              <span className="block leading-snug max-md:line-clamp-2">{item.name}</span>
+              <span className={cx("mt-1 flex items-center gap-1 text-[13px] font-normal text-ink-2", item.state === "current" && "font-medium text-accent")}>
+                {item.state === "reached" ? <Check size={14} /> : item.state === "waiting" ? <Lock size={12} /> : null}
+                {waits.length ? "Needs " + waits.map(number).join(" + ") : milestoneStatus(item)}
+                {(item.state === "current" || small) && item.ideas > 0 && ` · ${item.known} of ${item.ideas}`}
+              </span>
+            </span>
+          </button>;
+        })}
+        {dropped.length > 0 && <details className="mx-3 my-4 text-[13px] text-ink-2">
+          <summary className="cursor-pointer">Dropped · {dropped.length}</summary>
+          {dropped.map((item) => <p key={item.key} className="mt-2">{item.name}</p>)}
+        </details>}
+        {cap && <section data-final tabIndex={-1} className="mx-2 mt-4 rounded-lg border-t border-line px-1 pt-4 pb-3">
+          <h3 className="flex items-center gap-2 text-[13px] font-medium text-ink-2"><Flag size={14} /> Final task</h3>
+          <p title={cap.canDo} className="my-1.5 text-[15px] leading-snug font-medium">{cap.name}</p>
+          <p className="text-[13px] text-ink-2">{cap.state === "reached" ? "Passed" : cap.state === "unreached" ? "Not taken" : cap.state === "current" ? "In progress" : cap.state === "open" ? "All milestones reached" : "Opens after all milestones"}</p>
+          {/* On a small screen it's in the bar below the plan, always in view. */}
+          {startFinal && !small && <>
+            <div className="mt-3">{startFinal}</div>
+            {blocked && <p className="mt-2 text-[13px] text-ink-2">{blocked}</p>}
+          </>}
+        </section>}
+      </nav>
+      <section className="relative flex min-h-0 min-w-0 flex-1 flex-col max-md:static" aria-label="Milestone plan">
         {props.adding && <AddMilestones actions={actions} onClose={() => props.onAdding(false)} />}
-        <Canvas
-          tree={tree}
-          kept={kept}
-          dropped={dropped}
-          milestone={milestone}
-          ideas={ideas}
-          ideaId={ideaId}
-          onMilestone={select}
-          onIdea={(id) => setIdeaId((cur) => (cur === id ? null : id))}
-          info={
-            kept.length === 0 ? (
-              <p className="text-[13px] text-ink-2">{allDropped(view.goal?.goal.stage === "done")}</p>
-            ) : milestone && !ideas ? (
-              <MilestoneInfo tree={tree} milestone={milestone} actions={actions} blocked={blocked} finished={finished} />
-            ) : null
-          }
-          capstoneAction={
-            tree.capstone?.state === "open" && !finished ? (
-              <button
-                type="button"
-                disabled={!!blocked || actions.busy !== null}
-                title={blocked ?? undefined}
-                onClick={() => void actions.startCapstone()}
-                className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1 text-[12.5px] font-semibold text-accent-ink transition hover:opacity-90 disabled:opacity-60"
-              >
-                <Play size={10} fill="currentColor" /> Start the final task
-              </button>
-            ) : null
-          }
-          headerAction={
-            milestone && ideas && !finished ? (
-              milestone.state === "stuck" ? (
-                <StuckActions milestone={milestone} actions={actions} blocked={blocked} />
-              ) : milestone.state === "ready" ? (
-                <ContinueAction tree={tree} milestone={milestone} actions={actions} blocked={blocked} />
-              ) : null
-            ) : null
-          }
-        />
-      </div>
-      {idea && ideas && milestone && (
-        <IdeaSheet
-          key={idea.id}
-          goalId={goalId}
-          stage={view.goal?.goal.stage ?? null}
-          tree={tree}
-          milestone={milestone}
-          ideas={ideas}
-          idea={idea}
-          overlay={narrow}
-          onIdea={setIdeaId}
-          onMilestone={select}
-          onClose={() => setIdeaId(null)}
-        />
-      )}
+        {!m ? <p className="m-auto text-base text-ink-2">{allDropped(finished)}</p> : <>
+          {/* On a small screen the milestones already show the name and progress. */}
+          {small ? <h2 className="sr-only">{m.name}</h2> : <div className="plan-heading">
+            <div className="min-w-0">
+              <p className="mb-1.5 flex items-center gap-2 text-[13px] text-ink-2">
+                <i className="size-2.5 rounded-full" style={{ background: topic(m.order) }} />
+                Milestone {kept.findIndex((x) => x.key === key) + 1} of {kept.length}
+                <span>·</span> {m.ideas ? `${m.known} of ${plural(m.ideas, "idea")} covered` : milestoneStatus(m)}
+              </p>
+              <h2 title={m.name} className="line-clamp-2 font-reading text-[28px] leading-[1.08] tracking-tight">{m.name}</h2>
+            </div>
+            {find}
+          </div>}
+          {graph ? (
+            <PlanCanvas key={address + recenter} address={address} cameras={cameras.current} graph={graph}
+              full={mode === "Full map"} selected={idea?.id} onOpen={openNode} toolbar={toolbar} floating={small} />
+          ) : <>
+            <div className="plan-toolbar">{toolbar}</div>
+            {ideas?.length ? <IdeaList key={key + readyOnly} ideas={ideas} readyOnly={readyOnly} onOpen={(id) => inspect(key, id)} onFocus={(id) => focus(key, id)} />
+              : <MilestoneInfo tree={tree} milestone={m} actions={actions} blocked={blocked} finished={finished} onSelect={select} actionBelow={small} />}
+          </>}
+          <div className="plan-footer">
+            {small && find}
+            {small && startFinal ? <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1">{blocked && <span>{blocked}.</span>}{startFinal}</div>
+              : nextAction ?? (!small && <span className="min-w-0 truncate">{mode === "Full map" ? (touch ? "Drag to pan. Pinch to zoom." : "Drag to pan. Hover to trace connections.") :
+                mode === "List" && ideas?.length ? "Select an idea for details." :
+                center ? "Select the center for details." : "Ideas are mapped when this milestone starts."}</span>)}
+            {backToLesson}
+          </div>
+        </>}
+        {idea && phone && <div aria-hidden onClick={close} className="absolute inset-0 z-20 bg-black/25 dark:bg-black/45" />}
+        {idea && sheetBranch && sheetIdeas && <IdeaSheet key={idea.id} goalId={view.goal?.goal.id ?? ""} stage={view.goal?.goal.stage ?? null}
+          tree={tree} milestone={sheetBranch} ideas={sheetIdeas} idea={idea}
+          onIdea={(id) => setDetails({ branch: sheetBranch.key, id })} onMilestone={select} onClose={close}
+          onFocus={() => focus(sheetBranch.key, idea.id)} />}
+      </section>
     </div>
   );
 }
 
-function Toolbar({ tree, milestone, ideas, ready, selectedIdea, onIdea }: { tree: TreeView; milestone: MilestoneView; ideas: TreeIdea[]; ready: TreeIdea[]; selectedIdea: string | null; onIdea: (id: string) => void }) {
-  let empty: string | null = null;
-  if (milestone.state === "reached") empty = `${milestone.name} is reached`;
-  else if (milestone.step === "measure") empty = "Finding where you are first";
-  else if (ready.length === 0) empty = moreToGo(ideas) === 0 ? `${milestone.name}'s check is next` : "Nothing ready yet";
+function IdeaList({ ideas, readyOnly, onOpen, onFocus }: {
+  ideas: TreeIdea[]; readyOnly: boolean; onOpen: (id: string) => void; onFocus: (id: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const states = useMemo(() => deriveStates(ideas), [ideas]);
+  const match = query.trim().toLowerCase();
+  const shown = ideas.filter((i) => !i.milestone && (!readyOnly || states.get(i.id) === "ready") &&
+    (i.name.toLowerCase().includes(match) || i.statement.toLowerCase().includes(match)));
   return (
-    <div className="flex min-h-[44px] shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1.5 px-4 pt-3 pb-1">
-      <span className="mr-1.5 text-[10.5px] font-medium tracking-[0.06em] text-ink-2 uppercase">Ready now</span>
-      {empty ? (
-        <span className="text-[12px] text-ink-2">{empty}</span>
-      ) : (
-        ready.map((i) => (
-          <button
-            key={i.id}
-            type="button"
-            onClick={() => onIdea(i.id)}
-            aria-pressed={selectedIdea === i.id}
-            className={cx(
-              "rounded-full border bg-surface px-2.5 py-[3px] text-[12px] text-ink transition hover:bg-accent-soft",
-              selectedIdea === i.id ? "border-accent bg-accent-soft" : "border-accent/80",
-            )}
-          >
-            {i.name}
-          </button>
-        ))
-      )}
-      {tree.capstone?.state === "open" && <span className="ml-auto text-[12px] text-ink-2">Every milestone reached: the final task is open</span>}
+    <div className="min-h-0 flex-1 overflow-auto px-6 pb-8 max-md:px-4">
+      <div className="mx-auto max-w-[780px]">
+        <label className="sticky top-0 z-10 flex items-center gap-2 border-b border-line bg-canvas py-4 text-ink-2">
+          <Search size={18} />
+          <input type="search" aria-label="Search ideas" value={query} onChange={(e) => setQuery(e.target.value)}
+            className="min-w-0 flex-1 rounded-md bg-transparent p-1 text-[15px] text-ink" placeholder="Search ideas…" />
+          <span className="text-[13px]">{plural(shown.length, "idea")}</span>
+        </label>
+        {shown.length === 0 && <p className="mt-8 text-ink-2">{match ? "No ideas match that search." : "No ideas in this group yet."}</p>}
+        {order.map((status) => {
+          const rows = shown.filter((i) => states.get(i.id) === status);
+          if (!rows.length) return null;
+          return <section key={status} className="mt-6">
+            <h3 className="mb-1.5 text-sm font-medium text-ink-2">{ideaLabels[status]} · {rows.length}</h3>
+            {rows.map((i) => <div key={i.id} className="flex items-center gap-4 border-b border-line/80 hover:bg-raised">
+              <button type="button" className="min-w-0 flex-1 px-2 py-3.5 text-left text-[16px] font-medium" onClick={() => onOpen(i.id)}>
+                {i.name}
+                {i.statement && <span className="mt-1 line-clamp-2 text-[14px] font-normal text-ink-2">{i.statement}</span>}
+              </button>
+              <button type="button" title={`Focus on ${i.name}`} onClick={() => onFocus(i.id)} className="tap inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 max-md:px-2 text-[13px] font-medium text-accent hover:bg-accent-soft"><Crosshair size={15} /> Focus</button>
+            </div>)}
+          </section>;
+        })}
+      </div>
     </div>
   );
 }
@@ -189,7 +272,7 @@ function AddMilestones({ actions, onClose }: { actions: TreeActions; onClose: ()
   const busy = actions.busy === "add";
   return (
     <form
-      className="mx-4 mt-1 mb-1 flex shrink-0 items-center gap-2 rounded-xl border border-line bg-surface p-2 pl-3 shadow-sm"
+      className="mx-4 mt-1 mb-1 flex shrink-0 items-center gap-2 rounded-xl border border-line bg-surface p-2 pl-3 shadow-sm max-md:mx-2 max-md:flex-wrap"
       onSubmit={(e) => {
         e.preventDefault();
         const t = text.trim();
@@ -197,7 +280,7 @@ function AddMilestones({ actions, onClose }: { actions: TreeActions; onClose: ()
         void actions.addMilestones(t).then((ok) => ok && onClose());
       }}
     >
-      <label htmlFor="add-milestones" className="shrink-0 text-[12px] font-medium text-ink-2">
+      <label htmlFor="add-milestones" className="shrink-0 text-[12px] font-medium text-ink-2 max-md:flex-1 max-md:text-[14px]">
         Add milestones
       </label>
       <input
@@ -213,497 +296,64 @@ function AddMilestones({ actions, onClose }: { actions: TreeActions; onClose: ()
           }
         }}
         placeholder="What else should it cover? e.g. motion, forms"
-        className="min-w-0 flex-1 rounded-lg border border-line bg-canvas px-2.5 py-1 text-[13px] text-ink outline-none placeholder:text-ink-3 focus:border-line-strong"
+        className="min-w-0 flex-1 rounded-lg border border-line bg-canvas px-2.5 py-1 text-[13px] text-ink outline-none placeholder:text-ink-3 focus:border-line-strong max-md:order-last max-md:basis-full max-md:py-2 tap"
       />
-      <button type="submit" disabled={!text.trim() || busy} className="rounded-lg bg-accent px-3 py-1 text-[12.5px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60">
+      <button type="submit" disabled={!text.trim() || busy} className="tap rounded-lg bg-accent px-3 py-1 text-[14px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60">
         {busy ? "Adding…" : "Add"}
       </button>
-      <button type="button" onClick={onClose} className="grid size-7 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink" aria-label="Cancel">
+      <button type="button" onClick={onClose} className="grid size-7 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink pointer-coarse:size-11" aria-label="Cancel">
         <X size={14} />
       </button>
     </form>
   );
 }
 
-// ─── The canvas ──────────────────────────────────────────────────────────────
-
-/** Measures the drawn nodes (their real size, text wrapped), so dagre lays them out exactly. */
-function useMeasure() {
-  const els = useRef(new Map<string, HTMLElement>());
-  const refs = useRef(new Map<string, (el: HTMLElement | null) => void>());
-  const [sizes, setSizes] = useState<Map<string, Size>>(new Map());
-  const ref = useCallback((id: string) => {
-    let r = refs.current.get(id);
-    if (!r) {
-      r = (el) => {
-        if (el) els.current.set(id, el);
-        else els.current.delete(id);
-      };
-      refs.current.set(id, r);
-    }
-    return r;
-  }, []);
-  useLayoutEffect(() => {
-    let changed = els.current.size !== sizes.size;
-    const next = new Map<string, Size>();
-    for (const [id, el] of els.current) {
-      const s = { w: el.offsetWidth + 2, h: el.offsetHeight + 2 };
-      next.set(id, s);
-      const old = sizes.get(id);
-      if (!old || old.w !== s.w || old.h !== s.h) changed = true;
-    }
-    if (changed) setSizes(next);
-  });
-  return { ref, sizes };
-}
-
-function Canvas(props: {
-  tree: TreeView;
-  kept: MilestoneView[];
-  dropped: MilestoneView[];
-  milestone: MilestoneView | null;
-  ideas: TreeIdea[] | null;
-  ideaId: string | null;
-  onMilestone: (key: string) => void;
-  onIdea: (id: string) => void;
-  info: ReactNode;
-  capstoneAction: ReactNode;
-  headerAction: ReactNode;
-}) {
-  const { tree, kept, milestone, ideas, ideaId } = props;
-  const { ref, sizes } = useMeasure();
-  const states = useMemo(() => deriveStates(ideas ?? []), [ideas]);
-  // Known ideas from other branches sit as chips at the top of the panel, not as nodes.
-  const chips = useMemo(() => (ideas ?? []).filter((i) => i.from !== null && i.state === "known" && !i.milestone), [ideas]);
-  const nodes = useMemo(() => (ideas ?? []).filter((i) => !chips.includes(i)), [ideas, chips]);
-  const root = nodes.find((i) => i.milestone) ?? null;
-  const ids = nodes.map((i) => `i:${i.id}`);
-  const nodeSet = new Set(nodes.map((i) => i.id));
-  const edges = nodes.flatMap((i) => i.premiseIds.filter((p) => nodeSet.has(p)).map((p) => [p, i.id] as const));
-  const lit = useMemo(() => litEdges(ideas ?? [], ideaId), [ideas, ideaId]);
-
-  const msIds = kept.map((m) => `ms:${m.key}`);
-  const needed = [...(tree.capstone ? ["cap"] : []), ...msIds, ...(props.dropped.length ? ["dropped"] : []), ...(ideas ? [...ids, ...(chips.length || props.headerAction ? ["band"] : [])] : props.info ? ["info"] : [])];
-  const ready = needed.every((id) => sizes.has(id));
-
-  const layout = useMemo(() => {
-    if (!ready) return null;
-    const size = (id: string) => sizes.get(id)!;
-    const branch = ideas ? layoutBranch(ids, edges.map(([a, b]) => [`i:${a}`, `i:${b}`] as const), size, { nodesep: 14, ranksep: 38 }) : null;
-    const band = ideas && sizes.has("band") ? size("band") : null;
-    const bandGap = band ? 16 : 0;
-    const panel: Size = branch ? { w: Math.max(branch.w, band?.w ?? 0, 280), h: (band?.h ?? 0) + bandGap + branch.h } : props.info ? size("info") : { w: 280, h: 40 };
-    const plan = composePlan({
-      capstone: tree.capstone ? size("cap") : null,
-      milestones: kept.map((m) => ({ key: m.key, size: size(`ms:${m.key}`) })),
-      dropped: props.dropped.length ? size("dropped") : null,
-      panel,
-    });
-    const bx = plan.content.x + (panel.w - (branch?.w ?? 0)) / 2;
-    const by = plan.content.y + (band?.h ?? 0) + bandGap;
-    return { plan, branch, panel, bx, by };
-    // `ids`/`edges` follow `ideas`; sizes carry the rest.
-  }, [ready, sizes, ideas, kept, tree.capstone, props.dropped.length, props.info !== null]);
-
-  // Fit the whole plan in view (never enlarging); below MIN_FIT the labels get too small to read, so past it the
-  // plan (the branch panel included) scrolls instead. Zoom steps from there.
-  const scroller = useRef<HTMLDivElement>(null);
-  const [avail, setAvail] = useState(0);
-  const [availH, setAvailH] = useState(0);
-  const [zoom, setZoom] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (!el) return;
-    const measure = () => {
-      setAvail(el.clientWidth);
-      setAvailH(el.clientHeight);
-    };
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    measure();
-    return () => ro.disconnect();
-  }, []);
-  const W = layout?.plan.width ?? 0;
-  const H = layout?.plan.height ?? 0;
-  // The legend and zoom controls sit over the bottom 56px.
-  const fit = W && avail ? Math.max(MIN_FIT, Math.min(1, (avail - 24) / W, availH ? (availH - 56) / H : 1)) : 1;
-  const k = zoom ?? fit;
-
-  const pos = (id: string) => {
-    if (!layout) return { left: 0, top: 0 };
-    const { plan, branch, bx, by } = layout;
-    if (id === "cap" && plan.cap) return { left: plan.cap.x, top: plan.cap.y };
-    if (id.startsWith("ms:")) {
-      const r = plan.milestones.get(id.slice(3));
-      return r ? { left: r.x, top: r.y } : { left: 0, top: 0 };
-    }
-    if (id === "dropped" && plan.dropped) return { left: plan.dropped.x, top: plan.dropped.y };
-    if (id.startsWith("i:") && branch) {
-      const p = branch.pos.get(id);
-      return p ? { left: bx + p.x, top: by + p.y } : { left: 0, top: 0 };
-    }
-    return { left: 0, top: 0 };
-  };
-  const place = (id: string) => ({ ...pos(id), visibility: ready ? ("visible" as const) : ("hidden" as const) });
-
-  const sel = milestone ? layout?.plan.milestones.get(milestone.key) : undefined;
-  const arcs = milestone
-    ? [
-        ...milestone.after.filter((a) => kept.some((m) => m.key === a)).map((a) => [a, milestone.key] as const),
-        ...kept.filter((m) => m.after.includes(milestone.key)).map((m) => [milestone.key, m.key] as const),
-      ]
-    : [];
-
-  return (
-    <div className="relative min-h-0 flex-1">
-      <div ref={scroller} className="absolute inset-0 overflow-auto pb-14">
-        <div className="relative mx-auto" style={{ width: W * k, height: H * k, minWidth: "100%" }}>
-          <div className="absolute top-0 origin-top-left" style={{ width: W, height: H, transform: `scale(${k})`, left: Math.max(0, ((avail || W * k) - W * k) / 2) }}>
-            {/* With every milestone dropped there's no branch to frame: just its line, no empty box. */}
-            {layout && kept.length > 0 && (
-              <div
-                className="absolute rounded-[14px] border border-line bg-surface/70"
-                style={{ left: layout.plan.panel.x - layout.plan.panel.w / 2, top: layout.plan.panel.y - layout.plan.panel.h / 2, width: layout.plan.panel.w, height: layout.plan.panel.h }}
-              />
-            )}
-            {layout && (
-              <svg className="pointer-events-none absolute top-0 left-0 overflow-visible" width={W} height={H} aria-hidden>
-                <defs>
-                  <marker id="tree-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
-                    <path d="M0,0 L10,5 L0,10 z" fill="var(--color-accent)" />
-                  </marker>
-                  <marker id="tree-arrow-quiet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                    <path d="M0,0 L10,5 L0,10 z" fill="var(--color-ink-3)" />
-                  </marker>
-                </defs>
-                {/* One stem from the capstone to the row: it needs all of them. */}
-                {layout.plan.cap && kept.length > 0 && (
-                  <path d={`M${layout.plan.cap.x},${layout.plan.cap.y + layout.plan.cap.h / 2} L${layout.plan.cap.x},${layout.plan.lineY}`} stroke="var(--color-edge)" strokeWidth={1.2} opacity={0.7} fill="none" />
-                )}
-                {layout.plan.cap && layout.plan.line && (
-                  <path d={`M${layout.plan.line.x1},${layout.plan.lineY} L${layout.plan.line.x2},${layout.plan.lineY}`} stroke="var(--color-edge)" strokeWidth={1.2} opacity={0.45} fill="none" />
-                )}
-                {/* "Comes after" arcs only for the selected milestone; the others say "needs X" on the node. */}
-                {arcs.map(([a, b]) => {
-                  const ra = layout.plan.milestones.get(a);
-                  const rb = layout.plan.milestones.get(b);
-                  if (!ra || !rb) return null;
-                  return <path key={`${a}>${b}`} d={milestoneArc(ra, rb)} stroke="var(--color-ink-3)" strokeWidth={1.3} strokeDasharray="4 3" fill="none" markerEnd="url(#tree-arrow-quiet)" />;
-                })}
-                {sel && <circle cx={sel.x} cy={sel.y + sel.h / 2 + 9} r={3} fill="var(--color-accent)" />}
-                {layout.branch?.edges.map((e) => {
-                  const on = lit.has(edgeKey(e.from.slice(2), e.to.slice(2)));
-                  const d = pathThrough(e.points.map((p) => ({ x: layout.bx + p.x, y: layout.by + p.y })));
-                  return (
-                    <path
-                      key={`${e.from}>${e.to}`}
-                      d={d}
-                      fill="none"
-                      stroke={on ? "var(--color-accent)" : "var(--color-edge)"}
-                      strokeWidth={on ? 2 : 1.2}
-                      opacity={on ? 1 : 0.75}
-                      markerEnd={on ? "url(#tree-arrow)" : undefined}
-                    />
-                  );
-                })}
-              </svg>
-            )}
-
-            {tree.capstone && (
-              <div ref={ref("cap")} style={place("cap")} className={cx(NODE, "max-w-[380px] rounded-[10px] border-2 px-4 py-[9px] text-[13.5px] font-semibold text-ink", tree.capstone.state === "reached" ? "border-known bg-known-soft" : tree.capstone.state === "current" ? "border-accent bg-surface" : "border-ink bg-surface")} title={tree.capstone.canDo}>
-                {tree.capstone.name}
-                <span className="block text-[11px] font-medium text-ink-2">
-                  {tree.capstone.state === "reached"
-                    ? "the final task · passed"
-                    : tree.capstone.state === "unreached"
-                      ? "the final task · not taken"
-                      : tree.capstone.state === "current"
-                        ? "final task · now"
-                      : tree.capstone.state === "open"
-                        ? "how it all connects · every milestone is reached"
-                        : tree.kept === 0
-                          ? "how it all connects"
-                          : `how it all connects · opens when all ${plural(tree.kept, "milestone")} are reached`}
-                </span>
-                {props.capstoneAction}
-                {tree.capstone.state === "reached" && <Tick />}
-              </div>
-            )}
-
-            {kept.map((m) => (
-              <MilestoneNode key={m.key} tree={tree} m={m} selected={m.key === milestone?.key} nodeRef={ref(`ms:${m.key}`)} style={place(`ms:${m.key}`)} onClick={() => props.onMilestone(m.key)} />
-            ))}
-            {props.dropped.length > 0 && (
-              <p ref={ref("dropped")} style={place("dropped")} className={cx(NODE, "text-[11.5px] text-ink-2")}>
-                Dropped: {props.dropped.map((m) => m.name).join(", ")}
-              </p>
-            )}
-
-            {ideas && (chips.length > 0 || props.headerAction) && (
-              <div
-                ref={ref("band")}
-                className="absolute flex flex-col items-start gap-1.5"
-                style={layout ? { left: layout.plan.content.x, top: layout.plan.content.y } : { left: 0, top: 0, visibility: "hidden" }}
-              >
-                {props.headerAction}
-                {chips.length > 0 && (
-                  <>
-                    <span className="text-[10px] font-medium tracking-[0.05em] text-ink-2 uppercase">Already known</span>
-                    <div className="flex max-w-[640px] flex-wrap gap-1.5">
-                      {chips.map((c) => (
-                        <button
-                          key={c.id}
-                          type="button"
-                          onClick={() => props.onIdea(c.id)}
-                          aria-pressed={ideaId === c.id}
-                          className={cx("rounded-full border-[1.5px] border-known bg-known-soft px-[9px] py-[2px] text-[11px] whitespace-nowrap text-ink transition hover:brightness-[0.97]", ideaId === c.id && "outline-2 outline-offset-2 outline-ink")}
-                        >
-                          ✓ {c.name}
-                          <span className="text-ink-2"> · {c.from ? milestoneName(tree, c.from) : ""}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
-
-            {ideas &&
-              nodes.map((i) =>
-                i === root && milestone ? (
-                  <button
-                    key={i.id}
-                    ref={ref(`i:${i.id}`)}
-                    type="button"
-                    style={place(`i:${i.id}`)}
-                    onClick={() => props.onIdea(i.id)}
-                    aria-pressed={ideaId === i.id}
-                    className={cx(NODE, MS_BASE, milestone.state === "reached" ? "border-known bg-known-soft" : "border-accent bg-surface", ideaId === i.id && SEL)}
-                  >
-                    <span className="-mx-1 -mt-0.5 mb-[5px] block h-[3px] rounded-sm" style={{ background: topic(milestone.order) }} />
-                    {milestone.name}
-                    <span className="block text-[10.5px] font-medium text-ink-2">
-                      its branch · {milestone.known} of {plural(milestone.ideas, "idea")}
-                    </span>
-                  </button>
-                ) : (
-                  <IdeaNode key={i.id} tree={tree} idea={i} state={states.get(i.id) ?? i.state} selected={ideaId === i.id} nodeRef={ref(`i:${i.id}`)} style={place(`i:${i.id}`)} onClick={() => props.onIdea(i.id)} />
-                ),
-              )}
-            {!ideas && props.info && (
-              <div ref={ref("info")} className="absolute" style={layout ? { left: layout.plan.content.x, top: layout.plan.content.y } : { left: 0, top: 0, visibility: "hidden" }}>
-                {props.info}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-
-      <Legend aside={(ideas ?? []).some((i) => i.state === "aside")} />
-      <div className="absolute right-4 bottom-3 z-10 flex flex-col overflow-hidden rounded-lg border border-line bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.04)]">
-        <ZoomButton label="Zoom in" onClick={() => setZoom(Math.min(1.6, k * 1.2))}>
-          <Plus size={13} />
-        </ZoomButton>
-        <ZoomButton label="Zoom out" onClick={() => setZoom(Math.max(0.4, k / 1.2))}>
-          <Minus size={13} />
-        </ZoomButton>
-        <ZoomButton label="Fit to width" onClick={() => setZoom(null)}>
-          <Maximize2 size={12} />
-        </ZoomButton>
-      </div>
-    </div>
-  );
-}
-
-/** The smallest zoom fitting may pick: below it, labels stop being readable. */
-const MIN_FIT = 0.85;
-
-const NODE = "absolute -translate-x-1/2 -translate-y-1/2 w-max text-center leading-[1.25]";
-const MS_BASE = "max-w-[150px] rounded-[9px] border-2 px-2.5 py-[7px] text-[12px] font-semibold text-ink";
-const SEL = "outline-2 outline-offset-[3px] outline-ink";
-
-function MilestoneNode({ tree, m, selected, nodeRef, style, onClick }: { tree: TreeView; m: MilestoneView; selected: boolean; nodeRef: (el: HTMLElement | null) => void; style: React.CSSProperties; onClick: () => void }) {
-  const waits = m.waitsOn.map((k) => milestoneName(tree, k));
-  const sub =
-    m.state === "reached" ? (
-      `reached · ${plural(m.ideas, "idea")}`
-    ) : m.state === "current" ? (
-      m.step === "expand" ? (
-        "drafting its ideas · now"
-      ) : m.step === "measure" ? (
-        "finding where you are · now"
-      ) : (
-        `${m.known} of ${plural(m.ideas, "idea")} · now`
-      )
-    ) : m.state === "stuck" ? (
-      "Stuck: try again or drop"
-    ) : m.state === "unreached" ? (
-      "not reached"
-    ) : m.state === "waiting" ? (
-      <>
-        <Lock size={9} className="mr-0.5 inline -translate-y-px" aria-hidden />
-        needs {waits.join(", ")}
-      </>
-    ) : (
-      "ready to start"
-    );
-  return (
-    <button
-      ref={nodeRef}
-      type="button"
-      style={style}
-      onClick={onClick}
-      aria-pressed={selected}
-      aria-label={`${m.name}: ${typeof sub === "string" ? sub : `needs ${joinNames(waits)}`}`}
-      title={m.canDo}
-      className={cx(
-        NODE,
-        MS_BASE,
-        "transition hover:brightness-[0.98]",
-        m.state === "reached"
-          ? "border-known bg-known-soft"
-          : m.state === "current"
-            ? "border-accent bg-surface"
-            : m.state === "stuck"
-              ? "border-parked bg-parked-soft"
-              : m.state === "waiting" || m.state === "unreached"
-                ? "border-dashed border-line-strong bg-canvas text-ink-2"
-                : "border-ink-3 bg-surface",
-        selected && m.state !== "current" && SEL,
-      )}
-    >
-      <span className="-mx-1 -mt-0.5 mb-[5px] block h-[3px] rounded-sm" style={{ background: topic(m.order) }} />
-      {m.name}
-      <span className={cx("block text-[10.5px] font-medium", m.state === "stuck" ? "text-parked" : "text-ink-2")}>{sub}</span>
-      {m.state === "current" && m.step === "teach" && (
-        <span className="mt-[5px] block h-[3px] overflow-hidden rounded-sm bg-line">
-          <span className="block h-full rounded-sm bg-accent" style={{ width: `${m.ideas ? (m.known / m.ideas) * 100 : 0}%` }} />
-        </span>
-      )}
-      {m.state === "reached" && <Tick />}
-    </button>
-  );
-}
-
-function IdeaNode({ tree, idea, state, selected, nodeRef, style, onClick }: { tree: TreeView; idea: TreeIdea; state: IdeaState; selected: boolean; nodeRef: (el: HTMLElement | null) => void; style: React.CSSProperties; onClick: () => void }) {
-  const sub = state === "now" ? "learning now" : state === "placed" ? "you showed this" : state === "aside" ? "set aside" : null;
-  return (
-    <button
-      ref={nodeRef}
-      type="button"
-      style={style}
-      onClick={onClick}
-      aria-pressed={selected}
-      aria-label={`${idea.name}, ${IDEA_STATE_LABEL[state]}${idea.from ? `, from ${milestoneName(tree, idea.from)}` : ""}`}
-      className={cx(
-        NODE,
-        "max-w-[132px] rounded-[9px] border-[1.5px] px-[9px] py-[5px] text-[11.5px] transition",
-        state === "known"
-          ? "border-known bg-known-soft text-ink"
-          : state === "placed"
-            ? "border-known/50 bg-known-soft/50 text-ink"
-            : state === "ready"
-              ? "border-2 border-accent bg-accent-soft font-medium text-ink"
-              : state === "now"
-                ? "border-accent bg-accent font-semibold text-accent-ink shadow-[0_0_0_4px_var(--color-accent-soft)]"
-                : state === "aside"
-                  ? "border-dashed border-parked bg-parked-soft text-ink"
-                  : "border-line-strong bg-canvas text-ink-2 hover:border-ink-3",
-        selected && SEL,
-      )}
-    >
-      {idea.name}
-      {sub && <span className={cx("block text-[10.5px] font-medium", state === "now" ? "text-accent-ink/85" : state === "aside" ? "text-parked" : "text-ink-2")}>{sub}</span>}
-      {idea.from && <span className={cx("block text-[9.5px] font-normal", state === "now" ? "text-accent-ink/85" : "text-ink-2")}>from {milestoneName(tree, idea.from)}</span>}
-      {state === "known" && <Tick />}
-    </button>
-  );
-}
-
-function Tick() {
-  return (
-    <span className="absolute -top-[7px] -right-[7px] grid size-[15px] place-items-center rounded-full bg-known text-canvas" aria-hidden>
-      <Check size={9} strokeWidth={3.4} />
-    </span>
-  );
-}
-
-function Legend({ aside }: { aside: boolean }) {
-  const item = (cls: string, label: string) => (
-    <span className="inline-flex items-center gap-[5px]">
-      <i className={cx("inline-block size-2.5 rounded-[3px] border-[1.5px]", cls)} />
-      {label}
-    </span>
-  );
-  return (
-    <div className="absolute bottom-3 left-4 z-10 flex flex-wrap gap-x-3.5 gap-y-1 rounded-lg border border-line bg-surface px-2.5 py-[5px] text-[11.5px] text-ink-2 shadow-[0_1px_2px_rgb(0_0_0/0.04)]">
-      {item("border-known bg-known-soft", "Known")}
-      {item("border-2 border-accent", "Ready now")}
-      {item("border-accent bg-accent", "Learning")}
-      {item("border-line-strong bg-canvas", "Locked")}
-      {aside && item("border-dashed border-parked bg-parked-soft", "Set aside")}
-      {item("border-dashed border-line-strong", "Not started")}
-    </div>
-  );
-}
-
-function ZoomButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
-  return (
-    <button type="button" onClick={onClick} aria-label={label} title={label} className="grid h-7 w-[30px] place-items-center text-ink-2 transition not-first:border-t not-first:border-line hover:bg-raised hover:text-ink">
-      {children}
-    </button>
-  );
-}
-
 // ─── Panels ──────────────────────────────────────────────────────────────────
 
 /** A milestone that hasn't started: what it covers, and Start (or what it waits on). */
-function MilestoneInfo({ tree, milestone: m, actions, blocked, finished }: { tree: TreeView; milestone: MilestoneView; actions: TreeActions; blocked: string | null; finished: boolean }) {
-  const current = keptMilestones(tree).find((x) => x.state === "current" && x.key !== m.key);
+function MilestoneInfo({ tree, milestone: m, actions, blocked, finished, onSelect, actionBelow }: { actionBelow: boolean; tree: TreeView; milestone: MilestoneView; actions: TreeActions; blocked: string | null; finished: boolean; onSelect: (key: string) => void }) {
   const waits = m.waitsOn.map((k) => milestoneName(tree, k));
   return (
-    <div className="w-[440px] max-w-full text-left">
-      <p className="text-[10.5px] font-medium tracking-[0.06em] text-ink-2 uppercase">
-        {m.state === "current" ? "Starting" : m.state === "waiting" ? "Not started · waits" : m.state === "stuck" ? "Stuck" : m.state === "unreached" ? "Not reached" : "Not started"}
-      </p>
-      <h3 className="mt-1 text-[16px] font-semibold text-ink">{m.name}</h3>
-      {m.canDo && <p className="mt-0.5 text-[13px] text-ink-2">You'll {lowerFirst(m.canDo)}</p>}
-      {m.preview.length > 0 && (
-        <ul className="mt-2.5 space-y-1">
-          {m.preview.map((p) => (
-            <li key={p} className="flex items-baseline gap-2 text-[12.5px] text-ink">
-              <span className="size-1 shrink-0 -translate-y-0.5 rounded-full bg-ink-3" />
-              {p}
-            </li>
-          ))}
-        </ul>
-      )}
-      <p className="mt-2.5 text-[12px] text-ink-2">Its ideas are mapped when it starts, so they're grounded in where you are by then.</p>
+    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-8 max-md:px-4 max-md:py-5">
+      <div className="mx-auto max-w-[650px]">
+        <h3 className="font-reading text-[24px] tracking-tight">What you’ll learn</h3>
+        {m.canDo && <p className="mt-2 text-[16px] leading-relaxed">You’ll {lowerFirst(m.canDo)}</p>}
+        {m.preview.length > 0 && <ul className="mt-4 list-disc space-y-2 pl-5 text-[15px] leading-relaxed text-ink-2 marker:text-accent">
+          {m.preview.map((p) => <li key={p}>{p}</li>)}
+        </ul>}
+        {m.after.length > 0 && <>
+          <h3 className="mt-7 mb-2 text-sm font-medium text-ink-2">Builds on</h3>
+          {m.after.map((key) => <button key={key} type="button" className="mb-2 flex w-full items-center gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-left text-[15px] hover:border-accent" onClick={() => onSelect(key)}>
+            {m.waitsOn.includes(key) ? <Lock size={16} /> : <Check size={16} className="text-known" />}
+            {milestoneName(tree, key)} <ChevronRight className="ml-auto" size={16} />
+          </button>)}
+        </>}
       {finished ? (
-        <p className="mt-3 text-[12.5px] text-ink-2">This goal is wrapped up. Keep going (in ⋯) to start it.</p>
+        <p className="mt-3 text-[14px] text-ink-2">This goal is wrapped up. Keep going (in ⋯) to start it.</p>
       ) : m.state === "current" ? (
-        <p className="mt-3 text-[12.5px] text-ink-2">The tutor is drafting its ideas now.</p>
-      ) : m.state === "stuck" ? (
+        <p className="mt-3 text-[14px] text-ink-2">The tutor is drafting its ideas now.</p>
+      ) : actionBelow && (m.state === "stuck" || m.state === "ready") ? null : m.state === "stuck" ? (
         <div className="mt-3">
           <StuckActions milestone={m} actions={actions} blocked={blocked} />
         </div>
       ) : m.state === "waiting" ? (
-        <p className="mt-3 inline-flex items-center gap-1.5 text-[12.5px] text-ink-2">
-          <Lock size={12} /> Starts once {joinNames(waits)} {waits.length === 1 ? "is" : "are"} reached.
+        <p className="mt-3 flex items-start gap-2 text-[14px] text-ink-2">
+          <Lock size={13} className="mt-1 shrink-0" /> Starts once {joinNames(waits)} {waits.length === 1 ? "is" : "are"} reached.
         </p>
       ) : (
         <div className="mt-3">
-          <StartButton label="Start this milestone" milestone={m} actions={actions} blocked={blocked} current={current ?? null} />
+          <StartAction started={false} tree={tree} milestone={m} actions={actions} blocked={blocked} />
         </div>
       )}
+      </div>
     </div>
   );
 }
 
-/** A milestone started before and paused (its branch is kept): pick it up where it was. */
-function ContinueAction({ tree, milestone: m, actions, blocked }: { tree: TreeView; milestone: MilestoneView; actions: TreeActions; blocked: string | null }) {
+/** Start a milestone, or pick up one started before and paused (its branch is kept) where it was. */
+function StartAction({ started, tree, milestone: m, actions, blocked }: { started: boolean; tree: TreeView; milestone: MilestoneView; actions: TreeActions; blocked: string | null }) {
   const current = keptMilestones(tree).find((x) => x.state === "current" && x.key !== m.key);
-  return <StartButton label="Continue this milestone" milestone={m} actions={actions} blocked={blocked} current={current ?? null} />;
+  return <StartButton label={started ? "Continue this milestone" : "Start this milestone"} milestone={m} actions={actions} blocked={blocked} current={current ?? null} />;
 }
 
 /** Start (or continue) a milestone, with why it can't right now, or what pauses if it does. */
@@ -714,7 +364,7 @@ function StartButton({ label, milestone: m, actions, blocked, current }: { label
         type="button"
         disabled={!!blocked || actions.busy !== null}
         onClick={() => void actions.startMilestone(m.key)}
-        className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-semibold text-accent-ink transition hover:opacity-90 disabled:opacity-60"
+        className="tap inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-[13px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60"
       >
         <Play size={11} fill="currentColor" /> {actions.busy === `start:${m.key}` ? "Starting…" : label}
       </button>
@@ -733,11 +383,11 @@ function StuckActions({ milestone, actions, blocked }: { milestone: MilestoneVie
         disabled={!!blocked || actions.busy !== null}
         title={blocked ?? undefined}
         onClick={() => void actions.retry(milestone.key)}
-        className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-0.5 font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60"
+        className="tap inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-0.5 font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60"
       >
         <RotateCcw size={11} /> Try again
       </button>
-      <button type="button" onClick={() => actions.askDrop(milestone.key)} className="rounded-md border border-line bg-surface px-2.5 py-0.5 text-ink transition hover:border-line-strong">
+      <button type="button" onClick={() => actions.askDrop(milestone.key)} className="tap rounded-md border border-line bg-surface px-2.5 py-0.5 text-ink transition hover:border-line-strong">
         Drop it
       </button>
     </div>
@@ -753,12 +403,13 @@ function IdeaSheet(props: {
   milestone: MilestoneView;
   ideas: TreeIdea[];
   idea: TreeIdea;
-  overlay: boolean;
+  onFocus: () => void;
   onIdea: (id: string) => void;
   onMilestone: (key: string) => void;
   onClose: () => void;
 }) {
   const { tree, milestone: m, ideas, idea } = props;
+  const phone = usePhone();
   const state = deriveStates(ideas).get(idea.id) ?? idea.state;
   const [busy, setBusy] = useState(false);
   const act = async (action: "know" | "unknow" | "park" | "unpark") => {
@@ -781,37 +432,44 @@ function IdeaSheet(props: {
   const further = held ? [] : furtherOn(ideas, idea.id);
   const left = moreToGo(ideas);
   const name = (i: TreeIdea) => i.name;
+  const parent = idea.backgroundFor ? ideas.find((i) => i.id === idea.backgroundFor) : undefined;
   // The server changes nothing in a tree goal's plan while a milestone's questions are asked (the goal is at
   // "measure"), or once the goal is done: no actions then, not even Undo or Bring back.
   const frozen = props.stage === "measure" || props.stage === "done";
 
-  const button = "rounded-lg border border-line bg-surface px-3 py-1.5 text-[12.5px] text-ink transition hover:border-line-strong disabled:opacity-60";
-  const primary = "rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-semibold text-accent-ink transition hover:opacity-90 disabled:opacity-60";
+  const button = "tap rounded-lg border border-line bg-surface px-3 py-1.5 text-[14px] text-ink transition hover:border-line-strong disabled:opacity-60";
+  const primary = "tap rounded-lg bg-accent px-3 py-1.5 text-[14px] font-medium text-accent-ink transition hover:opacity-90 disabled:opacity-60";
 
   return (
-    <aside
+    <section
+      role={phone ? "dialog" : undefined}
+      aria-modal={phone || undefined}
       aria-label={`${idea.name}, details`}
-      className={cx(
-        "flex w-[300px] shrink-0 flex-col border-l border-line bg-surface",
-        props.overlay && "absolute inset-y-0 right-0 z-20 shadow-2xl",
-      )}
+      data-plan-details
+      className="absolute inset-y-0 right-0 z-20 flex w-[360px] max-w-full flex-col border-l border-line bg-surface shadow-2xl"
     >
       <div className="flex items-start gap-2 px-[18px] pt-[18px]">
-        <p className="min-w-0 flex-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-2 uppercase">
-          {idea.milestone ? `Milestone · ${m.state === "reached" ? "reached" : "its check"}` : `${m.name} · ${IDEA_STATE_LABEL[state]}`}
+        <p className="min-w-0 flex-1 text-[12px] font-medium tracking-[0.06em] text-ink-2 uppercase">
+          {idea.milestone ? `Milestone · ${m.state === "reached" ? "reached" : "its check"}` : `${m.name} · ${ideaLabels[state]}`}
         </p>
-        <button type="button" onClick={props.onClose} className="-mt-1 -mr-1 grid size-6 shrink-0 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink" aria-label="Close (Escape)" title="Close (Esc)">
+        <button type="button" onClick={props.onClose} className="-mt-1 -mr-1 grid size-6 shrink-0 place-items-center pointer-coarse:-mt-3 pointer-coarse:-mr-2.5 pointer-coarse:size-11 rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink" aria-label="Close (Escape)" title="Close (Esc)">
           <X size={14} />
         </button>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-[18px] pb-[18px]">
-        <h3 ref={heading} tabIndex={-1} className="mt-1 text-[16px] font-semibold text-ink outline-none">
+        <h3 ref={heading} tabIndex={-1} className="mt-3 font-reading text-[24px] leading-tight tracking-tight text-ink outline-none">
           {idea.name}
         </h3>
         {idea.statement ? (
-          <p className="selectable mt-1 text-[13px] leading-relaxed text-ink-2">{idea.statement}</p>
+          <p className="selectable mt-1 text-[15px] leading-relaxed text-ink-2">{idea.statement}</p>
         ) : (
           <p className="mt-1 text-[13px] text-ink-2 italic">Hidden until the questions are done</p>
+        )}
+        {parent && (
+          <p className="mt-2 text-[14px] text-ink-2">
+            Added as background for{" "}
+            <button type="button" className="font-medium text-accent hover:underline" onClick={() => props.onIdea(parent.id)}>{parent.name}</button>
+          </p>
         )}
         {idea.from && (
           <p className="mt-1.5 text-[12px] text-ink-2">
@@ -828,6 +486,9 @@ function IdeaSheet(props: {
           </p>
         )}
         {!idea.milestone && <StatePill state={state} missing={missing.length} />}
+        <button type="button" onClick={props.onFocus} className="tap mt-3 flex items-center gap-2 rounded-lg bg-accent-soft px-3 py-2 text-sm font-medium text-accent hover:underline">
+          <Crosshair size={16} /> Focus on this idea
+        </button>
 
         {idea.milestone ? (
           <>
@@ -858,7 +519,7 @@ function IdeaSheet(props: {
                 {next.length ? (
                   next.map((u) => <Row key={u.id} onClick={() => props.onIdea(u.id)} label={u.milestone ? `${u.name}'s check` : u.name} sub="ready right after this" accent />)
                 ) : (
-                  <li className="border-b border-line py-[5px] text-[12.5px] text-ink-2">Nothing new yet{further.length ? ": see Further on" : ""}</li>
+                  <li className="border-b border-line py-[5px] text-[14px] text-ink-2">Nothing new yet{further.length ? ": see Further on" : ""}</li>
                 )}
               </List>
             )}
@@ -878,7 +539,7 @@ function IdeaSheet(props: {
         )}
 
         {!idea.milestone && !frozen && (
-          <div className="mt-3.5 flex flex-wrap gap-1.5">
+          <div className="plan-actions mt-3.5 flex flex-wrap gap-1.5">
             {state === "known" && idea.selfReported ? (
               <button type="button" disabled={busy} onClick={() => void act("unknow")} className={button}>
                 Undo “I know this”
@@ -903,7 +564,7 @@ function IdeaSheet(props: {
           </div>
         )}
       </div>
-    </aside>
+    </section>
   );
 }
 
@@ -925,8 +586,8 @@ function StatePill({ state, missing }: { state: IdeaState; missing: number }) {
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="mt-4">
-      <p className="text-[10.5px] font-medium tracking-[0.06em] text-ink-2 uppercase">{title}</p>
-      <p className="mt-1 text-[12.5px] text-ink">{children}</p>
+      <p className="text-[12px] font-medium tracking-[0.06em] text-ink-2 uppercase">{title}</p>
+      <p className="mt-1 text-[14px] text-ink">{children}</p>
     </div>
   );
 }
@@ -934,7 +595,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 function List({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="mt-4">
-      <p className="text-[10.5px] font-medium tracking-[0.06em] text-ink-2 uppercase">{title}</p>
+      <p className="text-[12px] font-medium tracking-[0.06em] text-ink-2 uppercase">{title}</p>
       <ul className="mt-1">{children}</ul>
     </div>
   );
@@ -943,14 +604,14 @@ function List({ title, children }: { title: string; children: ReactNode }) {
 function Row({ label, sub, accent, ok, onClick }: { label: string; sub?: string | undefined; accent?: boolean; ok?: boolean; onClick?: () => void }) {
   const body = (
     <>
-      <span className="block text-[12.5px] text-ink">{label}</span>
-      {sub && <span className={cx("block text-[11.5px]", accent ? "text-accent" : ok ? "text-known" : "text-ink-2")}>{sub}</span>}
+      <span className="block text-[14px] text-ink">{label}</span>
+      {sub && <span className={cx("block text-[13px]", accent ? "text-accent" : ok ? "text-known" : "text-ink-2")}>{sub}</span>}
     </>
   );
   return (
     <li className="border-b border-line">
       {onClick ? (
-        <button type="button" onClick={onClick} className="-mx-1.5 block w-[calc(100%+12px)] rounded-md px-1.5 py-[5px] text-left transition hover:bg-raised">
+        <button type="button" onClick={onClick} className="tap -mx-1.5 block w-[calc(100%+12px)] rounded-md px-1.5 py-[5px] text-left transition hover:bg-raised">
           {body}
         </button>
       ) : (

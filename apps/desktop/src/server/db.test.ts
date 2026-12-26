@@ -28,7 +28,7 @@ function version16(file: string, seed: string, version = 16): void {
     ALTER TABLE goal_claims ADD COLUMN can_do TEXT;
     ALTER TABLE evidence ADD COLUMN written INTEGER;
     ALTER TABLE evidence ADD COLUMN origin TEXT;
-    ${version === 17 ? `
+    ${version >= 17 ? `
       CREATE TABLE study_notes (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, saved INTEGER NOT NULL, note TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE study_sessions (chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, target INTEGER NOT NULL DEFAULT 3, finished_at TEXT);
       CREATE TABLE paired_clients (id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, digest TEXT UNIQUE NOT NULL);
@@ -57,8 +57,8 @@ describe("openDb", () => {
     fresh.close();
   });
 
-  it("converts pre-milestone measure and done goals from v17 cleanly into milestones", () => {
-    const file = path.join(tempDir(), "mac17.db");
+  it.each([17, 18])("converts pre-milestone measure and done goals from Mac v%i cleanly into milestones", (ver) => {
+    const file = path.join(tempDir(), `mac${ver}.db`);
     version16(
       file,
       `
@@ -76,7 +76,7 @@ describe("openDb", () => {
         ('g2', 't2', 'target', 'Use done target', 't', 't');
       INSERT INTO paired_clients VALUES ('p-id', 'iPhone', 1, 'digest-1');
       `,
-      17,
+      ver,
     );
     const db = openDb(file);
     const repo = new Repo(db);

@@ -351,13 +351,15 @@ function migrate(db: Db): void {
       db.exec(SCHEMA);
       db.exec(EXTRA_TABLES);
       for (const t of SYNCED_TABLES) db.exec(changeLogTriggers(t));
-    } else if (version === 18) {
-      db.exec(EXTRA_TABLES);
     } else {
-      migrateLegacyGoals(db);
-      db.exec(FROM_16);
+      // Both Mac and Linux builds used version 18 with different schemas: detect pre-cleanup layout by column.
+      const cols = new Set((db.prepare("PRAGMA table_info(goals)").all() as { name: string }[]).map((c) => c.name));
+      if (cols.has("scope_revision")) {
+        migrateLegacyGoals(db);
+        db.exec(FROM_16);
+        renormalize(db);
+      }
       db.exec(EXTRA_TABLES);
-      renormalize(db);
     }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   });

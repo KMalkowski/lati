@@ -62,7 +62,7 @@ export function formatAnswer(card: AnsweredCard): string {
     if (a.text.trim()) lines.push(`Answer: ${a.text.trim()}`);
     lines.push(`Confidence: ${a.confidence === null ? "not given" : `${a.confidence}/5`}`);
   }
-  if (a.reasoning.trim()) lines.push(`Their thinking: ${a.reasoning.trim()}`);
+  if (a.reasoning.trim()) lines.push(`Thought aloud (unedited, often dictated): ${a.reasoning.trim()}`);
   if (a.felt) lines.push(`Marked: too ${a.felt === "easy" ? "easy" : "hard"}`);
   if (card.rubric && card.rubric.length > 0) {
     lines.push(`Grade it against each criterion (grade with rubric: one { id, met } per id; Lati works out the verdict):\n${card.rubric.map((r) => `- ${r.id}: ${r.criterion}`).join("\n")}`);

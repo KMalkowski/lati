@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lati · Remote access proposal</title>
+<style>
+:root{
+ --blue:color-mix(in srgb,var(--chart-1,#1348dc) 74%,var(--foreground,#1348dc));--ink:var(--foreground,#393d45);--rule:var(--border,#cbcfd4);
+ --paper:var(--card,#fafafa);--soft:color-mix(in srgb,var(--blue) 8%,transparent);
+ --serif:"IBM Plex Serif",Georgia,serif;--mono:"IBM Plex Mono",var(--font-mono,ui-monospace,monospace)
+}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.6 var(--mono)}
+main{max-width:980px;margin:auto}
+h1,h2,h3,p,figure,ol,dl,dd{margin:0}
+h1,h2,h3{font-family:var(--serif);font-weight:400;line-height:1.1;letter-spacing:-.035em}
+h1{font-size:clamp(38px,6.6vw,67px);margin:14px 0}
+h2{font-size:clamp(30px,4.7vw,43px);margin:8px 0 20px}
+h3{font-size:23px}
+em,a,.label,.num{color:var(--blue)}
+a{text-underline-offset:3px}
+.label,.num{font-size:11px;letter-spacing:.11em;text-transform:uppercase;font-weight:600}
+header{padding:24px 0 26px}
+header p{max-width:74ch}
+section,footer{border-top:1px solid var(--rule);position:relative;padding:28px 0 34px}
+section:before,footer:before{content:"";position:absolute;top:-4px;left:2px;width:7px;height:7px;background:var(--blue);transform:rotate(45deg)}
+button{font:inherit;font-size:13px;border:1px solid var(--rule);border-radius:4px;padding:8px 12px;color:inherit;cursor:pointer;background:transparent;transition:background .15s}
+button:hover{background:var(--soft)}
+button[aria-pressed=true]{background:var(--blue);color:var(--background,#fff);border-color:var(--blue)}
+:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+.route,.steps{display:flex;gap:6px;flex-wrap:wrap}
+.route button,.steps button{flex:1}
+#reach{font-size:13px;margin:12px 0 18px;min-height:3.2em}
+.map{background-color:var(--paper);background-image:linear-gradient(to right,color-mix(in srgb,var(--rule) 35%,transparent) 1px,transparent 1px),linear-gradient(color-mix(in srgb,var(--rule) 35%,transparent) 1px,transparent 1px);background-size:20px 20px;border:1px solid var(--rule);border-radius:4px;padding:20px 16px 22px}
+.maphead{display:flex;justify-content:space-between;align-items:center;font-size:11px;gap:8px}
+.maphead span:last-child{text-align:right}
+.nodes{display:grid;grid-template-columns:1fr .75fr 1.15fr .75fr 1fr;align-items:start;text-align:center;margin-top:22px;gap:2px}
+.node svg{display:block;width:100%;height:90px;max-width:128px;margin:auto;fill:var(--paper);stroke:currentColor;stroke-width:1.9;stroke-linejoin:round;stroke-linecap:round}
+.node strong{display:block;font:normal 22px/1.2 var(--serif);margin:10px 0 4px;letter-spacing:-.025em}
+.node small,.edge{font-size:12px;line-height:1.5;display:block}
+.blue,.active{color:var(--blue)}
+.edge{margin-top:22px}
+.edge svg{display:block;width:100%;height:24px;stroke:currentColor;fill:none;stroke-width:2}
+.edge path{opacity:.32}
+[data-stage="0"] .first .out,[data-stage="1"] .second .out,[data-stage="2"] .back{opacity:1;stroke:var(--blue);stroke-width:3}
+.steps{margin:14px 0 10px}
+#story{border-left:2px solid var(--blue);padding:10px 14px;background:var(--soft);min-height:6.4em;font-size:13px}
+ol{list-style:none;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:22px}
+li p,dl,.note,footer{font-size:13px}
+li h3{margin:5px 0 9px}
+.note{margin-top:20px;padding:14px 16px;background:var(--soft);border-radius:4px}
+dl>div{display:grid;grid-template-columns:29% 1fr;gap:18px;border-top:1px solid var(--rule);padding:13px 0}
+dt{font-weight:bold}
+footer{padding:20px 0}
+footer p{margin-bottom:10px}
+@media(min-width:1000px){header{padding-top:46px}section{padding:40px 0}#story{min-height:5em}}
+@media(max-width:600px){
+ body{font-size:13px}header{padding-top:14px}section{padding:22px 0}
+ ol,dl>div{grid-template-columns:1fr;gap:4px}li+li{margin-top:14px}
+ .map{padding:14px 8px}.nodes{grid-template-columns:1fr 10% 1.05fr 10% 1fr;margin-top:14px}
+ .node svg{height:65px}.node strong{font-size:18px;margin-top:5px}
+ .node small,.maphead,.maphead .label{font-size:10px}.edge span{display:none}.edge{margin-top:20px}
+ button{font-size:12px;padding:8px 4px}.steps button{line-height:1.4}
+ #reach,#story{min-height:0}.route button{flex-basis:45%}
+}
+@media(prefers-reduced-motion:reduce){button{transition:none}}
+@media print{section,li,dl>div{break-inside:avoid}button{color:inherit!important;background:none!important}button[aria-pressed=true]{text-decoration:underline}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="label">Lati &nbsp; / &nbsp; Remote access proposal</div>
+<h1>One home computer. <em>Any screen.</em></h1>
+<p>Run Lati and Claude Code at home. Open the same chats on your work laptop or tablet through a browser or a second Lati app. Only the home computer needs Claude Code.</p>
+</header>
+<section aria-labelledby="flow">
+<div class="label">01 &nbsp; / &nbsp; Data flow</div>
+<h2 id="flow">Where does <em>your question</em> go?</h2>
+<div class="route" role="group" aria-label="Choose who can reach the sign-in page">
+<button aria-pressed="true" data-route="0">Private network</button>
+<button aria-pressed="false" data-route="1">Internet · no VPN</button>
+</div>
+<p id="reach" aria-live="polite">Start with Tailscale Serve for private access. Funnel opens the sign-in page to the internet for clients without Tailscale.</p>
+<figure>
+<div class="map" data-stage="0">
+<div class="maphead"><span class="label" id="routeName">Tailscale Serve</span><span>Encrypted HTTPS · Pairing required</span></div>
+<div class="nodes">
+<div class="node">
+<svg viewBox="0 0 128 90" aria-hidden="true">
+<rect x="10" y="13" width="93" height="59" rx="4"/><path d="M4 72h105l-5 7H10z"/><path d="M46 72l2 3h16l2-3"/>
+<g class="blue"><path d="M22 25h53v20H42l-7 6v-6H22z"/><path d="M30 32h34m-34 6h21"/></g>
+<rect x="84" y="29" width="39" height="55" rx="4"/><path d="M99 78h8"/><path class="blue" d="M92 40h22m-22 6h14m-14 11h20"/></svg>
+<strong>Your device</strong><small>Browser or<br>Lati desktop</small>
+</div>
+<div class="edge first" aria-hidden="true"><span>Question</span><svg viewBox="0 0 90 24" preserveAspectRatio="none"><path class="out" d="M1 6H87m-7-5 7 5-7 5"/><path class="back" d="M89 18H3m7-5-7 5 7 5"/></svg><span>Live reply</span></div>
+<div class="node">
+<svg viewBox="0 0 128 90" aria-hidden="true">
+<path class="blue" d="M7 39 64 3l57 36M17 33v49h94V33"/><path d="M87 17V8h13v17"/>
+<rect x="30" y="33" width="61" height="36" rx="3"/><path d="M53 69v7m-9 0h21"/>
+<path class="blue" d="M40 43l7 6-7 6m12 0h11"/>
+<path d="M76 53v23c0 8 30 8 30 0V53"/><ellipse cx="91" cy="53" rx="15" ry="5"/><path d="M76 61c0 8 30 8 30 0m-30 8c0 8 30 8 30 0"/></svg>
+<strong>Home host</strong><small>Lati · SQLite<br>Claude Code</small>
+</div>
+<div class="edge second" aria-hidden="true"><span>Context</span><svg viewBox="0 0 90 24" preserveAspectRatio="none"><path class="out" d="M1 6H87m-7-5 7 5-7 5"/><path class="back" d="M89 18H3m7-5-7 5 7 5"/></svg><span>Answer</span></div>
+<div class="node">
+<svg viewBox="0 0 128 90" aria-hidden="true">
+<path d="M32 73a22 22 0 0 1-3-44 27 27 0 0 1 51-3 19 19 0 0 1 26 13 17 17 0 0 1-2 34z"/>
+<g class="blue"><path d="M45 47h38m-19-19v38M51 34l26 26m0-26L51 60M57 30l14 34m10-24L47 54m0-14 34 14M71 30 57 64"/></g></svg>
+<strong>AI provider</strong><small>Processes the<br>model request</small>
+</div>
+</div>
+</div>
+<figcaption>
+<div class="steps" role="group" aria-label="Trace a message">
+<button data-step="0" aria-pressed="true">1. Send</button>
+<button data-step="1" aria-pressed="false">2. Generate</button>
+<button data-step="2" aria-pressed="false">3. Stream back</button>
+</div>
+<p id="story" aria-live="polite">The home host checks the session, sends the question and relevant context to the AI provider, then saves and streams the reply.</p>
+</figcaption>
+</figure>
+<p class="note"><b>What leaves home?</b> The AI provider receives your prompt and relevant context. A paired device can read your learning history. The database file and provider credentials stay on the host.</p>
+</section>
+<section aria-labelledby="pair">
+<div class="label">02 &nbsp; / &nbsp; First connection</div>
+<h2 id="pair">Pair once, <em>before you leave.</em></h2>
+<ol>
+<li><span class="num">01 / Home</span><h3>Invite a device</h3><p>Turn on sharing. Lati shows a QR code for the address and a separate one-time code. The code expires in 10 minutes or after five wrong tries.</p></li>
+<li><span class="num">02 / New device</span><h3>Request access</h3><p>Open the address in a browser or choose “Connect to existing Lati” in the app. Enter the code and a name like “Work laptop”.</p></li>
+<li><span class="num">03 / Home</span><h3>Check and approve</h3><p>Match the hostname and confirmation number on both screens. Approve at home. Each browser profile or app gets its own revocable session.</p></li>
+</ol>
+<p class="note"><b>Next time</b> open the bookmark or select Home in the app. Keep the host awake and Lati running. If the tablet disconnects mid-answer, the host keeps working. Reconnecting fetches the latest chat.</p>
+</section>
+<section aria-labelledby="risks">
+<div class="label">03 &nbsp; / &nbsp; Security</div>
+<h2 id="risks">What could <em>go wrong?</em></h2>
+<dl>
+<div><dt>A stranger finds the address</dt><dd>Keep sharing off by default. Route traffic only to the sign-in server on port 5741. Never publish trusted port 5740. Limit attempts and require host approval.</dd></div>
+<div><dt>A laptop goes missing</dt><dd>Revoke that session at home. Reject new requests and close its live streams immediately. Other devices stay connected. Revocation cannot erase content already copied.</dd></div>
+<div><dt>A client has too much power</dt><dd>Allow learning actions, including sending paid requests. Block provider changes, imports, exports, deletion and device administration on the server. Hiding buttons alone offers no protection.</dd></div>
+<div><dt>A work device is monitored</dt><dd>HTTPS protects data in transit. An employer-managed device may still record what you see or type. Use a temporary session if permitted, and keep sensitive chats on personal devices.</dd></div>
+<div><dt>A session token leaks</dt><dd>Use protected browser cookies or the desktop OS credential store. Keep only token hashes at home. Expire inactive sessions after 30 days and all sessions after 180 days. A stolen token can work until expiry or revocation.</dd></div>
+</dl>
+<p class="note"><b>Release priority</b> — Lati already has browser codes and live replies. Add server-side permissions, individual revocation and expiry for open streams before wider exposure. Then connect both apps to one running host.</p>
+</section>
+<footer>
+<p><b>Why start here?</b> T3 Connect manages accounts and tunnels for automatic discovery. A known home address plus device pairing meets this use case without running a new Lati cloud service.</p>
+<a href="https://github.com/pingdotgg/t3code/blob/3db1315dfaf3789a280b2fef357c394b823cbf3c/docs/internals/06_t3-connect.md">T3 Connect</a> · <a href="https://tailscale.com/kb/1312/serve">Tailscale Serve</a> · <a href="https://tailscale.com/kb/1223/funnel">Tailscale Funnel</a>
+</footer>
+</main>
+<script>
+const routes=[
+ ["Tailscale Serve","Recommended for personal devices. Only permitted devices on your private Tailscale network can reach sign-in. Each needs Tailscale access."],
+ ["Tailscale Funnel","For a browser or app without Tailscale installed. Anyone online can reach sign-in. The relay cannot read the encrypted traffic. Only approved clients get data."]
+];
+const stories=[
+ "You ask “Why do eclipses happen?” Your browser or app sends the question over HTTPS. Lati at home checks your session and permission to send before accepting it.",
+ "Claude Code runs at home. It sends the question and relevant lesson context to the configured AI provider. The provider generates a response using your home account’s quota.",
+ "The provider sends the answer to the host. Lati saves it in SQLite and streams text to connected clients through server-sent events. A reconnect refreshes the chat without resending the question."
+];
+function choices(key,render){
+ const controls=document.querySelectorAll('[data-'+key+']');
+ function select(button){
+  controls.forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
+  render(Number(button.dataset[key]));
+ }
+ controls.forEach(b=>b.addEventListener('click',()=>select(b)));
+ select(controls[0]);
+}
+choices('route',i=>{
+ document.querySelector('#routeName').textContent=routes[i][0];
+ document.querySelector('#reach').textContent=routes[i][1];
+});
+choices('step',i=>{
+ document.querySelector('.map').dataset.stage=i;
+ document.querySelector('#story').textContent=stories[i];
+ document.querySelectorAll('.node').forEach((n,j)=>n.classList.toggle('active',i===2||j===1||j===i*2));
+});
+</script>
+</body>
+</html>

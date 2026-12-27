@@ -53,6 +53,9 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
   const graphChanged = () => emit({ type: "graph.changed" });
   const busy = (chatId: string) => Boolean(engine.jobState(chatId)) || engine.queued(chatId) > 0;
 
+  // A paired browser keeps its own study defaults, and never sees the proxy's address.
+  const settings = () => (client ? { ...tutor.settings(), claudeProxyUrl: null, ...repo.studyDefaults() } : tutor.settings());
+
   return {
     "devices.control": (input) => {
       if (!host.devices) throw new Error("Device access is available only in the desktop app.");
@@ -70,8 +73,25 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
     },
     "study.target": ({ chatId, target }) => {
       if (!repo.chat(chatId)) throw new Error("Chat not found.");
-      repo.db.prepare("INSERT INTO study_sessions(chat_id, target) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET target = excluded.target").run(chatId, target);
+      repo.saveStudyPreferences(chatId, { target });
+      emit({ type: "chat.changed", chatId });
       return studySummary(repo, chatId);
+    },
+    "study.preferences": ({ chatId, replaceOpenCard, ...patch }) => {
+      if (!repo.chat(chatId)) throw new Error("Chat not found.");
+      transaction(repo.db, () => {
+        repo.saveStudyPreferences(chatId, patch);
+        if (replaceOpenCard) engine.replaceOpenCard(chatId);
+      });
+      emit({ type: "chat.changed", chatId });
+      return studySummary(repo, chatId);
+    },
+    "study.defaults": (patch) => {
+      transaction(repo.db, () => {
+        for (const [key, value] of Object.entries(patch)) if (value !== undefined) repo.saveSetting(key, value);
+      });
+      chatsChanged();
+      return settings();
     },
     "study.review": () => {
       const claimIds = repo.dueClaims(nowIso(), 3);
@@ -87,12 +107,11 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
     },
 
     "app.bootstrap": () => {
-      const all = { providers: tutor.statuses(), settings: tutor.settings(), chats: chatSummaries(repo), practice: repo.practiceSummary(new Date().toISOString()), claimCount: repo.claimCount(), dataDir };
+      const all = { providers: tutor.statuses(), settings: settings(), chats: chatSummaries(repo), practice: repo.practiceSummary(new Date().toISOString()), claimCount: repo.claimCount(), dataDir };
       if (!client) return all;
       return {
         ...all,
         dataDir: "",
-        settings: { ...all.settings, claudeProxyUrl: null },
         providers: all.providers.map((p) => ({ ...p, path: null, proxyUrl: null, message: p.message && withoutHostDetails(p.message) })),
       };
     },
@@ -203,8 +222,8 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
       engine.skipMeasure(goalId);
       return OK;
     },
-    "goals.startOutline": ({ goalId, revision, keep, quickStart }) => {
-      engine.startOutline(goalId, revision, keep, quickStart);
+    "goals.startOutline": ({ goalId, revision, keep, quickStart, questionFormat }) => {
+      engine.startOutline(goalId, revision, keep, quickStart, questionFormat);
       return OK;
     },
     "goals.milestone": ({ goalId, key, action }) => {

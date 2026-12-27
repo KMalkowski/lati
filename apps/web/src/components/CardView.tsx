@@ -66,7 +66,11 @@ export function CardView(props: {
   onBackToLesson?: () => void;
 }) {
   const { card, chatId } = props;
-  const meta = card.diagnostic ? { ...KIND.predict, label: "Background · ungraded" } : KIND[card.kind];
+  const meta = card.diagnostic
+    ? { ...KIND.predict, label: "Background · ungraded" }
+    : card.kind === "probe" && card.choices
+      ? { label: "Quick check", icon: CircleHelp, tone: "text-accent" }
+      : KIND[card.kind];
   // Shortcuts need a keyboard: none on a phone or touch screen.
   const touch = useTouch();
   const phone = usePhone();

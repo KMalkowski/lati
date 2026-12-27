@@ -27,7 +27,7 @@ export type JobInput =
   | { type: "message"; text: string; messageId?: string; backgroundCardId?: string; shaping?: { revision: number; leftOut: string[] } }
   | { type: "answer"; cardId: string }
   | { type: "next"; after?: "dontKnow" | "known"; fromCard?: string }
-  | { type: "continue"; fromCard?: string; note?: "hard" | "known" }
+  | { type: "continue"; fromCard?: string; note?: "hard" | "known" | "reformat" }
   | { type: "expand"; milestoneId: string }
   | { type: "outline"; text: string };
 

@@ -1,9 +1,9 @@
-import type { GoalView, MessagePart, OutlineMilestone } from "@lati/contracts";
+import type { GoalView, MessagePart, OutlineMilestone, QuestionFormat, ServerEvent } from "@lati/contracts";
 import { Check, ChevronDown, ChevronRight, Play } from "lucide-react";
 import { createContext, useContext, useEffect, useId, useRef, useState } from "react";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
-import { rpc } from "../lib/rpc.ts";
+import { rpc, useRpc } from "../lib/rpc.ts";
 import { joinNames, lowerFirst, outlineDependents, outlineStart, plural } from "../lib/tree.ts";
 import { toast } from "../lib/toast.ts";
 
@@ -64,6 +64,15 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   const [ask, setAsk] = useState<{ key: string; after: OutlineMilestone[] } | null>(null);
   const listId = useId();
   const [quickStart, setQuickStart] = useState(true);
+  const summary = useRpc(
+    "study.summary",
+    live && g ? { chatId: g.chatId } : null,
+    (e: ServerEvent) => !!g && (e.type === "chats.changed" || (e.type === "chat.changed" && e.chatId === g.chatId)),
+  );
+  const [questionFormat, setQuestionFormat] = useState<QuestionFormat>("mixed");
+  useEffect(() => {
+    if (summary.data?.questionFormat) setQuestionFormat(summary.data.questionFormat);
+  }, [summary.data?.questionFormat]);
   const [expanded, setExpanded] = useState(false);
   // An older draft collapses its list (expandable) and its intro; the started card and the live one show them.
   const collapsed = !current && !expanded;
@@ -121,7 +130,15 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   const begin = async () => {
     if (!g || !shaping) return;
     try {
-      const ran = await shaping.run(() => rpc("goals.startOutline", { goalId: g.id, revision: part.revision, quickStart, keep: milestones.filter((m) => ticked.has(m.key)).map((m) => m.key) }));
+      const ran = await shaping.run(() =>
+        rpc("goals.startOutline", {
+          goalId: g.id,
+          revision: part.revision,
+          quickStart,
+          questionFormat,
+          keep: milestones.filter((m) => ticked.has(m.key)).map((m) => m.key),
+        }),
+      );
       if (ran) drafts.delete(key);
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
@@ -298,10 +315,26 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
       )}
 
       {live && (
-        <label className="mt-4 flex items-center gap-2 text-[13px] text-ink-2">
-          <input type="checkbox" className="accent-accent" checked={quickStart} disabled={busy} onChange={(e) => setQuickStart(e.target.checked)} />
-          Short placement · up to two quick questions per milestone
-        </label>
+        <div className="mt-4 space-y-2">
+          <label className="flex cursor-pointer items-center gap-2 text-[13px] text-ink-2 max-md:min-h-10">
+            <input type="checkbox" className="accent-accent" checked={quickStart} disabled={busy} onChange={(e) => setQuickStart(e.target.checked)} />
+            Short placement · up to two quick questions per milestone
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-[13px] text-ink-2 max-md:min-h-10">
+            <input
+              type="checkbox"
+              className="accent-accent"
+              checked={questionFormat === "choices"}
+              disabled={busy}
+              onChange={(e) => {
+                const next: QuestionFormat = e.target.checked ? "choices" : "mixed";
+                setQuestionFormat(next);
+                if (g) void rpc("study.preferences", { chatId: g.chatId, questionFormat: next }).catch((err: unknown) => toast(err instanceof Error ? err.message : String(err)));
+              }}
+            />
+            Multiple choice only · choices for every question, including milestones
+          </label>
+        </div>
       )}
       {live && (
         <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">

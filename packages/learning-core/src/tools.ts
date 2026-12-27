@@ -1,4 +1,4 @@
-import { CardKind, type JobKind, Verdict } from "@lati/contracts";
+import { CardKind, ExplanationLength, type JobKind, QuestionFormat, Verdict } from "@lati/contracts";
 import { z } from "zod";
 import { MAX_MILESTONES } from "./outline.ts";
 
@@ -95,7 +95,7 @@ export const ToolInputs = {
       .max(6)
       .optional()
       .describe(
-        "Multiple-choice options. Measure: required, three or four. Probe, and any check on a goal's target: not allowed. Elsewhere: omit for a free answer. Lati shuffles them, so each must stand alone: never refer to a choice by letter or position, here or in modelSolution.",
+        "Multiple-choice options. Measure: required, three or four. Probe, and any check on a goal's target: not allowed unless this thread is set to multiple choice only. Elsewhere: omit for a free answer unless multiple choice only is active. Lati shuffles them, so each must stand alone: never refer to a choice by letter or position, here or in modelSolution.",
       ),
     claimIds: z.array(z.string().min(1)).min(1).max(8).describe("Every claim this question is about."),
     modelSolution: z
@@ -147,6 +147,16 @@ export const ToolInputs = {
     start: z.string().min(1).optional().describe("Key of the milestone to go to now, when they name one (even if it comes after others). Omit it and, if the current milestone is dropped, Lati starts the next one."),
     add: z.string().trim().min(3).max(500).optional().describe("What to add to the plan (or a dropped milestone to bring back), in the learner's words. Lati adds it in its own step."),
   },
+  set_study_preferences: {
+    questionFormat: QuestionFormat.optional().describe('Set to "choices" for multiple choice only, or "mixed" for the default mix of choices and writing.'),
+    explanationLength: ExplanationLength.optional().describe('Set to "brief" for shorter explanations, or "standard" for the default length.'),
+    target: z.number().int().min(1).max(10).optional().describe("Questions per session (1–10)."),
+    replaceOpenCard: z
+      .boolean()
+      .optional()
+      .describe("Set true only when an unanswered open question card does not match the new format and the learner wants it redone right now."),
+    reason: z.string().trim().min(3).max(200).describe("One short clause naming what the learner asked for."),
+  },
 } satisfies Record<string, z.ZodRawShape>;
 
 export type ToolName = keyof typeof ToolInputs;
@@ -164,15 +174,17 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
     "Add a missing prerequisite under the current teaching claim when the learner identifies it, their reasoning shows it, or Lati requests it. Teach it next, then return.",
   change_plan:
     "Change the learner's path because they asked: drop milestones, go to another one now, or add something. Lati applies it when your turn ends, closes the open question of a milestone they leave, and starts the next one.",
+  set_study_preferences:
+    "Update this thread's study preferences (question format, explanation length, session length) when the learner explicitly asks for a change. Applies immediately and updates the UI.",
 };
 
 export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
-  scope: ["search_claims", "set_outline"],
-  draft: ["search_claims", "get_claim", "add_draft_tree", "ask"],
-  measure: ["search_claims", "get_claim", "ask", "grade", "change_plan"],
-  teach: ["search_claims", "get_claim", "ask", "grade", "propose_premise", "change_plan"],
-  practice: ["get_claim", "ask", "grade"],
-  chat: ["search_claims", "get_claim", "change_plan"],
+  scope: ["search_claims", "set_outline", "set_study_preferences"],
+  draft: ["search_claims", "get_claim", "add_draft_tree", "ask", "set_study_preferences"],
+  measure: ["search_claims", "get_claim", "ask", "grade", "change_plan", "set_study_preferences"],
+  teach: ["search_claims", "get_claim", "ask", "grade", "propose_premise", "change_plan", "set_study_preferences"],
+  practice: ["get_claim", "ask", "grade", "set_study_preferences"],
+  chat: ["search_claims", "get_claim", "change_plan", "set_study_preferences"],
 };
 
 export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {

@@ -395,6 +395,21 @@ export type ThoughtLevel = z.infer<typeof ThoughtLevel>;
 export const ClaudeConnection = z.enum(["auto", "account", "proxy"]);
 export type ClaudeConnection = z.infer<typeof ClaudeConnection>;
 
+/** How questions in a thread are asked: mixed (tutor decides) or multiple choice only. */
+export const QuestionFormat = z.enum(["mixed", "choices"]);
+export type QuestionFormat = z.infer<typeof QuestionFormat>;
+
+/** How detailed tutor explanations are: standard or brief. */
+export const ExplanationLength = z.enum(["standard", "brief"]);
+export type ExplanationLength = z.infer<typeof ExplanationLength>;
+
+export const StudyPreferences = z.object({
+  questionFormat: QuestionFormat,
+  explanationLength: ExplanationLength,
+  target: z.number().int().min(1).max(10),
+});
+export type StudyPreferences = z.infer<typeof StudyPreferences>;
+
 export const Settings = z.object({
   provider: ProviderId,
   antigravityTutorModel: z.string().nullable(),
@@ -408,6 +423,10 @@ export const Settings = z.object({
   claudeConnection: ClaudeConnection,
   claudeProxyUrl: z.string().nullable(),
   claudeProxyTokenSet: z.boolean(),
+  /** Default question format for new goals and practice sessions. */
+  defaultQuestionFormat: QuestionFormat,
+  /** Default explanation length for new goals and practice sessions. */
+  defaultExplanationLength: ExplanationLength,
 });
 export type Settings = z.infer<typeof Settings>;
 
@@ -447,6 +466,8 @@ export interface StudySummary {
   lastWin: string | null;
   next: string;
   target: number;
+  questionFormat: QuestionFormat;
+  explanationLength: ExplanationLength;
 }
 
 export interface LibraryEntry extends StudyNote {
@@ -477,6 +498,18 @@ export const RpcInputs = {
   "study.summary": z.object({ chatId: Id }),
   "study.finish": z.object({ chatId: Id }),
   "study.target": z.object({ chatId: Id, target: z.number().int().min(1).max(10) }),
+  "study.preferences": z.object({
+    chatId: Id,
+    questionFormat: QuestionFormat.optional(),
+    explanationLength: ExplanationLength.optional(),
+    target: z.number().int().min(1).max(10).optional(),
+    /** When true, retires an unanswered open card and queues a fresh one in the updated format. */
+    replaceOpenCard: z.boolean().optional(),
+  }),
+  "study.defaults": z.object({
+    defaultQuestionFormat: QuestionFormat.optional(),
+    defaultExplanationLength: ExplanationLength.optional(),
+  }),
   "study.review": z.object({}),
   "study.library": z.object({}),
   "study.notes": z.object({ chatId: Id }),
@@ -521,7 +554,13 @@ export const RpcInputs = {
     action: z.enum(["know", "unknow", "park", "unpark"]),
   }),
   "goals.skipMeasure": z.object({ goalId: Id }),
-  "goals.startOutline": z.object({ goalId: Id, revision: z.number().int().min(0), quickStart: z.boolean().optional(), keep: z.array(Slug).min(1).max(30) }),
+  "goals.startOutline": z.object({
+    goalId: Id,
+    revision: z.number().int().min(0),
+    quickStart: z.boolean().optional(),
+    questionFormat: QuestionFormat.optional(),
+    keep: z.array(Slug).min(1).max(30),
+  }),
   "goals.milestone": z.object({ goalId: Id, key: Slug, action: z.enum(["start", "retry", "drop"]) }),
   "goals.startCapstone": z.object({ goalId: Id }),
   "goals.addMilestones": z.object({ goalId: Id, text: z.string().trim().min(1).max(2_000) }),
@@ -563,6 +602,8 @@ export const RpcInputs = {
       .nullable()
       .optional(),
     claudeProxyToken: z.string().max(500).nullable().optional(),
+    defaultQuestionFormat: QuestionFormat.optional(),
+    defaultExplanationLength: ExplanationLength.optional(),
   }),
   "data.export": z.object({}),
   // Main writes the clipboard: the renderer is denied every web permission.
@@ -586,6 +627,8 @@ export interface RpcOutputs {
   "study.summary": StudySummary;
   "study.finish": StudySummary;
   "study.target": StudySummary;
+  "study.preferences": StudySummary;
+  "study.defaults": Settings;
   "study.review": { chatId: string };
   "study.library": LibraryEntry[];
   "study.notes": StudyNote[];

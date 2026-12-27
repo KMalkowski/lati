@@ -467,7 +467,7 @@ describe("provider-neutral turns (Antigravity)", () => {
   });
 
   it("sends Claude's model and effort, and no model or effort for Antigravity", () => {
-    const base = { tutorModel: "claude-opus-5-5", tutorEffort: "high", quickModel: "claude-haiku-5-5", quickEffort: "auto", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false, antigravityTutorThinking: "auto", antigravityQuickThinking: "low" } as const;
+    const base = { tutorModel: "claude-opus-5-5", tutorEffort: "high", quickModel: "claude-haiku-5-5", quickEffort: "auto", claudeConnection: "auto", claudeProxyUrl: null, claudeProxyTokenSet: false, antigravityTutorThinking: "auto", antigravityQuickThinking: "low", defaultQuestionFormat: "mixed", defaultExplanationLength: "standard" } as const;
     expect(turnModel({ ...base, provider: "claude", antigravityTutorModel: "g", antigravityQuickModel: null }, "tutor")).toEqual({ model: "claude-opus-5-5", effort: "high" });
     expect(turnModel({ ...base, provider: "claude", antigravityTutorModel: "g", antigravityQuickModel: null }, "quick")).toEqual({ model: "claude-haiku-5-5" });
     expect(turnModel({ ...base, provider: "antigravity", antigravityTutorModel: "g", antigravityQuickModel: null }, "tutor")).toEqual({ model: "g" });

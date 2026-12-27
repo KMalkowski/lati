@@ -109,6 +109,7 @@ export class Tutor implements TurnRunner {
       quickModel: saved.quickModel ?? DEFAULTS.quickModel,
       quickEffort: saved.quickEffort ?? DEFAULTS.quickEffort,
       ...this.connection.settings(),
+      ...this.deps.repo.studyDefaults(),
     };
   }
 

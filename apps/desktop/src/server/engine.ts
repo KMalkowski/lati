@@ -11,8 +11,10 @@ import type {
   JobKind,
   JobState,
   PromptId,
+  QuestionFormat,
   RubricItem,
   Stage,
+  StudyPreferences,
 } from "@lati/contracts";
 import { isGuess } from "@lati/contracts";
 import {
@@ -33,6 +35,7 @@ import {
   expandJob,
   firstSchedule,
   formatClaims,
+  formatPreferences,
   formatZodError,
   measureJob,
   milestoneRubric,
@@ -65,6 +68,8 @@ import { isProbeStep, ladderProbes, nextTeachStep, type TeachStep } from "./teac
 import { Transcript } from "./transcript.ts";
 
 export const MAX_BRANCH_IDEAS = 25;
+
+const CHOICES_CARD = "with 3–4 choices — or 3–6 with multiple: true — and a modelSolution";
 
 type OutlineInput = ToolInput<"set_outline">;
 
@@ -119,7 +124,9 @@ interface JobCtx {
   optInSource: string | null;
   optInProbe: { source: string; cardId: string } | null;
   optInSources: string[];
-  continueNote: "hard" | "known" | null;
+  continueNote: "hard" | "known" | "reformat" | null;
+  pendingPreferences: { patch: Partial<StudyPreferences>; replaceOpenCard: boolean } | null;
+  replaceAfter: JobInput | null;
   turn: number;
   askingCheck: boolean;
   setPreview: (preview: JobState["preview"]) => void;
@@ -174,12 +181,18 @@ export class Engine {
       const created = this.repo.insertChat("goal", autoTitle(text));
       const goal = this.repo.insertGoal(created.id, text);
       this.repo.setChatGoal(created.id, goal.id);
+      this.applyStudyDefaults(created.id);
       this.repo.insertMessage(created.id, "user", [{ type: "text", text, ...(material ? { source: material } : {}) }]);
       return created;
     });
     this.deps.emit({ type: "chats.changed" });
     this.enqueue(chat.id, { type: "start" });
     return chat.id;
+  }
+
+  private applyStudyDefaults(chatId: string): void {
+    const defaults = this.repo.studyDefaults();
+    this.repo.saveStudyPreferences(chatId, { questionFormat: defaults.defaultQuestionFormat, explanationLength: defaults.defaultExplanationLength });
   }
 
   createFree(): string {
@@ -208,6 +221,7 @@ export class Engine {
     }
     const title = focus ? `Practice · ${opts.title ?? (focus.length === 1 ? "one idea" : `${focus.length} ideas`)}` : `Practice · ${new Date().toLocaleDateString()}`;
     const chat = this.repo.insertChat("practice", title, focus);
+    this.applyStudyDefaults(chat.id);
     this.deps.emit({ type: "chats.changed" });
     if (this.practiceClaims(chat.id).length === 0) {
       this.repo.insertMessage(chat.id, "system", [
@@ -296,7 +310,7 @@ export class Engine {
       throw new Error("Pick how sure you are.");
     }
     const goalId = this.repo.chat(chatId)?.goalId ?? null;
-    if ((card.kind === "check" || card.kind === "probe") && goalId && !answer.dontKnow && !answer.text.trim() && this.isTarget(goalId, card.claimIds[0]!)) {
+    if ((card.kind === "check" || card.kind === "probe") && goalId && !answer.dontKnow && !card.choices && !answer.text.trim() && this.isTarget(goalId, card.claimIds[0]!)) {
       throw new Error("Answer this one in your own words.");
     }
     if ((card.kind === "measure" || card.kind === "probe") && answer.dontKnow && goalId) {
@@ -529,11 +543,14 @@ export class Engine {
     return measurePlan(this.repo, this.current(goalId, jobId));
   }
 
-  private measureNext(goalId: string, jobId: string | null, lines: Map<string, ClaimLine>): string {
+  private measureNext(goalId: string, jobId: string | null, lines: Map<string, ClaimLine>, choicesOnly: boolean): string {
     const plan = this.plan(goalId, jobId);
     if (plan.probe) {
       const line = lines.get(plan.probe)!;
       const m = this.milestoneSpec(goalId, plan.probe);
+      if (choicesOnly) {
+        return `${plan.probeByReport ? "They reported knowing a part of this goal target, so it's worth a probe." : "Their answers so far show they can likely reach this goal target."} Ask its probe now: one fresh case that needs the idea itself (ask, kind "probe", claimIds ["${plan.probe}"], ${CHOICES_CARD}). Don't name the idea or hint at it.\n${formatClaims([line])}`;
+      }
       return `${plan.probeByReport ? "They reported knowing a part of this goal target, so it's worth a written probe." : "Their answers so far show they can likely reach this goal target."} Ask its written probe now: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", claimIds ["${plan.probe}"], no choices, with a modelSolution). Don't name the idea or hint at it.${m ? ` ${milestoneRubric(m)}` : ""}\n${formatClaims([line])}`;
     }
     if (plan.next) {
@@ -699,6 +716,28 @@ export class Engine {
     }
     const onPath = new Set(planOrder(d.states, d.edges));
     return !card.claimIds.some((id) => onPath.has(id));
+  }
+
+  /** Takes an unanswered card away, ungraded, so its question can be asked again in the format chosen since. */
+  private retireForReplacement(chatId: string): JobInput | null {
+    const open = this.openCard(chatId);
+    if (!open || !canReplace(open)) return null;
+    this.repo.removeCard(chatId, open.id);
+    if (open.kind === "problem") return { type: "next" };
+    const goalId = this.repo.chat(chatId)?.goalId;
+    const goal = goalId ? this.repo.goal(goalId) : null;
+    if (goal?.stage === "teach") {
+      const id = open.claimIds[0]!;
+      this.repo.updateGoal(goal.id, { currentClaimId: id, ...(open.kind === "check" && this.isTarget(goal.id, id) ? { checkDue: id } : {}) });
+    }
+    return { type: "continue", note: "reformat" };
+  }
+
+  replaceOpenCard(chatId: string): void {
+    this.mustChat(chatId);
+    if (!this.idle(chatId)) throw new Error("Wait for the tutor to finish.");
+    const next = this.retireForReplacement(chatId);
+    if (next) this.enqueue(chatId, next);
   }
 
   openCardId(chatId: string): string | null {
@@ -870,6 +909,8 @@ export class Engine {
       optInProbe: null,
       optInSources: [],
       continueNote: input.type === "continue" ? (input.note ?? null) : null,
+      pendingPreferences: null,
+      replaceAfter: null,
       turn: 1,
       askingCheck: false,
       setPreview,
@@ -904,7 +945,7 @@ export class Engine {
       showsHeldText: () => kind === "scope" && !ctx.pendingOutline,
       beforeCommit: () => this.checkBeforeCommit(ctx),
       afterCommit: () => this.afterCommit(ctx),
-      next: () => [...ctx.nextInputs, ...(ctx.continueAfter ? [{ type: "continue" as const }] : [])],
+      next: () => [...ctx.nextInputs, ...(ctx.replaceAfter ? [ctx.replaceAfter] : ctx.continueAfter ? [{ type: "continue" as const }] : [])],
     };
   }
 
@@ -973,12 +1014,13 @@ export class Engine {
     if (ctx.kind !== "teach" || !ctx.goalId || !ctx.currentClaimId) return [];
     if (missing.includes("grade")) return [];
     const line = this.lines(ctx.goalId, ctx.jobId).get(ctx.currentClaimId);
+    const choicesOnly = this.choicesOnly(ctx);
     const claim = !line
       ? ""
       : ctx.checkStep
-        ? `The target to check (ask kind "check", no choices; put the facts the task needs in \`material\`):\n${formatClaims([line])}`
+        ? `The target to check (ask kind "check", ${choicesOnly ? CHOICES_CARD : "no choices"}; put the facts the task needs in \`material\`):\n${formatClaims([line])}`
         : ctx.stepKind === "probe"
-          ? `The claim to probe (ask kind "probe", with no teaching first):\n${formatClaims([line])}`
+          ? `The claim to probe (ask kind "probe", ${choicesOnly ? `${CHOICES_CARD}, ` : ""}with no teaching first):\n${formatClaims([line])}`
           : `The claim being taught:\n${formatClaims([line])}`;
     const postGrade = ctx.answered?.kind === "check" || ctx.answered?.kind === "probe";
     if (postGrade && !ctx.checkStep && ctx.stepKind === "teach" && missing.length === 1 && missing[0] === "ask" && ctx.transcript.newText >= 40) {
@@ -1159,7 +1201,22 @@ export class Engine {
     return kept.length > 0 ? `${goal.title}\nWhile shaping it, before Start:\n${kept.join("\n")}` : goal.title;
   }
 
+  private preferences(ctx: JobCtx): StudyPreferences {
+    return { ...this.repo.studyPreferences(ctx.chat.id), ...ctx.pendingPreferences?.patch };
+  }
+
+  private choicesOnly(ctx: JobCtx): boolean {
+    return this.preferences(ctx).questionFormat === "choices";
+  }
+
   private jobText(ctx: JobCtx, input: JobInput): string {
+    const text = this.stepText(ctx, input);
+    // A chat step's text carries them itself.
+    const prefs = ctx.kind === "chat" ? "" : formatPreferences(this.preferences(ctx));
+    return prefs ? `${prefs}\n${text}` : text;
+  }
+
+  private stepText(ctx: JobCtx, input: JobInput): string {
     const chat = ctx.chat;
     const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
     const answered = this.toAnswered(chat.id, ctx.answered);
@@ -1200,7 +1257,7 @@ export class Engine {
         const skippedLast = input.type === "next" && input.after !== "known";
         const knownCard = input.type === "next" && input.after === "known" && input.fromCard ? this.repo.findCard(chat.id, input.fromCard)?.card : null;
         const knownLast = knownCard ? lines.get(knownCard.claimIds[0]!)?.name : undefined;
-        return measureJob({ goal: this.goalBrief(goal!), claims: [...lines.values()], answered, path: this.pathFor(ctx), skippedLast, knownLast, next: answered ? "" : this.measureNext(goal!.id, null, lines) });
+        return measureJob({ goal: this.goalBrief(goal!), claims: [...lines.values()], answered, path: this.pathFor(ctx), skippedLast, knownLast, next: answered ? "" : this.measureNext(goal!.id, null, lines, this.choicesOnly(ctx)) });
       }
       case "teach": {
         const snapshot = this.snapshot(goal!.id);
@@ -1216,6 +1273,7 @@ export class Engine {
         const capstone = ctx.checkStep && currentId === goal!.capstoneClaimId ? this.capstoneTaskSpec(goal!) : undefined;
         let note: string | null = null;
         if (ctx.continueNote === "hard") note = "They said \"I don't know\" and marked it too hard: keep the explanation small, one worked example, one move at a time.";
+        else if (ctx.continueNote === "reformat") note = "The learner asked to redo the open question in another format. The lesson is already on screen: ask a fresh question on this idea in the format now set, with at most one short line above the card.";
         else if (ctx.continueNote === "known" && input.type === "continue" && input.fromCard) {
           const known = this.repo.findCard(chat.id, input.fromCard)?.card;
           const name = known ? lines.get(known.claimIds[0]!)?.name : undefined;
@@ -1254,7 +1312,7 @@ export class Engine {
         ]
           .filter(Boolean)
           .join("\n");
-        return teachJob({ goal: this.goalBrief(goal!), current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone, path: this.pathFor(ctx) });
+        return teachJob({ goal: this.goalBrief(goal!), current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone, choicesOnly: this.choicesOnly(ctx), path: this.pathFor(ctx) });
       }
       case "practice": {
         const pools = this.practicePools(chat.id);
@@ -1267,7 +1325,7 @@ export class Engine {
       case "chat": {
         const open = this.openCard(chat.id);
         const stage = chat.kind === "goal" ? (goal?.stage ?? "draft") : chat.kind;
-        const prompt = chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open ? this.openCardInfo(chat, open) : null, path: this.pathFor(ctx) });
+        const prompt = chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open ? this.openCardInfo(chat, open) : null, path: this.pathFor(ctx), prefs: this.preferences(ctx) });
         if (stage === "teach" && open && (open.kind === "check" || open.kind === "predict") && goal?.capstoneClaimId !== open.claimIds[0]) {
           return `${prompt}\nIf they describe a missing prerequisite, name the specific step and point them to “I’m missing some background” on the card. That pauses the question and lets you adjust the plan without a grade.`;
         }
@@ -1309,6 +1367,8 @@ export class Engine {
     switch (name) {
       case "change_plan":
         return this.toolChangePlan(ctx, input as ToolInput<"change_plan">);
+      case "set_study_preferences":
+        return this.toolSetPreferences(ctx, input as ToolInput<"set_study_preferences">);
       case "search_claims":
         return this.toolSearch(ctx, input as ToolInput<"search_claims">);
       case "get_claim":
@@ -1324,6 +1384,34 @@ export class Engine {
       case "propose_premise":
         return transaction(this.repo.db, () => this.toolPropose(ctx, input as ToolInput<"propose_premise">));
     }
+  }
+
+  private toolSetPreferences(ctx: JobCtx, { replaceOpenCard, questionFormat, explanationLength, target }: ToolInput<"set_study_preferences">): string {
+    const patch = { ...(questionFormat && { questionFormat }), ...(explanationLength && { explanationLength }), ...(target && { target }) };
+    const changes = Object.keys(patch).length > 0;
+    if (!changes && !replaceOpenCard) throw new ToolError("Specify at least one preference to change: questionFormat, explanationLength, or target.");
+    if (ctx.chat.kind === "free" && (patch.questionFormat !== undefined || patch.target !== undefined || replaceOpenCard)) {
+      throw new ToolError("Question format and session length apply to goals and practice sessions, not free chat.");
+    }
+    const open = this.openCard(ctx.chat.id);
+    const replace = !!replaceOpenCard && !ctx.transcript.cardId && !!open && open.id !== ctx.answered?.id && canReplace(open);
+    ctx.pendingPreferences = { patch: { ...ctx.pendingPreferences?.patch, ...patch }, replaceOpenCard: replace || !!ctx.pendingPreferences?.replaceOpenCard };
+    return replace
+      ? "Preferences saved. Lati retires the open card and asks a fresh one in the new format after your reply: acknowledge briefly and end your turn without a card."
+      : "Preferences saved for this thread. Follow them from here on.";
+  }
+
+  private commitPreferences(ctx: JobCtx): void {
+    if (!ctx.pendingPreferences) return;
+    const before = this.repo.studyPreferences(ctx.chat.id);
+    const next = this.repo.saveStudyPreferences(ctx.chat.id, ctx.pendingPreferences.patch);
+    const notes = [
+      next.questionFormat === before.questionFormat ? "" : next.questionFormat === "choices" ? "Multiple choice only" : "Mixed questions",
+      next.explanationLength === before.explanationLength ? "" : next.explanationLength === "brief" ? "Brief explanations" : "Standard explanations",
+      next.target === before.target ? "" : `${next.target} ${next.target === 1 ? "question" : "questions"} per session`,
+    ].filter(Boolean);
+    if (notes.length > 0) this.repo.insertMessage(ctx.chat.id, "system", [{ type: "notice", tone: "info", text: `Updated for this thread: ${notes.join(" · ")}.` }]);
+    if (ctx.pendingPreferences.replaceOpenCard && !ctx.planChange?.leaves && !ctx.transcript.cardId) ctx.replaceAfter = this.retireForReplacement(ctx.chat.id);
   }
 
   private toolSearch(ctx: JobCtx, input: ToolInput<"search_claims">): string {
@@ -1493,7 +1581,7 @@ export class Engine {
     if (this.plan(goalId, ctx.jobId).done) {
       return `${saved} In a sentence or two, say what this milestone is about, without listing the ideas it rests on. Nothing needs asking first; Lati takes it from here.`;
     }
-    return `${saved} In a sentence or two, say what this milestone is about and that a few quick questions come first, without listing the ideas it rests on. Then: ${this.measureNext(goalId, ctx.jobId, lines)}`;
+    return `${saved} In a sentence or two, say what this milestone is about and that a few quick questions come first, without listing the ideas it rests on. Then: ${this.measureNext(goalId, ctx.jobId, lines, this.choicesOnly(ctx))}`;
   }
 
   private toolAsk(ctx: JobCtx, input: ToolInput<"ask">): string {
@@ -1528,10 +1616,12 @@ export class Engine {
       throw new ToolError("They've just made a prediction. Resolve it and explain, then ask a check.");
     }
     const measuring = ctx.kind === "draft" || ctx.kind === "measure";
+    const choicesOnly = this.choicesOnly(ctx);
+    const format = choicesOnly ? CHOICES_CARD : "no choices";
     if (ctx.kind === "teach") {
       if (input.kind === "probe" && ctx.stepKind !== "probe") throw new ToolError("This claim is being taught: ask a predict or check card, not a probe.");
       if (input.kind !== "probe" && ctx.stepKind === "probe") {
-        throw new ToolError(`This step is a written probe: ask kind "probe" on [${ctx.currentClaimId}], with no teaching first.`);
+        throw new ToolError(`This step is a ${choicesOnly ? "" : "written "}probe: ask kind "probe" on [${ctx.currentClaimId}], ${format}, with no teaching first.`);
       }
     }
     if ((input.kind === "predict" || input.kind === "check" || input.kind === "probe") && ctx.kind === "teach" && ctx.goalId && ctx.currentClaimId) {
@@ -1552,7 +1642,7 @@ export class Engine {
         this.moveTo(ctx, next);
         const line = this.repo.claim(next.claimId)!;
         throw new ToolError(
-          `The learner just set this claim aside or marked it known. Move on to [${next.claimId}] ${line.name}: ${line.statement}${next.kind === "probe" ? ' (a written probe: ask kind "probe", no teaching first)' : ""}`,
+          `The learner just set this claim aside or marked it known. Move on to [${next.claimId}] ${line.name}: ${line.statement}${next.kind === "probe" ? ` (a ${choicesOnly ? "" : "written "}probe: ask kind "probe", ${format}, no teaching first)` : ""}`,
         );
       }
     }
@@ -1568,7 +1658,7 @@ export class Engine {
       );
     }
     if (ctx.checkStep && input.kind !== "check") {
-      throw new ToolError(`This step only asks the target's check: kind "check" on ["${ctx.currentClaimId}"], no choices.`);
+      throw new ToolError(`This step only asks the target's check: kind "check" on ["${ctx.currentClaimId}"], ${format}.`);
     }
     if (ctx.kind === "teach" && !ctx.checkStep && input.kind === "check" && ctx.goalId && ctx.currentClaimId && this.isTarget(ctx.goalId, ctx.currentClaimId)) {
       throw new ToolError("This is one of the goal's targets: end your turn after teaching (or repairing) it, with no card. Lati asks its check next, in its own step.");
@@ -1583,22 +1673,30 @@ export class Engine {
     if (input.kind === "predict" && ctx.askingCheck) {
       throw new ToolError("After a grade, a prediction can only open the step. Ask the check, and explain it in your reply first if you haven't.");
     }
-    if (input.kind === "predict" && ctx.transcript.newText === 0) {
+    if (input.kind === "predict" && ctx.transcript.newText === 0 && ctx.continueNote !== "reformat") {
       throw new ToolError("Set up the new case in your reply first (a sentence or two; text after a card is never shown), then ask the prediction.");
     }
-    if (input.kind === "check" && ctx.transcript.newText < 40 && !ctx.checkStep) {
+    if (input.kind === "check" && ctx.transcript.newText < 40 && !ctx.checkStep && ctx.continueNote !== "reformat") {
       throw new ToolError("Teach before you check: write the explanation (or the repair) in your reply first (your thinking isn't shown to the learner), then ask the check.");
     }
     if (input.kind === "problem" && this.openCard(ctx.chat.id)) throw new ToolError("A problem is still open. Grade it before posing another.");
+    if (choicesOnly) {
+      const count = new Set((input.choices ?? []).map(choiceKey)).size;
+      const max = input.multiple ? 6 : 4;
+      if (input.shortAnswer || !input.choices || count !== input.choices.length || count < 3 || count > max) {
+        throw new ToolError(`This thread is set to multiple choice only: give 3–${max} different choices, and no shortAnswer.`);
+      }
+      if (input.kind !== "predict" && !input.modelSolution?.trim()) throw new ToolError("Give this card a modelSolution: which choice is right, and why.");
+    }
     if (input.shortAnswer && input.choices) throw new ToolError("A short answer has no choices.");
     if (input.multiple && (input.kind === "measure" || !input.choices || input.choices.length < 3 || new Set(input.choices.map(choiceKey)).size !== input.choices.length || !input.modelSolution)) {
       throw new ToolError("Select-all needs at least three distinct choices and a modelSolution listing the correct set. Measure is single choice.");
     }
-    if ((input.kind === "check" || input.kind === "probe") && input.choices && ctx.goalId && input.claimIds.some((id) => this.isTarget(ctx.goalId!, id))) {
+    if (!choicesOnly && (input.kind === "check" || input.kind === "probe") && input.choices && ctx.goalId && input.claimIds.some((id) => this.isTarget(ctx.goalId!, id))) {
       throw new ToolError("A question on the goal's target is answered in their own words: drop the choices.");
     }
     if (input.kind === "probe") {
-      if (input.choices) throw new ToolError("A probe is answered in their own words: drop the choices.");
+      if (!choicesOnly && input.choices) throw new ToolError("A probe is answered in their own words: drop the choices.");
       if (!input.modelSolution?.trim()) throw new ToolError("Give a probe a modelSolution: the answer you'd accept, and why.");
     }
     if (input.kind === "measure") {
@@ -1621,7 +1719,7 @@ export class Engine {
       if (input.kind !== want.kind || input.claimIds.length !== 1 || input.claimIds[0] !== want.claimId) {
         throw new ToolError(
           want.kind === "probe"
-            ? `Ask the written probe on the goal's target now: kind "probe", claimIds ["${want.claimId}"], no choices.`
+            ? `Ask the ${choicesOnly ? "" : "written "}probe on the goal's target now: kind "probe", claimIds ["${want.claimId}"], ${format}.`
             : `Ask about this claim alone: kind "measure", claimIds ["${want.claimId}"].`,
         );
       }
@@ -1640,7 +1738,7 @@ export class Engine {
       }
     }
     let rubric: RubricItem[] | undefined;
-    if ((input.kind === "probe" || input.kind === "check") && ctx.goalId) rubric = this.cardRubric(ctx.goalId, input.claimIds[0]!, input);
+    if ((input.kind === "probe" || input.kind === "check") && ctx.goalId && !choicesOnly) rubric = this.cardRubric(ctx.goalId, input.claimIds[0]!, input);
     const cardId = newId();
     if (ctx.kind === "teach" && ctx.goalId) {
       const markedHard = ctx.answered?.answer?.felt === "hard" || ctx.continueNote === "hard";
@@ -1782,7 +1880,7 @@ export class Engine {
       ctx.measureComplete = true;
       return "Recorded. Measuring is complete. Say in one sentence that the questions are done; don't describe what comes next (Lati takes it from here) and don't ask anything.";
     }
-    return `Recorded. ${this.measureNext(goalId, ctx.jobId, lines)}`;
+    return `Recorded. ${this.measureNext(goalId, ctx.jobId, lines, this.choicesOnly(ctx))}`;
   }
 
   private afterProbeGrade(ctx: JobCtx, card: Card): string {
@@ -1827,7 +1925,7 @@ export class Engine {
         ctx.stepKind = "probe";
         ctx.stepReason = "ladder";
         ctx.optInSource = null;
-        return `Still not held. Before a missing premise, Lati checks an idea it rests on that the learner only clicked through. Probe it in writing: one fresh case that needs it (ask, kind "probe", claimIds ["${ladder[0]}"], no choices, with a modelSolution). Don't teach it first.\n${formatClaims([claimLines(this.repo, d).get(ladder[0]!)!])}`;
+        return `Still not held. Before a missing premise, Lati checks an idea it rests on that the learner only clicked through. Probe it${this.choicesOnly(ctx) ? "" : " in writing"}: one fresh case that needs it (ask, kind "probe", claimIds ["${ladder[0]}"], ${this.choicesOnly(ctx) ? CHOICES_CARD : "no choices, with a modelSolution"}). Don't teach it first.\n${formatClaims([claimLines(this.repo, d).get(ladder[0]!)!])}`;
       }
       const borrowed = row?.branch != null && row.branch !== milestoneId;
       if ((currentId === milestoneId && decision.type === "park") || borrowed) {
@@ -1894,7 +1992,7 @@ export class Engine {
     }
     this.moveTo(ctx, next);
     return next.kind === "probe"
-      ? `${lead}${next.reason === "easy" ? " They marked that one too easy, so the next idea tests out first." : ""} Next, probe this claim in writing before any teaching: one fresh case that needs it (ask, kind "probe", no choices, with a modelSolution).\n${formatClaims([lines.get(next.claimId)!])}`
+      ? `${lead}${next.reason === "easy" ? " They marked that one too easy, so the next idea tests out first." : ""} Next, probe this claim${this.choicesOnly(ctx) ? "" : " in writing"} before any teaching: one fresh case that needs it (ask, kind "probe", ${this.choicesOnly(ctx) ? CHOICES_CARD : "no choices, with a modelSolution"}).\n${formatClaims([lines.get(next.claimId)!])}`
       : `${lead} Next claim:\n${formatClaims([lines.get(next.claimId)!])}\nStart teaching it.${
           this.isTarget(goalId, next.claimId)
             ? " It's one of the goal's targets: teach it, then end your turn with no card; Lati asks its check next, in its own step."
@@ -2192,7 +2290,7 @@ export class Engine {
     return claimId;
   }
 
-  startOutline(goalId: string, revision: number, keep: readonly string[], quickStart = false): void {
+  startOutline(goalId: string, revision: number, keep: readonly string[], quickStart = false, questionFormat?: QuestionFormat): void {
     const goal = this.repo.goal(goalId);
     if (!goal?.outline) throw new Error("This goal has no outline yet.");
     if (goal.outline.startedAt) throw new Error("This goal has already started.");
@@ -2202,6 +2300,7 @@ export class Engine {
     const unknown = [...keys].filter((k) => !goal.outline!.milestones.some((m) => m.key === k));
     if (unknown.length > 0 || keys.size === 0) throw new Error("Tick at least one milestone.");
     transaction(this.repo.db, () => {
+      if (questionFormat) this.repo.saveStudyPreferences(goal.chatId, { questionFormat });
       const outline = goal.outline!;
       const milestones = outline.milestones.map((m) => (keys.has(m.key) ? { ...m, after: m.after.filter((k) => keys.has(k)) } : { ...m, dropped: true }));
       let order = 0;
@@ -2474,6 +2573,7 @@ export class Engine {
 
   private afterCommit(ctx: JobCtx): void {
     const now = new Date();
+    this.commitPreferences(ctx);
     if (ctx.moveOn) {
       ctx.continueAfter = this.moveOn(ctx.chat.id, ctx.moveOn);
       return;
@@ -2543,6 +2643,8 @@ export class Engine {
 }
 
 export class ToolError extends Error {}
+
+const canReplace = (card: Card) => card.kind !== "measure" && (card.kind === "problem" ? card.verdict === null : card.answer === null);
 
 const targetHeld = (states: readonly { target: boolean; known: boolean }[]) => states.some((s) => s.target && s.known);
 

@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Laptop, WifiOff } from "lucide-react";
 import { connect, deviceName, disconnect, follow, initialConnection, invitation, remote } from "../lib/remote.ts";
 import { NavButton } from "./MobileNav.tsx";
+import { LearningDefaults } from "./LearningDefaults.tsx";
 import { useAction } from "../lib/action.ts";
 
 export function ConnectionGate({ children }: { children: ReactNode }) {
@@ -47,13 +48,22 @@ function Pair() {
 export function DeviceSettings() {
   const [confirm, setConfirm] = useState(false);
   const leave = useAction(disconnect, "inline");
-  return <div className="mx-auto w-full max-w-xl overflow-auto px-6 py-12">
-    <div className="flex items-center gap-3"><NavButton /><h1 className="reading-title">This device</h1></div>
-    <p className="mt-6 font-medium">{deviceName}</p>
-    <p className="mt-2 leading-relaxed text-ink-2">Your tutor runs on your Mac. Only threads started in this browser appear here. Change provider settings on the Mac.</p>
-    {confirm && <p className="mt-6 text-warn">Disconnecting permanently removes access to these threads. Pairing again starts a new workspace.</p>}
-    <button className="mt-5 rounded-lg border border-line px-4 py-3 text-danger" disabled={leave.busy} onClick={() => confirm ? void leave.run() : setConfirm(true)}>{confirm ? "Disconnect permanently" : "Disconnect this browser"}</button>
-    {confirm && <button className="ml-3 p-3" onClick={() => setConfirm(false)}>Cancel</button>}
-    {leave.error && <p role="alert" className="mt-3 text-warn">{leave.error}</p>}
+  return <div className="mx-auto w-full max-w-xl space-y-10 overflow-auto px-6 py-12 max-md:px-4 max-md:py-6">
+    <div>
+      <div className="flex items-center gap-3"><NavButton /><h1 className="reading-title">Settings</h1></div>
+      <p className="mt-6 font-medium text-ink">{deviceName}</p>
+      <p className="mt-2 leading-relaxed text-ink-2">Your tutor runs on your Mac. Only threads started in this browser appear here. Change provider settings on the Mac.</p>
+    </div>
+    <section>
+      <h2 className="text-[15px] font-semibold text-ink">Learning</h2>
+      <p className="mt-1 mb-4 text-[13px] leading-relaxed text-ink-2">Defaults for new threads in this browser. Change any thread in its bar or by asking the tutor.</p>
+      <LearningDefaults />
+    </section>
+    <div className="border-t border-line pt-6">
+      {confirm && <p className="mb-4 text-warn">Disconnecting permanently removes access to these threads. Pairing again starts a new workspace.</p>}
+      <button className="tap rounded-lg border border-line px-4 py-3 text-danger max-md:min-h-11" disabled={leave.busy} onClick={() => confirm ? void leave.run() : setConfirm(true)}>{confirm ? "Disconnect permanently" : "Disconnect this browser"}</button>
+      {confirm && <button className="tap ml-3 px-4 py-3 text-ink-2 hover:text-ink" onClick={() => setConfirm(false)}>Cancel</button>}
+      {leave.error && <p role="alert" className="mt-3 text-warn">{leave.error}</p>}
+    </div>
   </div>;
 }

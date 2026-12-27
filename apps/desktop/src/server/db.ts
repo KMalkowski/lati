@@ -32,7 +32,7 @@ const SYNCED_TABLES = [
 ] as const;
 
 // 16: pre-cleanup schema; 17: Mac schema with study tables; 18: Linux pre-merge schema; 19: unified schema.
-const SCHEMA_VERSION = 19;
+const SCHEMA_VERSION = 20;
 
 const SCHEMA = `
   CREATE TABLE claims (
@@ -282,7 +282,9 @@ const EXTRA_TABLES = `
   CREATE TABLE IF NOT EXISTS study_sessions (
     chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
     target INTEGER NOT NULL DEFAULT 3,
-    finished_at TEXT
+    finished_at TEXT,
+    question_format TEXT,
+    explanation_length TEXT
   );
 
   CREATE TABLE IF NOT EXISTS paired_clients (
@@ -343,7 +345,7 @@ export function openDb(file: string): Db {
 function migrate(db: Db): void {
   const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
   if (version === SCHEMA_VERSION) return;
-  if (version !== 0 && version !== 16 && version !== 17 && version !== 18) {
+  if (version !== 0 && version !== 16 && version !== 17 && version !== 18 && version !== 19) {
     throw new Error(`This database has schema version ${version}; this build of Lati opens versions 16–${SCHEMA_VERSION}.`);
   }
   transaction(db, () => {
@@ -360,6 +362,8 @@ function migrate(db: Db): void {
         renormalize(db);
       }
       db.exec(EXTRA_TABLES);
+      const study = new Set((db.prepare("PRAGMA table_info(study_sessions)").all() as { name: string }[]).map((c) => c.name));
+      for (const column of ["question_format", "explanation_length"]) if (!study.has(column)) db.exec(`ALTER TABLE study_sessions ADD COLUMN ${column} TEXT`);
     }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   });

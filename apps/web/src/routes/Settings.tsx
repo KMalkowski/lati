@@ -3,6 +3,7 @@ import { CheckCircle2, CircleAlert, Download, FileJson, LogIn, RefreshCw, Rotate
 import { useEffect, useState, type ReactNode } from "react";
 import { DeviceSettings } from "../components/Connection.tsx";
 import { Devices } from "../components/Devices.tsx";
+import { LearningDefaults } from "../components/LearningDefaults.tsx";
 import { useAction } from "../lib/action.ts";
 import { cx } from "../lib/format.ts";
 import { remote, rpc, useRpc } from "../lib/rpc.ts";
@@ -162,6 +163,10 @@ function OwnerSettings() {
                 onEffort={(quickEffort) => void saveAndReload({ quickEffort })}
               />
             )}
+          </Section>
+
+          <Section title="Learning" description="How Lati asks questions and explains ideas in new threads. You can change any goal or practice session on its own, or ask the tutor to adjust.">
+            <LearningDefaults settings={data?.settings} onSaved={reload} />
           </Section>
 
           <ImportSection claimCount={data?.claimCount ?? 0} />

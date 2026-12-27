@@ -1,5 +1,7 @@
 import {
   CONFIDENT,
+  ExplanationLength,
+  QuestionFormat,
   type AsideMessage,
   type Card,
   type Chat,
@@ -20,6 +22,8 @@ import {
   type Message,
   type MessagePart,
   type Stage,
+  type Settings,
+  type StudyPreferences,
 } from "@lati/contracts";
 import { Islands, isKnown, isSelfReported, normalizeStatement, wouldCreateCycle } from "@lati/learning-core";
 import { newId, nowIso, PENDING_TABLES, transaction, type Db } from "./db.ts";
@@ -1159,6 +1163,42 @@ export class Repo {
 
   deleteSetting(id: string): void {
     this.db.prepare("DELETE FROM settings WHERE id = ?").run(id);
+  }
+
+  /** What new goals and practice sessions start with. */
+  studyDefaults(): Pick<Settings, "defaultQuestionFormat" | "defaultExplanationLength"> {
+    const saved = this.savedSettings();
+    return {
+      defaultQuestionFormat: QuestionFormat.safeParse(saved.defaultQuestionFormat).data ?? "mixed",
+      defaultExplanationLength: ExplanationLength.safeParse(saved.defaultExplanationLength).data ?? "standard",
+    };
+  }
+
+  studyPreferences(chatId: string): StudyPreferences {
+    const row = this.db.prepare("SELECT target, question_format, explanation_length FROM study_sessions WHERE chat_id = ?").get(chatId) as Row | undefined;
+    const target = typeof row?.target === "number" && row.target >= 1 && row.target <= 10 ? row.target : 3;
+    const questionFormat = QuestionFormat.safeParse(row?.question_format).data ?? "mixed";
+    const explanationLength = ExplanationLength.safeParse(row?.explanation_length).data ?? "standard";
+    return { target, questionFormat, explanationLength };
+  }
+
+  saveStudyPreferences(chatId: string, patch: Partial<StudyPreferences>): StudyPreferences {
+    const cur = this.studyPreferences(chatId);
+    const next: StudyPreferences = {
+      target: patch.target ?? cur.target,
+      questionFormat: patch.questionFormat ?? cur.questionFormat,
+      explanationLength: patch.explanationLength ?? cur.explanationLength,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO study_sessions(chat_id, target, question_format, explanation_length) VALUES (?, ?, ?, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           target = excluded.target,
+           question_format = excluded.question_format,
+           explanation_length = excluded.explanation_length`,
+      )
+      .run(chatId, next.target, next.questionFormat, next.explanationLength);
+    return next;
   }
 
   recordImport(source: string, path: string, stats: unknown): void {

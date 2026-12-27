@@ -103,9 +103,23 @@ describe("openDb", () => {
     db.exec("DROP TABLE study_notes; DROP TABLE study_sessions; DROP TABLE paired_clients; DROP TABLE device_preferences; PRAGMA user_version = 18;");
     db.close();
     const upgraded = openDb(file);
-    expect((upgraded.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(19);
+    expect((upgraded.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(20);
     expect(columns(upgraded, "study_notes")).toContain("message_id");
     expect(columns(upgraded, "paired_clients")).toContain("digest");
+    upgraded.close();
+  });
+
+  it.each([false, true])("adds study preferences to version 19 and keeps sessions (columns already there: %s)", (present) => {
+    const file = path.join(tempDir(), "v19.db");
+    openDb(file).close();
+    const db = new DatabaseSync(file);
+    if (!present) db.exec("ALTER TABLE study_sessions DROP COLUMN question_format; ALTER TABLE study_sessions DROP COLUMN explanation_length;");
+    db.exec("INSERT INTO chats (id, kind, title, created_at, updated_at) VALUES ('c', 'goal', 'Chat', 't', 't'); INSERT INTO study_sessions (chat_id, target) VALUES ('c', 5);");
+    if (present) db.exec("UPDATE study_sessions SET question_format = 'choices'");
+    db.exec("PRAGMA user_version = 19");
+    db.close();
+    const upgraded = openDb(file);
+    expect(new Repo(upgraded).studyPreferences("c")).toEqual({ target: 5, questionFormat: present ? "choices" : "mixed", explanationLength: "standard" });
     upgraded.close();
   });
 

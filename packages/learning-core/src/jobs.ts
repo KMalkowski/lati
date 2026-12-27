@@ -1,4 +1,18 @@
-import type { CardAnswer, CardKind, ClaimStatus, GoalOutline, Stage } from "@lati/contracts";
+import type { CardAnswer, CardKind, ClaimStatus, GoalOutline, Stage, StudyPreferences } from "@lati/contracts";
+
+export function formatPreferences(prefs?: Partial<StudyPreferences>): string {
+  if (!prefs) return "";
+  const lines: string[] = [];
+  if (prefs.questionFormat === "choices") {
+    lines.push(
+      'Study preference (active): Multiple choice only. Every card you ask (including probes, milestones, and the final task) must have `choices` (3–4 options, or 3–6 with `multiple: true`) and a `modelSolution`. Never ask for written-only answers.',
+    );
+  }
+  if (prefs.explanationLength === "brief") {
+    lines.push("Study preference (active): Brief explanations. Keep explanations crisp (~80–120 words) with one compact example.");
+  }
+  return lines.join("\n");
+}
 
 export interface ClaimLine {
   id: string;
@@ -182,6 +196,8 @@ export function teachJob(input: {
   milestone?: { canDo: string; preview: readonly string[]; remaining?: readonly string[] };
   capstone?: { criteria: readonly string[]; needTradeoff: boolean };
   path?: string | null;
+  /** Thread is in multiple-choice-only mode: probes, milestones, and the final task use choices instead of free writing. */
+  choicesOnly?: boolean;
 }): string {
   if (input.mode === "check" && !input.answered && input.capstone) {
     const c = input.capstone;
@@ -189,9 +205,11 @@ export function teachJob(input: {
       `Goal: ${input.goal}`,
       `The final task: [${input.current.id}] ${input.current.name}: ${input.current.statement}`,
       `What the answer must show (Lati grades these; don't list them to the learner):\n${c.criteria.map((x) => `- ${x}`).join("\n")}`,
-      c.needTradeoff
-        ? "Set one synthesis task (ask, kind \"check\", no choices): a realistic piece of work in the subject's own setting that needs these skills together, and that makes them weigh one concrete tradeoff between milestones. Name that tradeoff in `tradeoff`. Don't name the criteria or the milestones in the task. Write nothing else."
-        : "Set a fresh synthesis task (ask, kind \"check\", no choices): a realistic piece of work that needs exactly these skills (and the tradeoff, if listed), not a variant of an earlier task. Don't name the criteria. Write nothing else.",
+      input.choicesOnly
+        ? 'Set one synthesis task (ask, kind "check", with 3–4 choices — or 3–6 with multiple: true — and a modelSolution): a realistic scenario in the subject\'s own setting that needs these skills together and makes them weigh one concrete tradeoff between milestones. Make every wrong option a plausible mistake. Don\'t name the milestones. Write nothing else.'
+        : c.needTradeoff
+          ? "Set one synthesis task (ask, kind \"check\", no choices): a realistic piece of work in the subject's own setting that needs these skills together, and that makes them weigh one concrete tradeoff between milestones. Name that tradeoff in `tradeoff`. Don't name the criteria or the milestones in the task. Write nothing else."
+          : "Set a fresh synthesis task (ask, kind \"check\", no choices): a realistic piece of work that needs exactly these skills (and the tradeoff, if listed), not a variant of an earlier task. Don't name the criteria. Write nothing else.",
       ONLY_THE_CARD,
     ]);
   }
@@ -200,11 +218,15 @@ export function teachJob(input: {
       `Goal: ${input.goal}`,
       `Target just taught:\n${formatClaims([input.current])}`,
       input.note ?? "",
-      input.milestone?.remaining
-        ? `Ask a focused follow-up (kind "check", no choices). Ask only for the missing part of the previous work. One short sentence can suffice. Use shortAnswer: true when possible. Never repeat the original assignment. ${milestoneRubric(input.milestone)}`
-        : input.milestone
-          ? `Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal's own setting that asks for what the milestone holds, not a variant of the lesson's example. In \`rubric\`, give ${input.milestone.preview.length + 1} criteria the answer must meet, applied to this task: first "${input.milestone.canDo}", then one for each of: ${input.milestone.preview.join("; ")}. Don't list them to the learner. Write nothing else.`
-          : 'Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal\'s own setting that asks for what the claim holds, not a variant of the lesson\'s example. Write nothing else.',
+      input.choicesOnly
+        ? input.milestone
+          ? `Ask its check now (ask, kind "check", with 3–4 choices — or 3–6 with multiple: true — and a modelSolution): one fresh, realistic scenario in the goal's own setting testing whether they can ${input.milestone.canDo} (covering ${input.milestone.preview.join("; ")}), not a variant of the lesson's example. Write nothing else.`
+          : 'Ask its check now (ask, kind "check", with 3–4 choices — or 3–6 with multiple: true — and a modelSolution): one fresh, realistic scenario in the goal\'s own setting that tests what the claim holds, not a variant of the lesson\'s example. Write nothing else.'
+        : input.milestone?.remaining
+          ? `Ask a focused follow-up (kind "check", no choices). Ask only for the missing part of the previous work. One short sentence can suffice. Use shortAnswer: true when possible. Never repeat the original assignment. ${milestoneRubric(input.milestone)}`
+          : input.milestone
+            ? `Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal's own setting that asks for what the milestone holds, not a variant of the lesson's example. In \`rubric\`, give ${input.milestone.preview.length + 1} criteria the answer must meet, applied to this task: first "${input.milestone.canDo}", then one for each of: ${input.milestone.preview.join("; ")}. Don't list them to the learner. Write nothing else.`
+            : 'Ask its check now (ask, kind "check", no choices): one fresh, realistic task in the goal\'s own setting that asks for what the claim holds, not a variant of the lesson\'s example. Write nothing else.',
       ONLY_THE_CARD,
     ]);
   }
@@ -214,8 +236,10 @@ export function teachJob(input: {
       `Claim to probe now:\n${formatClaims([input.current])}`,
       `It rests on:\n${formatClaims(input.premises)}`,
       input.note ?? "",
-      'Probe it: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", no choices, with a modelSolution). Don\'t teach, hint or predict first.',
-      input.milestone ? milestoneRubric(input.milestone) : "",
+      input.choicesOnly
+        ? 'Probe it: one fresh case that needs the idea itself (ask, kind "probe", with 3–4 choices — or 3–6 with multiple: true — and a modelSolution). Don\'t teach, hint or predict first.'
+        : 'Probe it: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", no choices, with a modelSolution). Don\'t teach, hint or predict first.',
+      !input.choicesOnly && input.milestone ? milestoneRubric(input.milestone) : "",
     ]);
   }
   return job([
@@ -289,23 +313,30 @@ function describeCard(card: OpenCardInfo): string {
   return `"${card.question}"${choices}${material}`;
 }
 
-export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: OpenCardInfo | null; path?: string | null }): string {
+export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: OpenCardInfo | null; path?: string | null; prefs?: Partial<StudyPreferences> }): string {
   const card = input.openCard;
-  let rule =
+  let rule = input.stage === "free"
+    ? "Answer their message. Help them explore without a quiz or grade. Use a worked example or an interactive example when it clarifies the idea."
+    : "Answer their message.";
+  const prefNote =
     input.stage === "free"
-      ? "Answer their message. Help them explore without a quiz or grade. Use a worked example or an interactive example when it clarifies the idea."
-      : "Answer their message.";
+      ? ""
+      : card
+        ? " If they ask to change question format, explanation length, or session length, call set_study_preferences (set replaceOpenCard: true if they also want this open card redone in the new format now)."
+        : " If they ask to change question format, explanation length, or session length, call set_study_preferences.";
   if (card && card.kind === "problem") {
-    rule = `An open card is waiting for their answer: ${describeCard(card)}\nAnswer their message, then point them back to it. Don't create a new card.`;
+    rule = `An open card is waiting for their answer: ${describeCard(card)}\nAnswer their message, then point them back to it. Don't create a new card.${prefNote}`;
   } else if (card && testsUntaught(card)) {
-    rule = `An open card is waiting for their answer: ${describeCard(card)}\nIf they're unsure what it's asking, clarify only the question: what's given and what they have to work out. Don't teach the idea or hint at the answer. If they don't know it, tell them "I don't know" is a fine answer. Otherwise answer their message briefly. Then point them back to the card. Don't create a new card.`;
+    rule = `An open card is waiting for their answer: ${describeCard(card)}\nIf they're unsure what it's asking, clarify only the question: what's given and what they have to work out. Don't teach the idea or hint at the answer. If they don't know it, tell them "I don't know" is a fine answer. Otherwise answer their message briefly. Then point them back to the card. Don't create a new card.${prefNote}`;
   } else if (card) {
-    rule = `An open card is waiting for their answer: ${describeCard(card)}\nIf something is unclear, clarify or re-explain only that part, a different way (an example or a small table beats more words), in a few sentences. Don't answer the card or hint at its answer. If they say your writing is too long or too dense, write shorter from here on. Otherwise answer their message briefly. Then point them back to the card. Don't create a new card.`;
+    rule = `An open card is waiting for their answer: ${describeCard(card)}\nIf something is unclear, clarify or re-explain only that part, a different way (an example or a small table beats more words), in a few sentences. Don't answer the card or hint at its answer. Otherwise answer their message briefly. Then point them back to the card. Don't create a new card.${prefNote}`;
+  } else {
+    rule += prefNote;
   }
   const change = input.path
     ? `The milestones:\n${input.path}\nFirst decide whether they're asking to change the path: to skip or stop something, move on, get to other material, or add something. If so, call change_plan now, then say in a sentence or two what changed, and end your turn. Don't argue for the milestone, ask them to confirm, or send them back to the card: Lati closes it. If they only have a question, or one card is unclear, leave the plan alone and:`
     : "";
-  return job([`Free message from the learner (stage: ${input.stage}):\n${input.message}`, change, rule]);
+  return job([formatPreferences(input.prefs), `Free message from the learner (stage: ${input.stage}):\n${input.message}`, change, rule]);
 }
 
 export const HELPER_PROMPT = `You answer a learner's quick question about one card in their lesson. A separate tutor runs the lesson; you help them understand what's in front of them.

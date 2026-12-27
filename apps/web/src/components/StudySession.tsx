@@ -1,16 +1,16 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import type { Card, ChatSummary, ServerEvent, StudySummary } from "@lati/contracts";
-import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, Dumbbell, ChartSpline, Network } from "lucide-react";
+import type { Card, ChatSummary, ExplanationLength, QuestionFormat, ServerEvent, StudySummary } from "@lati/contracts";
+import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, Dumbbell, ChartSpline, Network, RotateCw, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useAction } from "../lib/action.ts";
-import { longDay } from "../lib/format.ts";
+import { cx, longDay } from "../lib/format.ts";
 import { rpc, useRpc } from "../lib/rpc.ts";
 import { plural } from "../lib/tree.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
+import { anchorBelow, Menu, type MenuAnchor, type MenuItem } from "./Menu.tsx";
 
-const refresh = (e: ServerEvent) => e.type === "graph.changed" || e.type === "chats.changed";
 function useSummary(chatId: string) {
-  const result = useRpc("study.summary", { chatId }, refresh);
+  const result = useRpc("study.summary", { chatId }, (e: ServerEvent) => e.type === "graph.changed" || e.type === "chats.changed" || (e.type === "chat.changed" && e.chatId === chatId));
   useEffect(() => {
     const update = () => { if (!document.hidden) result.reload(); };
     const timer = setInterval(update, 60000);
@@ -150,16 +150,96 @@ function LessonJump({ cardId }: { cardId: string }) {
     onClick={jump}>{atQuestion ? <>Lesson <ArrowUp size={13} /></> : <>Question <ArrowDown size={13} /></>}</button>;
 }
 
+function StudyPrefsControl(props: {
+  summary: StudySummary;
+  busy: boolean;
+  canReplace: boolean;
+  onUpdate: (patch: { questionFormat?: QuestionFormat; explanationLength?: ExplanationLength; replaceOpenCard?: boolean }) => void;
+}) {
+  const { summary, busy, canReplace, onUpdate } = props;
+  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
+  const customFormat = summary.questionFormat === "choices";
+  const customLength = summary.explanationLength === "brief";
+  const customized = customFormat || customLength;
+  const label = customFormat && customLength ? "Multiple choice · Brief" : customFormat ? "Multiple choice" : customLength ? "Brief" : "Format";
+  const items: MenuItem[] = [
+    { note: "Question format" },
+    {
+      label: "Mixed",
+      description: "Choices for quick distinctions, writing for deeper recall.",
+      checked: summary.questionFormat === "mixed",
+      onSelect: () => onUpdate({ questionFormat: "mixed" }),
+    },
+    {
+      label: "Multiple choice only",
+      description: "Choices for every question, including milestones. Think aloud stays optional.",
+      checked: summary.questionFormat === "choices",
+      onSelect: () => onUpdate({ questionFormat: "choices" }),
+    },
+    "separator",
+    { note: "Explanations" },
+    {
+      label: "Standard",
+      description: "Full worked examples with clear steps.",
+      checked: summary.explanationLength === "standard",
+      onSelect: () => onUpdate({ explanationLength: "standard" }),
+    },
+    {
+      label: "Brief",
+      description: "Shorter explanations and compact examples.",
+      checked: summary.explanationLength === "brief",
+      onSelect: () => onUpdate({ explanationLength: "brief" }),
+    },
+    ...(canReplace
+      ? [
+          "separator" as const,
+          {
+            label: "Redo open question as multiple choice",
+            icon: <RotateCw size={13} />,
+            disabled: busy,
+            onSelect: () => onUpdate({ replaceOpenCard: true }),
+          },
+        ]
+      : []),
+    { note: "Applies from your next step. You can also ask the tutor in chat." },
+  ];
+  return (
+    <>
+      <button
+        type="button"
+        onClick={(e) => setAnchor(anchor ? null : anchorBelow(e.currentTarget))}
+        aria-haspopup="menu"
+        aria-expanded={anchor !== null}
+        title="Question format and explanation length"
+        className={cx(
+          "tap inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2 py-1 text-[12.5px] transition max-md:min-h-10 max-md:text-[13.5px]",
+          customized ? "bg-accent-soft/75 font-medium text-accent hover:bg-accent-soft" : "text-ink-2 hover:bg-raised hover:text-ink",
+          anchor && !customized && "bg-raised text-ink",
+        )}
+      >
+        <SlidersHorizontal size={13} />
+        <span>{label}</span>
+      </button>
+      {anchor && <Menu anchor={anchor} label="Study preferences" items={items} onClose={() => setAnchor(null)} />}
+    </>
+  );
+}
+
 export function SessionBar({ chatId, busy, card }: { chatId: string; busy: boolean; card: Card | null }) {
   const { data, error, reload } = useSummary(chatId);
   const [show, setShow] = useState(false);
   const navigate = useNavigate();
   const change = useAction(async (target: number) => { await rpc("study.target", { chatId, target }); reload(); }, "inline");
+  const prefs = useAction(async (patch: { questionFormat?: QuestionFormat; explanationLength?: ExplanationLength; replaceOpenCard?: boolean }) => {
+    await rpc("study.preferences", { chatId, ...patch });
+    reload();
+  }, "inline");
   if (!data) return error ? <p className="text-warn">{error}</p> : null;
   const complete = data.answered >= data.target;
+  const canReplace = Boolean(card && !card.choices && card.kind !== "measure" && data.questionFormat === "choices" && (card.kind === "problem" ? card.verdict === null : card.answer === null));
   return (
     <div className="border-b border-line/70 bg-surface/60 px-5 py-2 max-md:px-4 max-md:py-1 max-[379px]:px-3">
-      <div className="mx-auto flex max-w-[680px] flex-wrap items-center gap-x-3 gap-y-1 max-[379px]:gap-x-0">
+      <div className="mx-auto flex max-w-[680px] flex-wrap items-center gap-x-2 gap-y-1 max-[379px]:gap-x-1">
         <label title="Change session length" className="tap relative flex min-h-9 items-center gap-1 rounded-md py-1 text-ink-2 hover:bg-raised focus-within:ring-2 focus-within:ring-accent">
           <Progress summary={data} />
           <ChevronDown size={13} />
@@ -167,13 +247,27 @@ export function SessionBar({ chatId, busy, card }: { chatId: string; busy: boole
           {[1, 3, 5, 10].map((n) => <option key={n} value={n}>{plural(n, "question")}</option>)}
         </select>
         </label>
+        <StudyPrefsControl summary={data} busy={busy || prefs.busy} canReplace={canReplace} onUpdate={(p) => void prefs.run(p)} />
         <div className="ml-auto flex items-center gap-1">
           {card && <LessonJump key={card.id} cardId={card.id} />}
           <button className={"tap min-h-9 rounded-lg px-2 py-1 text-[12.5px] hover:bg-raised max-md:text-[13.5px] " + (complete ? "font-medium text-accent" : "text-ink-2 hover:text-ink")} onClick={() => setShow(true)}>{complete ? "Finish & recap" : "End session"}</button>
         </div>
       </div>
+      {canReplace && !busy && (
+        <div className="mx-auto mt-1 flex max-w-[680px] flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-ink-2">
+          <span>This open question was written before switching to multiple choice.</span>
+          <button
+            type="button"
+            disabled={prefs.busy}
+            onClick={() => void prefs.run({ replaceOpenCard: true })}
+            className="inline-flex items-center gap-1 font-medium text-accent underline-offset-2 hover:underline disabled:opacity-50"
+          >
+            <RotateCw size={12} /> Redo as multiple choice
+          </button>
+        </div>
+      )}
       {card?.background && <p className="mx-auto max-w-[680px] truncate text-xs text-accent" title={card.background.path.join(" → ")}>Background · {card.background.path.join(" → ")}</p>}
-      {change.error && <p className="text-warn">{change.error}</p>}
+      {(change.error ?? prefs.error) && <p className="mx-auto max-w-[680px] text-[12.5px] text-warn">{change.error ?? prefs.error}</p>}
       {show && <ConfirmDialog title={complete ? "Session complete" : "Your session"} tone="accent" confirmLabel={busy ? "Keep learning" : "Finish & go home"} busyLabel="Saving…" onClose={() => setShow(false)}
         onConfirm={async () => {
           if (busy) { setShow(false); return; }

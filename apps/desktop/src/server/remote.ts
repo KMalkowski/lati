@@ -9,7 +9,7 @@ import type { LatiApp } from "./app.ts";
 
 // New desktop methods stay private until explicitly reviewed here.
 const allowed = new Set<string>([
-  "app.bootstrap", "study.library", "study.notes", "study.annotate", "study.summary", "study.review", "study.target", "study.finish",
+  "app.bootstrap", "study.library", "study.notes", "study.annotate", "study.summary", "study.review", "study.target", "study.preferences", "study.defaults", "study.finish",
   "chats.list", "chats.get", "chats.createGoal", "chats.createFree", "chats.createPractice", "chats.send",
   "chats.answerCard", "chats.nextProblem", "chats.cancel", "chats.retry", "chats.rename", "chats.delete", "chats.read",
   "asides.get", "asides.send", "cards.event", "cards.background", "cards.know", "cards.unknow",

@@ -46,7 +46,8 @@ export function studySummary(repo: Repo, chatId: string, now = new Date()): Stud
   const chat = repo.chat(chatId);
   if (!chat) throw new Error("Chat not found.");
   const goal = chat.goalId ? repo.goal(chat.goalId) : null;
-  const session = repo.db.prepare("SELECT target,finished_at FROM study_sessions WHERE chat_id=?").get(chatId);
+  const session = repo.db.prepare("SELECT finished_at FROM study_sessions WHERE chat_id=?").get(chatId);
+  const prefs = repo.studyPreferences(chatId);
   const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
   const boundary = String(session?.finished_at ?? "");
   const since = boundary > midnight ? boundary : midnight;
@@ -79,5 +80,14 @@ export function studySummary(repo: Repo, chatId: string, now = new Date()): Stud
     : goal.stage === "paused" ? "Choose your next milestone" : goal.stage === "measure" ? "Find your starting point"
     : focus ?? current?.canDo ?? (goal.currentMilestoneId && goal.currentMilestoneId === goal.capstoneClaimId ? goal.outline?.capstone?.canDo : null)
       ?? (goal.stage === "draft" ? "Shape your learning plan" : "Continue your lesson");
-  return { target: Number(session?.target ?? 3), answered, wins: list(true), revisit: list(false), lastWin: last ? names.get(last) ?? null : null, next };
+  return {
+    target: prefs.target,
+    questionFormat: prefs.questionFormat,
+    explanationLength: prefs.explanationLength,
+    answered,
+    wins: list(true),
+    revisit: list(false),
+    lastWin: last ? names.get(last) ?? null : null,
+    next,
+  };
 }

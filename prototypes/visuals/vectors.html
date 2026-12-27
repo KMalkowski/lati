@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adding two arrows</title>
+<link rel="stylesheet" href="kit.css">
+<script src="kit.js"></script>
+
+<figure class="k-fig">
+  <figcaption class="k-title">Adding two arrows</figcaption>
+  <p class="k-note">To add a and b, walk along a, then along b. The sum is the arrow from the start to where you end up.</p>
+  <p class="k-ask">Can a + b be shorter than a on its own? Decide where b would have to point, then drag it there.</p>
+
+  <svg class="k-stage" id="plane" data-drag="xy" role="group" aria-label="A grid with arrows a and b from the centre, and their sum a + b. Drag the tip of a or b, or focus a tip and use the arrow keys."></svg>
+
+  <div class="k-readout">
+    <span>a <b data-out="a"></b></span>
+    <span>b <b data-out="b"></b></span>
+    <span><i class="k-key k-on"></i>a + b <b data-out="sum"></b></span>
+  </div>
+  <div class="k-controls"><button type="button" class="k-reset">Reset</button></div>
+</figure>
+
+<script>
+const show = (v) => `(${Lati.fmt(v.x)}, ${Lati.fmt(v.y)}), length ${Lati.fmt(Math.hypot(v.x, v.y), 1)}`;
+
+Lati.run({
+  state: { a: { x: 3, y: 1 }, b: { x: 1, y: 2 } },
+  // Tips stay within 3 across and 2 up, so the sum always fits on the grid.
+  drag(s, e) {
+    s[e.id] = { x: Lati.clamp(Math.round(e.x), -3, 3), y: Lati.clamp(Math.round(e.y), -2, 2) };
+  },
+  draw(s) {
+    const { a, b } = s, sum = { x: a.x + b.x, y: a.y + b.y };
+    const A = [a.x, a.y], B = [b.x, b.y], S = [sum.x, sum.y], O = [0, 0];
+    const p = Lati.plot("#plane", { x: [-6, 6], y: [-4, 4], xTicks: Lati.range(-6, 6), yTicks: Lati.range(-4, 4), square: true });
+    p.draw(`
+      <path class="k-line k-soft k-dash" d="${p.path([A, S, B])}"/>
+      ${p.arrow(O, A, "", "a")}
+      ${p.arrow(O, B, "", "b")}
+      ${p.arrow(O, S, "k-on", "a + b")}
+      ${p.handle(a.x, a.y, "Tip of a", show(a), "a")}
+      ${p.handle(b.x, b.y, "Tip of b", show(b), "b")}`);
+    return { a: show(a), b: show(b), sum: show(sum) };
+  },
+});
+</script>

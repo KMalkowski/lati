@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lati lesson visuals</title>
+<link rel="stylesheet" href="kit.css">
+<style>
+  html { background: var(--color-canvas); overflow-x: auto; }
+  body { display: block; min-height: 0; padding: 40px 32px 96px; }
+  header { display: flex; align-items: end; justify-content: space-between; gap: 24px; max-width: 1068px; margin: 0 auto 8px; }
+  h1 { margin: 0; font: 400 36px/1.14 var(--font-reading); letter-spacing: -0.035em; }
+  header p { margin: 8px 0 0; max-width: 62ch; color: var(--color-ink-2); }
+  section { max-width: 1068px; margin: 56px auto 0; }
+  h2 { margin: 0; font: 400 26px/1.25 var(--font-reading); letter-spacing: -0.025em; }
+  section > p { margin: 4px 0 20px; color: var(--color-ink-2); }
+  section > p a { color: var(--color-accent); text-underline-offset: 2px; }
+  .pair { display: flex; align-items: start; gap: 56px; }
+  .col { margin: 0; flex: none; }
+  .col figcaption { margin-bottom: 8px; font-size: 12px; color: var(--color-ink-2); }
+  iframe { display: block; width: 100%; height: 480px; border: 0; border-radius: 16px; background: var(--color-raised); }
+  .wide { width: 672px; }
+  .phone { width: 340px; }
+  .phone iframe { border-radius: 14px; }
+  [data-only="phone"] .wide, [data-only="wide"] .phone { display: none; }
+</style>
+
+<header>
+  <div>
+    <h1>Lesson visuals</h1>
+    <p>Four samples written the way the tutor would write them, each shown at the Mac reading width and at phone width. Every frame gets the same kit.</p>
+  </div>
+  <div class="k-seg" data-label="Appearance" role="radiogroup" aria-label="Appearance">
+    <label><input type="radio" name="theme" value="light">Light</label>
+    <label><input type="radio" name="theme" value="dark">Dark</label>
+  </div>
+</header>
+
+<main id="gallery"></main>
+
+<script>
+const SAMPLES = [
+  ["growth", "A model with sliders", "Compound growth against simple growth."],
+  ["search", "An algorithm you step through", "Binary search on a sorted list."],
+  ["vectors", "A shape you drag", "Adding two vectors."],
+  ["flips", "A chance simulation", "The share of heads over 400 coin flips."],
+];
+const query = new URLSearchParams(location.search);
+const only = query.get("only");
+const root = document.documentElement;
+if (query.get("w")) root.dataset.only = query.get("w");
+
+const gallery = document.getElementById("gallery");
+for (const [file, title, about] of SAMPLES) {
+  if (only && only !== file) continue;
+  gallery.insertAdjacentHTML("beforeend", `<section>
+    <h2>${title}</h2>
+    <p>${about} <a href="${file}.html">Open full screen</a></p>
+    <div class="pair">
+      <figure class="col wide"><figcaption>Mac lesson column, 672px</figcaption><iframe title="${title}, 672px" src="${file}.html"></iframe></figure>
+      <figure class="col phone"><figcaption>Phone, 340px</figcaption><iframe title="${title}, 340px" src="${file}.html"></iframe></figure>
+    </div>
+  </section>`);
+}
+
+const frames = [...document.querySelectorAll("iframe")];
+addEventListener("message", (e) => {
+  const frame = frames.find((f) => f.contentWindow === e.source);
+  if (frame && e.data?.type === "lati:height") frame.style.height = e.data.height + "px";
+});
+
+function setTheme(theme) {
+  root.dataset.theme = theme;
+  for (const f of frames) f.contentWindow?.postMessage({ type: "lati:theme", theme }, "*");
+  for (const i of document.querySelectorAll("[name=theme]")) i.checked = i.value === theme;
+}
+for (const f of frames) f.addEventListener("load", () => setTheme(root.dataset.theme));
+document.addEventListener("change", (e) => e.target.name === "theme" && setTheme(e.target.value));
+setTheme(query.get("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+</script>

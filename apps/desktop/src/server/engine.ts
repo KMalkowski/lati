@@ -554,9 +554,18 @@ export class Engine {
       return `${plan.probeByReport ? "They reported knowing a part of this goal target, so it's worth a written probe." : "Their answers so far show they can likely reach this goal target."} Ask its written probe now: one fresh case that needs the idea itself, answered in their own words (ask, kind "probe", claimIds ["${plan.probe}"], no choices, with a modelSolution). Don't name the idea or hint at it.${m ? ` ${milestoneRubric(m)}` : ""}\n${formatClaims([line])}`;
     }
     if (plan.next) {
-      return `Ask the next "Where you are" question about this claim alone (ask, kind "measure", claimIds ["${plan.next.claimId}"]):\n${formatClaims([lines.get(plan.next.claimId)!])}`;
+      return `Ask the next "Where you are" question about this claim alone (ask, kind "measure", claimIds ["${plan.next}"]):\n${formatClaims([lines.get(plan.next)!])}${this.askedBefore(goalId, plan.next)}`;
     }
     return "Measuring is complete. Don't ask anything, and don't describe what comes next: Lati takes it from here.";
+  }
+
+  /** An unsure answer brings the same idea back: the new question has to be a different one. */
+  private askedBefore(goalId: string, claimId: string): string {
+    const goal = this.repo.goal(goalId)!;
+    const from = this.milestoneRow(goalId, goal.currentMilestoneId!)?.measureFrom ?? null;
+    const before = this.repo.cards(goal.chatId, "measure", from).filter((c) => c.claimIds[0] === claimId && c.targetId === goal.currentMilestoneId);
+    if (before.length === 0) return "";
+    return `\nTheir answer to this one didn't settle it. Ask about a different case, from another angle, and don't say you're asking again. You asked:\n${before.map((c) => `- ${c.question}`).join("\n")}`;
   }
 
   private isTarget(goalId: string, claimId: string): boolean {
@@ -1714,7 +1723,7 @@ export class Engine {
       }
     } else if (measuring) {
       const plan = this.plan(ctx.goalId!, ctx.jobId);
-      const want = plan.probe ? { kind: "probe" as const, claimId: plan.probe } : plan.next ? { kind: "measure" as const, claimId: plan.next.claimId } : null;
+      const want = plan.probe ? { kind: "probe" as const, claimId: plan.probe } : plan.next ? { kind: "measure" as const, claimId: plan.next } : null;
       if (!want) throw new ToolError("Measuring is complete. Don't ask another question.");
       if (input.kind !== want.kind || input.claimIds.length !== 1 || input.claimIds[0] !== want.claimId) {
         throw new ToolError(
@@ -1724,7 +1733,7 @@ export class Engine {
         );
       }
       if (want.kind === "measure") {
-        targetId = plan.next!.targetId;
+        targetId = this.repo.goal(ctx.goalId!)!.currentMilestoneId!;
         if (plan.asked === 0) framing = FRAMING.measure;
       }
     } else {
@@ -1878,7 +1887,7 @@ export class Engine {
     const lines = this.lines(goalId, ctx.jobId);
     if (this.plan(goalId, ctx.jobId).done) {
       ctx.measureComplete = true;
-      return "Recorded. Measuring is complete. Say in one sentence that the questions are done; don't describe what comes next (Lati takes it from here) and don't ask anything.";
+      return "Recorded. Measuring is complete. Say in one sentence that the questions are done; don't sum up what they know, describe what comes next (Lati takes it from here) or ask anything.";
     }
     return `Recorded. ${this.measureNext(goalId, ctx.jobId, lines, this.choicesOnly(ctx))}`;
   }
@@ -2290,7 +2299,7 @@ export class Engine {
     return claimId;
   }
 
-  startOutline(goalId: string, revision: number, keep: readonly string[], quickStart = false, questionFormat?: QuestionFormat): void {
+  startOutline(goalId: string, revision: number, keep: readonly string[], questionFormat?: QuestionFormat): void {
     const goal = this.repo.goal(goalId);
     if (!goal?.outline) throw new Error("This goal has no outline yet.");
     if (goal.outline.startedAt) throw new Error("This goal has already started.");
@@ -2309,7 +2318,7 @@ export class Engine {
       const capstoneClaimId = capstone ? this.materialise(goal, this.mustChat(goal.chatId), { ...capstone }, null) : null;
       const brief = this.shapingBrief(goal);
       const now = nowIso();
-      this.repo.updateGoal(goal.id, { outline: { ...outline, quickStart, capstone, milestones, startedAt: now, startedRevision: revision, brief }, capstoneClaimId, stage: "teach" });
+      this.repo.updateGoal(goal.id, { outline: { ...outline, capstone, milestones, startedAt: now, startedRevision: revision, brief }, capstoneClaimId, stage: "teach" });
       const names = milestones.filter((m) => !m.dropped).map((m) => m.name);
       this.repo.insertMessage(goal.chatId, "user", [{ type: "text", text: `Start: ${names.join(", ")}.` }]);
       this.repo.retireFailedJobs(goal.chatId, "scope");

@@ -222,8 +222,8 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
       engine.skipMeasure(goalId);
       return OK;
     },
-    "goals.startOutline": ({ goalId, revision, keep, quickStart, questionFormat }) => {
-      engine.startOutline(goalId, revision, keep, quickStart, questionFormat);
+    "goals.startOutline": ({ goalId, revision, keep, questionFormat }) => {
+      engine.startOutline(goalId, revision, keep, questionFormat);
       return OK;
     },
     "goals.milestone": ({ goalId, key, action }) => {

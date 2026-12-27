@@ -1,7 +1,7 @@
 import type { Card, ChatSummary, ChatView, ClaimDetail, ClaimStatus, GoalOutcome, GoalView, GraphTopicView, GraphView, MilestoneView, TreeIdea, TreeView } from "@lati/contracts";
-import { bracket, type Island } from "@lati/learning-core";
+import { bracket, MAX_ASKS, MAX_MEASURE_QUESTIONS, type Island } from "@lati/learning-core";
 import type { Engine } from "./engine.ts";
-import { GoalSnapshot, measurePlan, milestoneProgress, placementLimit, type GoalState } from "./goal-snapshot.ts";
+import { GoalSnapshot, measurePlan, milestoneProgress, type GoalState } from "./goal-snapshot.ts";
 import { isStarted, type Repo } from "./repo.ts";
 
 const GRAPH_NODE_LIMIT = 600;
@@ -161,11 +161,11 @@ function countIn(set: Set<string>, ids: string[]): number {
 }
 
 function measureProgress(repo: Repo, d: GoalState): { asked: number; more: number } {
-  const asked = measurePlan(repo, d).asked;
-  const open = repo.openCard(d.goal.chatId);
-  const unresolved = bracket(d.states, d.edges).unresolved;
-  const onCard = open?.kind === "measure" && open.answer === null ? open.claimIds.filter((id) => unresolved.has(id)).length : 0;
-  return { asked, more: Math.max(0, Math.min(unresolved.size - onCard, placementLimit(d.goal) - asked)) };
+  const { asked, probe } = measurePlan(repo, d);
+  if (probe || bracket(d.states, d.edges).unresolved.size === 0) return { asked, more: 0 };
+  const onScreen = repo.openCard(d.goal.chatId)?.kind === "measure" ? 1 : 0;
+  const askable = d.states.filter((s) => !s.known).reduce((n, s) => n + Math.max(0, MAX_ASKS - (d.placements.get(s.claimId)?.asked ?? MAX_ASKS)), 0);
+  return { asked, more: Math.max(0, Math.min(askable - onScreen, MAX_MEASURE_QUESTIONS - asked)) };
 }
 
 // The solution and criteria stay on the server until the card is graded.

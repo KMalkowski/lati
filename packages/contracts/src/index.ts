@@ -89,7 +89,6 @@ export interface GoalOutline {
   capstone: { name: string; statement: string; canDo: string } | null;
   milestones: OutlineMilestone[];
   insight?: string;
-  quickStart?: boolean;
   reading?: string;
   question?: string;
   replies?: string[];
@@ -557,7 +556,6 @@ export const RpcInputs = {
   "goals.startOutline": z.object({
     goalId: Id,
     revision: z.number().int().min(0),
-    quickStart: z.boolean().optional(),
     questionFormat: QuestionFormat.optional(),
     keep: z.array(Slug).min(1).max(30),
   }),

@@ -22,13 +22,19 @@
   addEventListener("message", (e) => e.data?.type === "lati:theme" && setTheme(e.data.theme));
 
   addEventListener("DOMContentLoaded", () => {
-    for (const g of $$(".k-seg")) g.setAttribute("role", "radiogroup"), g.setAttribute("aria-label", g.dataset.label || "");
+    for (const g of $$(".k-seg")) {
+      g.setAttribute("role", "radiogroup");
+      g.setAttribute("aria-label", g.dataset.label || "");
+    }
     for (const p of $$(".k-say")) p.setAttribute("aria-live", "polite");
     // Tell the host how tall the visual is. The height only grows at a given width, so the lesson never jumps.
     const fig = $(".k-fig") || d.body;
     let width = 0, tallest = 0;
     new ResizeObserver(() => {
-      if (root.clientWidth !== width) (width = root.clientWidth), (tallest = 0);
+      if (root.clientWidth !== width) {
+        width = root.clientWidth;
+        tallest = 0;
+      }
       const h = Math.ceil(fig.getBoundingClientRect().height);
       if (h > tallest) parent.postMessage({ type: "lati:height", height: (tallest = h) }, "*");
     }).observe(fig);
@@ -53,15 +59,19 @@
     plot(q, o) {
       const svg = $(q), w = svg.clientWidth || 300, h = svg.clientHeight || 180;
       svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-      const [x0, x1] = o.x, [y0, y1] = o.y, xt = o.xTicks || [], yt = o.yTicks || [];
+      // Ticks are a list of values. A plain count is spread evenly, since that is what a model often sends.
+      const ticks = (t, a, b) => (Array.isArray(t) ? t : t > 0 ? Array.from({ length: Math.min(t, 12) + 1 }, (_, i) => +(a + ((b - a) * i) / Math.min(t, 12)).toFixed(6)) : []);
+      const [x0, x1] = o.x, [y0, y1] = o.y, xt = ticks(o.xTicks, x0, x1), yt = ticks(o.yTicks, y0, y1);
       const label = (v, f) => String(f ? f(v) : L.fmt(v, Number.isInteger(v) ? 0 : 1));
       const yl = yt.map((v) => label(v, o.yFmt));
       let left = yl.length ? Math.max(...yl.map((t) => t.length)) * 6.4 + 12 : 8, top = 8;
       let pw = w - left - 10, ph = h - top - (xt.length ? 24 : 8);
       if (o.square) {
         const k = Math.min(pw / (x1 - x0), ph / (y1 - y0));
-        left += (pw - k * (x1 - x0)) / 2, top += (ph - k * (y1 - y0)) / 2;
-        (pw = k * (x1 - x0)), (ph = k * (y1 - y0));
+        left += (pw - k * (x1 - x0)) / 2;
+        top += (ph - k * (y1 - y0)) / 2;
+        pw = k * (x1 - x0);
+        ph = k * (y1 - y0);
       }
       const x = (v) => r1(left + ((v - x0) / (x1 - x0)) * pw);
       const y = (v) => r1(top + ((y1 - v) / (y1 - y0)) * ph);
@@ -86,12 +96,17 @@
       grid += `<line class="k-axis" x1="${left}" x2="${right}" y1="${base}" y2="${base}"/>`;
       if (o.square && x0 < 0 && x1 > 0) grid += `<line class="k-axis" x1="${x(0)}" x2="${x(0)}" y1="${top}" y2="${bottom}"/>`;
 
-      const path = (points) => points.map(([a, b], i) => (i ? "L" : "M") + x(a) + " " + y(b)).join("");
+      const line = (points) => points.map(([a, b], i) => (i ? "L" : "M") + x(a) + " " + y(b)).join("");
+      // With class names these give a whole <path>; without, only the text for its d attribute.
+      const whole = (shape, cls) => (cls ? `<path class="${cls}" d="${shape}"/>` : shape);
+      const path = (points, cls) => whole(line(points), cls);
+      L.last = svg;
+      svg._drawn = false;
       return (svg._plot = {
         w, h, x, y, left, top, right, bottom,
         path,
         // The closed shape between two lines, for a k-band.
-        area: (over, under) => path(over) + path([...under].reverse()).replace("M", "L") + "Z",
+        area: (over, under, cls) => whole(line(over) + line([...under].reverse()).replace("M", "L") + "Z", cls),
         // An arrow in plot units, with an optional name just past its tip.
         arrow([a, b], [c, e], cls = "", name = "") {
           const ax = x(a), ay = y(b), bx = x(c), by = y(e), len = Math.hypot(bx - ax, by - ay);
@@ -107,6 +122,7 @@
         draw(html) {
           const held = svg.contains(d.activeElement) && d.activeElement.dataset.id;
           svg.innerHTML = grid + html;
+          svg._drawn = true;
           if (held) svg.querySelector(`[data-id="${held}"]`)?.focus();
         },
       });
@@ -128,6 +144,8 @@
 
       const render = (why) => {
         const out = draw(s, why) || {};
+        // A drawing handed back as { svg } instead of passed to p.draw still gets drawn.
+        if (typeof out.svg === "string" && L.last && !L.last._drawn) L.last._plot.draw(out.svg);
         for (const el of $$("[data-out]")) {
           const text = String(out[el.dataset.out] ?? "");
           if (el._text === text) continue;
@@ -159,7 +177,11 @@
         const name = el.dataset.name || "step";
         el.innerHTML = `<button type="button" class="k-btn">${icon(ICON.prev)}<span>Previous</span></button><span class="k-count"></span><button type="button" class="k-btn k-primary"></button>`;
         const [prev, count, next] = el.children;
-        const total = () => +el.dataset.count || s[el.dataset.count] || 1;
+        // data-count is a number, or the name of a state value: a number or a list, which draw may change.
+        const total = () => {
+          const named = s[el.dataset.count];
+          return +el.dataset.count || (Array.isArray(named) ? named.length : +named) || 1;
+        };
         const go = (by, wrap) => {
           const i = s[name], end = total() - 1;
           s[name] = wrap && i >= end ? 0 : L.clamp(i + by, 0, end);
@@ -169,7 +191,9 @@
         next.onclick = () => go(1, true);
         el.onkeydown = (e) => {
           const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
-          if (by) e.preventDefault(), go(by);
+          if (!by) return;
+          e.preventDefault();
+          go(by);
         };
         let was;
         return {
@@ -203,7 +227,8 @@
             for (let i = 0; tick(s, 1 / 30) && i < 5000; i++);
             return render("tick");
           }
-          (playing = true), (last = performance.now());
+          playing = true;
+          last = performance.now();
           requestAnimationFrame(frame);
           render("play");
         };
@@ -214,7 +239,10 @@
         b.innerHTML = icon(ICON.reset) + (b.textContent.trim() || "Reset");
         b.onclick = () => {
           playing = false;
-          for (const [i, value, checked] of first) (i.value = value), (i.checked = checked);
+          for (const [i, value, checked] of first) {
+            i.value = value;
+            i.checked = checked;
+          }
           for (const k in s) delete s[k];
           Object.assign(s, fresh());
           for (const st of steppers) s[st.name] = 0;
@@ -253,7 +281,13 @@
         });
       }
 
-      d.addEventListener("input", (e) => e.target.name && (read(), render(e.target.name)));
+      // Changing an input starts a walk-through again: its old step may no longer exist.
+      d.addEventListener("input", (e) => {
+        if (!e.target.name) return;
+        for (const st of steppers) s[st.name] = 0;
+        read();
+        render(e.target.name);
+      });
       let width = root.clientWidth;
       new ResizeObserver(() => root.clientWidth !== width && ((width = root.clientWidth), render("resize"))).observe(root);
       read();

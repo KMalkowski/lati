@@ -116,6 +116,15 @@ body {
 .k-line.k-on { stroke: var(--color-accent); stroke-width: 2.5; }
 .k-dash { stroke-dasharray: 5 4; }
 .k-band { fill: color-mix(in srgb, var(--color-ink) 8%, transparent); }
+/* A filled shape in a drawing: a box, a bar, a door. Any shape left without a class gets the same look, never solid black. */
+:where(.k-stage) :where(rect, circle, ellipse, polygon), .k-shape, .k-stage .k-cell {
+  fill: var(--color-canvas);
+  stroke: var(--color-line-strong);
+  stroke-width: 1;
+}
+.k-shape.k-soft, .k-stage .k-cell.k-soft { fill: color-mix(in srgb, var(--color-ink) 8%, transparent); }
+.k-shape.k-off, .k-stage .k-cell.k-off { fill: none; stroke-dasharray: 4 3; }
+.k-shape.k-on, .k-stage .k-cell.k-on, .k-band.k-on { fill: var(--color-accent-soft); stroke: var(--color-accent); stroke-width: 2; }
 .k-dot { fill: var(--color-raised); stroke: var(--color-ink); stroke-width: 1.5; }
 .k-dot.k-on { fill: var(--color-accent); stroke: var(--color-raised); stroke-width: 2; }
 .k-stage[data-drag] { cursor: ew-resize; touch-action: pan-y; }

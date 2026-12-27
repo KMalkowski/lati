@@ -32,6 +32,7 @@ describe("tutor-written pages", () => {
 
   it("takes a closed block out of the lesson and names it by its title", () => {
     expect(lessonParts(fenced)).toEqual(["Before\n", { type: "html", title: "Slope of a line", html: html + "\n" }, "\nAfter"]);
+    expect(lessonParts('```lati-html\n<figure class="k-fig"><figcaption class="k-title">Growth on growth</figcaption></figure>\n```')[0]).toMatchObject({ title: "Growth on growth" });
     expect(parseHtmlVisual("<p>Hi</p>")?.title).toBe("Interactive visual");
     expect(lessonVisuals(fenced)).toHaveLength(1);
   });

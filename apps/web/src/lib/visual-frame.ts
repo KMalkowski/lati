@@ -1,3 +1,6 @@
+import kitCss from "../visual-kit/kit.css?raw";
+import kitJs from "../visual-kit/kit.js?raw";
+
 /** Over file://, 'self' would match any file on disk, so the desktop gives the frame's page a scheme of its own. */
 export const frameUrl = () => location.protocol === "file:" ? "lati-visual://frame/" : new URL("visual-frame.html", document.baseURI).href;
 
@@ -70,8 +73,16 @@ if(window.ResizeObserver)new ResizeObserver(queue).observe(root);
 setInterval(function(){send("beat");},1000);
 })();`;
 
-/** The whole page written into the frame: theme, base styles and the bridge first, then the tutor's markup as it came. */
+// The kit is written to stand alone as a page. In the lesson the app already draws the panel, the title and the padding.
+const EMBED = "html{background:transparent;overflow:hidden}body{display:block;min-height:0}" +
+  ".k-fig{max-width:none;margin:0;padding:0}.k-title{display:none}.k-title+*{margin-top:0}" +
+  ":root[data-fullscreen] body{display:grid;align-content:center;min-height:100vh}" +
+  ":root[data-fullscreen] .k-fig{max-width:880px;margin:0 auto}";
+
+/** The whole page written into the frame: theme, base styles, the kit and the bridge first, then the tutor's markup as it came. */
 export function frameDocument(html: string, theme: Record<string, string>): string {
   const vars = Object.entries(theme).map(([name, value]) => `${name}:${value}`).join(";");
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><style>:root{${vars}}${BASE}</style><script>${BRIDGE}</script></head><body>${html}`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">` +
+    `<style>:root{${vars}}${BASE}</style><style>${kitCss}</style><style>${EMBED}</style>` +
+    `<script>${BRIDGE}</script><script>${kitJs}</script></head><body>${html}`;
 }

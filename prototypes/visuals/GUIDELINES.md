@@ -18,7 +18,7 @@ One idea per visual, and only when changing something shows it better than a sen
 Inside the figure, in order:
 1. <figcaption class="k-title">: names the idea.
 2. <p class="k-note">: one sentence on what to notice.
-3. <p class="k-ask">: a question the learner predicts, then checks with the controls.
+3. <p class="k-ask">: a question the learner predicts, then checks with the controls. The kit prints "Predict first." before it.
 4. The drawing: <svg class="k-stage" id="plot" role="img" aria-label="what it shows">, or <div class="k-cells"> of <span class="k-cell"> for a row of values.
 5. <div class="k-readout">: <span>Label <b data-out="key"></b></span>.
 6. <div class="k-controls">: at most three controls.
@@ -26,17 +26,17 @@ Inside the figure, in order:
 Controls. An input's name becomes s.name.
 - <label class="k-slider">Label <input type="range" name min max step value data-unit="%"></label>
 - <div class="k-seg" data-label="Label"> of <label><input type="radio" name value>Text</label>
-- <div class="k-stepper" data-count="steps"> sets s.step
+- <div class="k-stepper" data-count="4"> sets s.step from 0 to count − 1. Step 0 is the starting picture and the last step shows the result. Instead of a number, data-count may name a list in state; changing another control goes back to step 0.
 - <button class="k-play">Label</button>, <button class="k-reset">Reset</button>
 
 Script: Lati.run({ state, draw(s, why), tick(s, seconds), drag(s, {id, x, y}) }).
 - draw returns { key: text } for every data-out. tick returns false when done.
-- In draw: const p = Lati.plot("#plot", { x: [min, max], y: [min, max], xTicks, yTicks, square }), then p.draw(svgText).
-- Build svgText with p.x(v), p.y(v), p.path(points), p.area(over, under), p.arrow(from, to, cls, name), p.handle(x, y, label, valueText, id).
+- In draw: const p = Lati.plot("#plot", { x: [min, max], y: [min, max], xTicks: [values], yTicks: [values], square }), then p.draw(svgText). Use [] for no ticks.
+- Build svgText from SVG elements placed with p.x(v) and p.y(v). Helpers that return a whole element: p.path(points, "k-line k-on"), p.area(over, under, "k-band"), p.arrow(from, to, cls, name), p.handle(x, y, label, valueText, id).
 - Dragging: data-drag on the svg, or data-drag="xy" for two directions.
 - Also Lati.fmt(n, digits), Lati.range, Lati.clamp, Lati.rng(seed).
 
-Drawing classes: k-line, k-dot, k-band, k-label, k-cell, changed by k-soft, k-dash, k-off and k-on.
+Drawing classes: k-line for strokes, k-shape for filled boxes and bars, k-dot, k-band, k-label, changed by k-soft, k-dash, k-off and k-on. Draw the whole object, not only the moving part.
 
 Rules:
 - k-on is green. Put it only on the thing that changes.

@@ -1,7 +1,17 @@
 import { useState } from "react";
 import type { LessonVisual } from "../lib/visual.ts";
 import { LessonFigure } from "./LessonFigure.tsx";
-import { VisualLab } from "./VisualLab.tsx";
+import { GeneratedVisuals, VisualLab } from "./VisualLab.tsx";
+import growth from "../../../../prototypes/visuals/growth.html?raw";
+import search from "../../../../prototypes/visuals/search.html?raw";
+import vectors from "../../../../prototypes/visuals/vectors.html?raw";
+import flips from "../../../../prototypes/visuals/flips.html?raw";
+
+// The samples are whole pages, so they open by themselves. In a lesson the tutor writes only the figure and its script.
+const kit = (name: string, page: string): { name: string; question: string; visual: LessonVisual } => {
+  const html = page.slice(page.indexOf("<figure"));
+  return { name, question: "Written with the visual kit, the way the tutor would write it.", visual: { type: "html", title: /k-title">([^<]+)</.exec(html)?.[1] ?? name, html } };
+};
 
 const SLOPE = `<title>How steep is the line?</title>
 <style>
@@ -40,6 +50,10 @@ const SLOPE = `<title>How steep is the line?</title>
 `;
 
 const examples: { name: string; question: string; visual: LessonVisual }[] = [
+  kit("Compound", growth),
+  kit("Search", search),
+  kit("Vectors", vectors),
+  kit("Flips", flips),
   {
     name: "Slope",
     question: "Drag the slider. What happens to the dashed step when the slope goes below zero?",
@@ -91,6 +105,6 @@ export function SampleLab() {
     </div>
     <p className="mt-4 max-w-prose text-[15px] leading-relaxed">{example.question}</p>
     <LessonFigure key={index} data={example.visual} />
-    {(import.meta.env.DEV || import.meta.env.VITE_VISUAL_LAB === "1") && <VisualLab sample={SLOPE} />}
+    {(import.meta.env.DEV || import.meta.env.VITE_VISUAL_LAB === "1") && <><GeneratedVisuals /><VisualLab sample={SLOPE} /></>}
   </section>;
 }

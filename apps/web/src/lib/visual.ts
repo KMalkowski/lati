@@ -15,7 +15,8 @@ export const HTML_REJECTED = "*This visual couldn't be shown.*";
 
 export function parseHtmlVisual(raw: string): HtmlVisual | null {
   if (raw.length > HTML_LIMIT || !raw.trim()) return null;
-  const named = /<title[^>]*>([^<]{1,120})<\/title>/i.exec(raw)?.[1]?.replace(/\s+/g, " ").trim();
+  // A visual written with the kit names itself in its caption, which the app shows in place of the frame's own.
+  const named = (/<title[^>]*>([^<]{1,120})<\/title>/i.exec(raw) ?? /<figcaption[^>]*\bk-title\b[^>]*>([^<]{1,120})<\/figcaption>/i.exec(raw))?.[1]?.replace(/\s+/g, " ").trim();
   return { type: "html", title: named || "Interactive visual", html: raw };
 }
 

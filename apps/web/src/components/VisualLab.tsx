@@ -112,6 +112,26 @@ const cases: { name: string; title: string; html: string }[] = [
   { name: "Tall", title: "Longer than the limit", html: Array.from({ length: 40 }, (_, i) => `<p>Line ${i + 1} of 40.</p>`).join("") },
 ];
 
+// What real models wrote from the tutor brief: one file per reply, kept exactly as it came back.
+const generated = Object.entries(import.meta.glob<string>("../../../../prototypes/visuals/generated/**/*.md", { query: "?raw", import: "default", eager: true }))
+  .map(([path, reply]) => ({ name: path.slice(path.indexOf("generated/") + 10, -3), reply }))
+  .sort((a, b) => a.name.localeCompare(b.name));
+
+/** Model-written visuals, shown through the same path as a lesson. */
+export function GeneratedVisuals() {
+  const [picked, pick] = useState(0);
+  const shown = generated[picked];
+  if (!shown) return null;
+  return <section data-generated className="mt-10 border-t border-line pt-6">
+    <h2 className="mb-3 font-reading text-2xl">Written by the tutor's models</h2>
+    <div className="flex flex-wrap gap-1">
+      {generated.map(({ name }, i) => <button key={name} type="button" aria-pressed={i === picked} onClick={() => pick(i)}
+        className="rounded-lg px-3 py-1.5 text-[13px] text-ink-2 hover:bg-raised aria-pressed:bg-accent-soft aria-pressed:text-accent">{name}</button>)}
+    </div>
+    <div data-generated-name={shown.name}><Markdown key={shown.name} text={shown.reply} /></div>
+  </section>;
+}
+
 /** Hostile and broken visuals, plus a replay of the sample arriving as streamed text. */
 export function VisualLab({ sample }: { sample: string }) {
   const [picked, pick] = useState<number | null>(null);

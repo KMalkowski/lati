@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Growth on growth</title>
+<link rel="stylesheet" href="kit.css">
+<script src="kit.js"></script>
+
+<figure class="k-fig">
+  <figcaption class="k-title">Growth on growth</figcaption>
+  <p class="k-note">Both start at 1,000. Simple growth adds the same amount each year; compound growth adds a share of what is already there.</p>
+  <p class="k-ask">At 5% a year, compound growth turns 1,000 into 4,322 in 30 years. If the rate doubles to 10%, does that final amount double too?</p>
+
+  <svg class="k-stage" id="plot" role="img" aria-label="Two lines from year 0 to year 30. The simple line is straight. The compound line bends upward, and the gap between them widens every year."></svg>
+
+  <div class="k-readout">
+    <span><i class="k-key k-on"></i>Compound <b data-out="compound"></b></span>
+    <span><i class="k-key k-dash"></i>Simple <b data-out="simple"></b></span>
+    <span><i class="k-key k-band"></i>Gap <b data-out="gap"></b></span>
+  </div>
+  <div class="k-controls">
+    <label class="k-slider">Yearly rate <input type="range" name="rate" min="1" max="10" step="0.5" value="5" data-unit="%"></label>
+    <label class="k-slider">Year <input type="range" name="year" min="0" max="30" value="30"></label>
+  </div>
+</figure>
+
+<script>
+const START = 1000, YEARS = 30;
+
+Lati.run({
+  draw(s) {
+    const r = s.rate / 100;
+    const compound = (t) => START * (1 + r) ** t;
+    const simple = (t) => START * (1 + r * t);
+    const years = Lati.range(0, YEARS);
+    const top = years.map((t) => [t, compound(t)]), base = years.map((t) => [t, simple(t)]);
+
+    const p = Lati.plot("#plot", {
+      x: [0, YEARS], y: [0, 18000],
+      xTicks: [0, 10, 20, 30], xFmt: (v) => (v === YEARS ? v + " years" : v),
+      yTicks: [0, 5000, 10000, 15000], yFmt: (v) => (v ? v / 1000 + "k" : "0"),
+    });
+    const x = p.x(s.year);
+    p.draw(`
+      <path class="k-band" d="${p.area(top, base)}"/>
+      <path class="k-line k-dash" d="${p.path(base)}"/>
+      <path class="k-line k-on" d="${p.path(top)}"/>
+      <path class="k-line k-soft k-dash" d="M${x} ${p.top}V${p.bottom}"/>
+      <circle class="k-dot" cx="${x}" cy="${p.y(simple(s.year))}" r="4.5"/>
+      <circle class="k-dot k-on" cx="${x}" cy="${p.y(compound(s.year))}" r="6"/>`);
+
+    return {
+      compound: Lati.fmt(compound(s.year)),
+      simple: Lati.fmt(simple(s.year)),
+      gap: Lati.fmt(compound(s.year) - simple(s.year)),
+    };
+  },
+});
+</script>

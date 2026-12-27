@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chance settles slowly</title>
+<link rel="stylesheet" href="kit.css">
+<script src="kit.js"></script>
+
+<figure class="k-fig">
+  <figcaption class="k-title">Chance settles slowly</figcaption>
+  <p class="k-note">Each line is one run of 400 fair coin flips. It shows the share of heads so far.</p>
+  <p class="k-ask">Flip 400 more. Will the new line take the same path as this one, and where will it end?</p>
+
+  <svg class="k-stage" id="plot" role="img" aria-label="Share of heads against the number of flips. Every run swings widely in the first few flips, then narrows toward 50% as flips add up."></svg>
+
+  <div class="k-readout">
+    <span>Flips <b data-out="n"></b></span>
+    <span>Heads <b data-out="heads"></b></span>
+    <span><i class="k-key k-on"></i>Share of heads <b data-out="share"></b></span>
+  </div>
+  <div class="k-legend">
+    <span><i class="k-key k-soft"></i>Earlier runs</span>
+    <span><i class="k-key k-band"></i>About 95 in 100 runs fall here</span>
+  </div>
+  <div class="k-controls">
+    <button type="button" class="k-play">Flip 400 more</button>
+    <button type="button" class="k-reset">Clear runs</button>
+  </div>
+  <p class="k-foot">Simulated on your device. The first run is the same for everyone; every later run is new.</p>
+</figure>
+
+<script>
+const N = 400, flip = Lati.rng(14);
+
+function flips(run, count) {
+  for (let i = 0; i < count; i++) {
+    run.heads += flip() < 0.5;
+    run.n++;
+    run.pts.push([run.n, run.heads / run.n]);
+  }
+  return run;
+}
+const fresh = () => ({ n: 0, heads: 0, pts: [] });
+
+// The share of heads after n fair flips has a spread of 0.5 / √n. Two spreads either way holds about 95% of runs.
+const counts = Lati.range(1, N);
+const edge = (sign) => counts.map((n) => [n, Lati.clamp(0.5 + sign / Math.sqrt(n), 0, 1)]);
+
+Lati.run({
+  state: () => ({ run: flips(fresh(), N), old: [], carry: 0 }),
+  tick(s, seconds) {
+    if (s.run.n >= N) (s.old = [...s.old, s.run.pts].slice(-4)), (s.run = fresh());
+    s.carry += seconds * (10 + s.run.n / 3);
+    const count = Math.min(Math.floor(s.carry), N - s.run.n);
+    s.carry -= count;
+    flips(s.run, count);
+    return s.run.n < N;
+  },
+  draw(s) {
+    const { n, heads, pts } = s.run;
+    const p = Lati.plot("#plot", {
+      x: [0, N], y: [0, 1],
+      xTicks: [0, 100, 200, 300, 400], xFmt: (v) => (v === N ? v + " flips" : v),
+      yTicks: [0, 0.25, 0.5, 0.75, 1], yFmt: (v) => v * 100 + "%",
+    });
+    const end = pts.at(-1);
+    p.draw(`
+      <path class="k-band" d="${p.area(edge(1), edge(-1))}"/>
+      <path class="k-line k-soft k-dash" d="${p.path([[0, 0.5], [N, 0.5]])}"/>
+      ${s.old.map((run) => `<path class="k-line k-soft" opacity=".55" d="${p.path(run)}"/>`).join("")}
+      ${end ? `<path class="k-line k-on" d="${p.path(pts)}"/><circle class="k-dot k-on" cx="${p.x(end[0])}" cy="${p.y(end[1])}" r="5"/>` : ""}`);
+    return {
+      n: Lati.fmt(n),
+      heads: Lati.fmt(heads),
+      share: n ? Lati.fmt((heads / n) * 100, 1) + "%" : "–",
+      play: n < N ? "Keep flipping" : "",
+    };
+  },
+});
+</script>

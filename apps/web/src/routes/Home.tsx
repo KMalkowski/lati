@@ -9,6 +9,7 @@ import { useAction } from "../lib/action.ts";
 import { dueLabel, relativeTime } from "../lib/format.ts";
 import { usePractice } from "../lib/practice.ts";
 import { remote, rpc, useRpc } from "../lib/rpc.ts";
+import { plural } from "../lib/tree.ts";
 
 const EXAMPLES = [
   "Why does a neural network need a nonlinear activation?",
@@ -52,9 +53,14 @@ export function HomePage({ newGoal = false }: { newGoal?: boolean }) {
   const practice = usePractice();
   const [showExamples, setShowExamples] = useState(false);
 
+  const factsDue = data?.practice.facts.due ?? 0;
+  const factsWaiting = factsDue + (data?.practice.facts.fresh ?? 0);
+  const nothingToPractice = !data || (data.practice.available === 0 && factsWaiting === 0);
   const practiceDetail =
-    !data || data.practice.available === 0
+    !data || nothingToPractice
       ? "Review ideas as you learn them."
+      : factsDue > 0 && data.practice.due === 0
+        ? `${plural(factsDue, "fact")} to recall. It takes a minute or two.`
       : data.practice.due > 0
         ? data.practice.fresh > 0
           ? `Fresh problems on ideas that are due, then ${data.practice.fresh} from your graph not practiced yet.`
@@ -78,7 +84,7 @@ export function HomePage({ newGoal = false }: { newGoal?: boolean }) {
                 Connect your tutor in Settings
               </Link>
             )}
-            <Today goals={goals} due={data.practice.due} />
+            <Today goals={goals} due={data.practice.due} factsDue={factsDue} />
           </>
         ) : (
           <div className="mx-auto flex max-w-[680px] flex-col px-6 pt-[9vh] pb-16 max-md:px-4 max-md:pt-[4vh] max-md:pb-[max(4rem,env(safe-area-inset-bottom))]">
@@ -186,19 +192,19 @@ export function HomePage({ newGoal = false }: { newGoal?: boolean }) {
                 ))}
               </section>
             )}
-            <div hidden={remote && !data?.practice.available} className="mt-10 border-t border-line pt-3">
+            <div hidden={remote && nothingToPractice} className="mt-10 border-t border-line pt-3">
               <button
                 type="button"
                 onClick={() => void practice.run()}
-                disabled={!data || data.practice.available === 0}
+                disabled={nothingToPractice}
                 title={practiceDetail}
                 className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left text-[13px] text-ink-2 transition enabled:hover:bg-raised enabled:hover:text-ink disabled:opacity-60 max-md:py-3 max-md:text-[14px]"
               >
                 <Dumbbell size={14} className="shrink-0 text-ink-2" />
                 <span className="font-medium text-ink">Practice</span>
                 <span className="min-w-0 text-pretty">{practiceDetail}</span>
-                {data && data.practice.due > 0 && <span className="ml-auto shrink-0 rounded-full bg-accent px-1.5 text-[11px] text-accent-ink">{data.practice.due} due</span>}
-                {data && data.practice.due === 0 && data.practice.fresh > 0 && <span className="ml-auto shrink-0 text-[11.5px] text-ink-3">{data.practice.fresh} new</span>}
+                {data && data.practice.due + factsDue > 0 && <span className="ml-auto shrink-0 rounded-full bg-accent px-1.5 text-[11px] text-accent-ink">{data.practice.due + factsDue} due</span>}
+                {data && data.practice.due + factsDue === 0 && data.practice.fresh > 0 && <span className="ml-auto shrink-0 text-[11.5px] text-ink-3">{data.practice.fresh} new</span>}
               </button>
               {!remote && (
                 <Link to="/settings" hash="import" title={importDetail} className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left text-[13px] text-ink-2 transition hover:bg-raised hover:text-ink">

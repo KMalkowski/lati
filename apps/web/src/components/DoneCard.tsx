@@ -2,6 +2,7 @@ import type { GoalOutcome, GoalView } from "@lati/contracts";
 import { Check, Circle, Flag } from "lucide-react";
 import { cx, shortDay } from "../lib/format.ts";
 import { lowerFirst, plural, spanLabel } from "../lib/tree.ts";
+import { progressLabel } from "../lib/facts.ts";
 import { Confetti } from "./Celebration.tsx";
 import { PracticeGoal } from "./GoalPanel.tsx";
 import type { TreeActions } from "./TreeActions.tsx";
@@ -11,6 +12,10 @@ export function DoneCard({ view, outcome, actions, celebrate }: { view: GoalView
   const reached = outcome.milestones.filter((m) => m.reachedAt);
   const span = spanLabel(outcome.startedAt, outcome.closedAt);
   const title = view.tree?.subject ?? view.name;
+  const content = [
+    outcome.ideas > 0 || !view.factIds.length ? plural(outcome.ideas, "idea") : "",
+    view.factIds.length ? plural(view.factIds.length, "fact") : "",
+  ].filter(Boolean).join(" and ");
   const seen = new Set<string>();
   const ideas = Object.values(view.tree?.branches ?? {})
     .flat()
@@ -27,8 +32,8 @@ export function DoneCard({ view, outcome, actions, celebrate }: { view: GoalView
       </h2>
       <p className="mt-1 text-[13px] text-ink-2">
         {wrapped
-          ? `${plural(outcome.ideas, "idea")} learned along the way${span ? `, over ${span}` : ""}. The rest is here when you want it.`
-          : `${plural(outcome.milestones.length, "milestone")}, ${plural(outcome.ideas, "idea")}${span ? `, over ${span}` : ""}.`}
+          ? `${content} covered${span ? ` over ${span}` : ""}. The rest is here when you want it.`
+          : `${plural(outcome.milestones.length, "milestone")}, ${content}${span ? `, over ${span}` : ""}.`}
       </p>
       <ul className="mt-3 space-y-1.5">
         {outcome.milestones.map((m) => (
@@ -41,9 +46,9 @@ export function DoneCard({ view, outcome, actions, celebrate }: { view: GoalView
             <span className="min-w-0">
               <span className={m.reachedAt ? "font-medium text-ink" : "text-ink-2"}>{m.name}</span>
               <span className="text-[12.5px] text-ink-2">
-                {m.skill && ` · ${m.reachedAt ? "you can " : "would let you "}${lowerFirst(m.skill).replace(/\.$/, "")}`}
+                {m.skill && !(m.factsOnly && m.facts?.recognizedOnly) && ` · ${m.reachedAt ? "you can " : "would let you "}${lowerFirst(m.skill).replace(/\.$/, "")}`}
               </span>
-              <span className="block text-[11.5px] text-ink-3">{m.reachedAt ? `Reached in writing, ${shortDay(m.reachedAt)}` : "Not reached"}</span>
+              <span className="block text-[11.5px] text-ink-3">{m.facts && `${progressLabel(m.facts)} · `}{m.reachedAt ? `Reached ${shortDay(m.reachedAt)}` : m.factsOnly && !wrapped ? "The rest still comes back in Practice" : "Not reached"}</span>
             </span>
           </li>
         ))}
@@ -82,9 +87,9 @@ export function DoneCard({ view, outcome, actions, celebrate }: { view: GoalView
             Keep going
           </button>
         )}
-        {view.practicable > 0 && (
+        {(view.practicable > 0 || view.factIds.length > 0) && (
           <div className="w-[220px] [&>button]:mt-0">
-            <PracticeGoal goalTitle={view.name} claimIds={view.claimIds} />
+            <PracticeGoal goalTitle={view.name} claimIds={view.claimIds} factIds={view.factIds} />
           </div>
         )}
       </div>

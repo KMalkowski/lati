@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { AlertTriangle, Check, Circle, CircleDot, Dumbbell, Flag, Lock, Network, X } from "lucide-react";
 import { cx } from "../lib/format.ts";
 import { allDropped, keptMilestones, milestoneName, plural } from "../lib/tree.ts";
+import { progressLabel } from "../lib/facts.ts";
 import { usePractice } from "../lib/practice.ts";
 
 function PanelShell({ overlay, onClose, children }: { overlay: boolean; onClose?: (() => void) | undefined; children: React.ReactNode }) {
@@ -86,7 +87,7 @@ export function GoalPanel({ view, overlay, onClose, onOpenPlan }: { view: GoalVi
       </ol>
         </>
       )}
-      {finished && view.practicable > 0 && <PracticeGoal goalTitle={view.name} claimIds={view.claimIds} />}
+      {finished && (view.practicable > 0 || view.factIds.length > 0) && <PracticeGoal goalTitle={view.name} claimIds={view.claimIds} factIds={view.factIds} />}
       {view.claimIds.length > 0 && (
         <Link to="/graph" search={{ goal: goal.id }} className="mt-6 inline-flex items-center gap-1.5 text-[12.5px] text-ink-2 transition hover:text-ink">
           <Network size={13} /> See this goal in the graph
@@ -98,22 +99,25 @@ export function GoalPanel({ view, overlay, onClose, onOpenPlan }: { view: GoalVi
 
 function MilestoneRow({ tree, m, finished, onOpen }: { tree: TreeView; m: MilestoneView; finished: boolean; onOpen?: (() => void) | undefined }) {
   const Icon = m.state === "reached" ? Check : m.state === "current" ? CircleDot : m.state === "stuck" ? AlertTriangle : m.state === "waiting" ? Lock : Circle;
+  const facts = m.facts ? progressLabel(m.facts) : null;
   const sub =
     m.state === "reached"
-      ? `Reached · ${plural(m.ideas, "idea")}`
+      ? `Reached${m.ideas > 0 || !facts ? ` · ${plural(m.ideas, "idea")}` : ""}`
       : finished
         ? "Not reached"
         : m.state === "current"
         ? m.step === "expand"
-          ? "Now · drafting its ideas"
+          ? m.factsOnly ? "Now · collecting its facts" : "Now · drafting its ideas"
           : m.step === "measure"
             ? "Now · finding where you are"
-            : `Now · ${m.known} of ${plural(m.ideas, "idea")}`
+            : m.factsOnly ? "Now" : `Now · ${m.known} of ${plural(m.ideas, "idea")}`
         : m.state === "stuck"
           ? "Stuck: try again or drop"
           : m.state === "waiting"
             ? `Needs ${m.waitsOn.map((k) => milestoneName(tree, k)).join(", ")}`
-            : "Ready to start";
+            : m.state === "covered"
+              ? "Tried them all"
+              : "Ready to start";
   const body = (
     <div className="flex items-start gap-2.5">
       <span className={cx("mt-0.5 shrink-0", m.state === "reached" ? "text-known" : m.state === "current" ? "text-accent" : m.state === "stuck" ? "text-parked" : "text-ink-3")}>
@@ -122,6 +126,7 @@ function MilestoneRow({ tree, m, finished, onOpen }: { tree: TreeView; m: Milest
       <div className="min-w-0 flex-1">
         <p className="text-[13px] font-medium text-ink">{m.name}</p>
         <p className={cx("mt-0.5 text-[12px]", m.state === "stuck" ? "text-parked" : "text-ink-2")}>{sub}</p>
+        {facts && <p className="mt-0.5 text-[12px] text-ink-2">{facts}</p>}
         {(m.state === "current" || m.state === "stuck") && m.ideas > 0 && (
           <span className="mt-1.5 block h-[3px] overflow-hidden rounded-full bg-line">
             <span className={cx("block h-full rounded-full", m.state === "stuck" ? "bg-parked" : "bg-accent")} style={{ width: `${(m.known / m.ideas) * 100}%` }} />
@@ -148,13 +153,13 @@ function MilestoneRow({ tree, m, finished, onOpen }: { tree: TreeView; m: Milest
   );
 }
 
-export function PracticeGoal({ goalTitle, claimIds }: { goalTitle: string; claimIds: string[] }) {
+export function PracticeGoal({ goalTitle, claimIds, factIds }: { goalTitle: string; claimIds: string[]; factIds: string[] }) {
   const practice = usePractice();
   return (
     <button
       type="button"
       disabled={practice.busy}
-      onClick={() => void practice.run({ claimIds, title: goalTitle })}
+      onClick={() => void practice.run({ claimIds, factIds, title: goalTitle })}
       className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-line bg-surface py-1.5 text-[12.5px] text-ink transition hover:border-line-strong disabled:opacity-60"
     >
       <Dumbbell size={13} className="text-accent" /> Practice this goal

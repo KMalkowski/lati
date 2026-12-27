@@ -1,4 +1,4 @@
-import type { FactLine, FactProgress, FactScore, RecallForm, RecallKind, RecallOutcome } from "@lati/contracts";
+import type { Fact, FactDirection, FactLine, FactProgress, FactScore, RecallForm, RecallKind, RecallOutcome } from "@lati/contracts";
 
 /** New and due facts asked in one sitting. Misses come back once within it. */
 export const ROUND_SIZE = 6;
@@ -125,4 +125,16 @@ export function recallOptions(answer: string, accepted: readonly string[], other
   const options = [...wrong];
   options.splice(Math.floor(random() * (options.length + 1)), 0, answer);
   return options;
+}
+
+type Askable = Pick<Fact, "cue" | "answer" | "accept" | "cueAccept" | "lookalikes" | "cueLookalikes" | "exact">;
+
+export const wanted = (f: Pick<Askable, "cue" | "answer" | "accept" | "cueAccept">, direction: FactDirection): { answer: string; accepted: string[] } =>
+  direction === "forward" ? { answer: f.answer, accepted: [f.answer, ...f.accept] } : { answer: f.cue, accepted: [f.cue, ...f.cueAccept] };
+
+/** The one way options are made: what a set is checked against when it's saved is what the learner gets. */
+export function optionsFor(fact: Askable, direction: FactDirection, others: readonly Pick<Askable, "cue" | "answer">[], random?: () => number): string[] | null {
+  const { answer, accepted } = wanted(fact, direction);
+  const wrong = direction === "forward" ? [...fact.lookalikes, ...others.map((o) => o.answer)] : [...fact.cueLookalikes, ...others.map((o) => o.cue)];
+  return recallOptions(answer, accepted, wrong, fact.exact, random);
 }

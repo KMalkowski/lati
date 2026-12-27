@@ -1,7 +1,8 @@
 import type { GoalView, MessagePart, MilestoneView, TreeView } from "@lati/contracts";
 import { AlertTriangle, Check, Lock, Map as MapIcon, PauseCircle, Play, RotateCcw } from "lucide-react";
 import { cx } from "../lib/format.ts";
-import { joinNames, keptMilestones, lowerFirst, nextUp, plural, unlockedBy, type NextUp } from "../lib/tree.ts";
+import { dueMilestone, joinNames, keptMilestones, lowerFirst, nextUp, plural, unlockedBy, type NextUp } from "../lib/tree.ts";
+import { progressLabel, restLabel } from "../lib/facts.ts";
 import type { TreeActions } from "./TreeActions.tsx";
 import { Confetti } from "./Celebration.tsx";
 
@@ -25,6 +26,10 @@ export function MilestoneCard(props: {
   const { part, goal, actions } = props;
   const tree = goal?.tree ?? null;
   const m = tree?.milestones.find((x) => x.key === part.key) ?? null;
+  if (part.event === "covered") {
+    if (!tree || !m) return <Quiet tone="reached">Every fact tried</Quiet>;
+    return <CoveredCard {...props} tree={tree} milestone={m} />;
+  }
   if (!tree || !m) return <Quiet tone={part.event}>{part.event === "reached" ? "Milestone reached" : "A milestone got stuck"}</Quiet>;
   const finished = goal?.goal.stage === "done";
   const live = props.latest && tree.paused && !finished && m.state === (part.event === "reached" ? "reached" : "stuck");
@@ -74,7 +79,7 @@ export function MilestoneCard(props: {
       <p className="flex items-start gap-2 text-[13px] font-medium text-known"><Check size={16} className="mt-0.5 shrink-0" /> Milestone reached · {m.name}</p>
       <h2 className="mt-3 mb-2 font-reading text-[26px] leading-tight tracking-tight text-ink">You can now {lowerFirst(m.canDo).replace(/\.$/, "")}</h2>
       <p className="mt-1 text-[13px] text-ink-2">
-        Shown in writing{m.ideas > 0 ? `, with ${plural(m.ideas, "idea")} under it` : ""}. {tree.reached} of {plural(tree.kept, "milestone")} reached.
+        {m.factsOnly && m.facts ? progressLabel(m.facts) : "Shown in your answers"}{m.ideas > 0 ? `, with ${plural(m.ideas, "idea")} under it` : ""}. {tree.reached} of {plural(tree.kept, "milestone")} reached.
       </p>
       <Unlocks tree={tree} reached={m} unlocked={unlocked} alsoReady={alsoReady} />
       <MilestoneStrip tree={tree} highlight={next?.kind === "milestone" ? next.milestone.key : null} className="mt-3" earned={m.key} />
@@ -85,6 +90,40 @@ export function MilestoneCard(props: {
         </button>
       </div>
     </section>
+  );
+}
+
+/** Every fact was asked, and some have to be recalled on another day. Nothing else waits for them. */
+function CoveredCard({ tree, milestone: m, latest, goal, actions, blocked, onOpenPlan }: Parameters<typeof MilestoneCard>[0] & { tree: TreeView; milestone: MilestoneView }) {
+  const facts = m.facts;
+  if (!latest || !tree.paused || goal?.goal.stage === "done" || m.state !== "covered" || !facts) {
+    return <Quiet tone="reached">Went through {m.name}{facts && <span className="text-ink-2"> · {progressLabel(facts)}</span>}</Quiet>;
+  }
+  const next = nextUp(tree);
+  return (
+    <section className="rise rounded-2xl border border-line bg-surface p-6 max-md:p-5">
+      <p className="text-[13px] font-medium text-ink-2">{m.name}</p>
+      <h2 className="mt-2 font-reading text-[26px] leading-tight tracking-tight text-ink">That's all for today</h2>
+      <p className="mt-2 text-[14px] leading-relaxed text-ink-2">
+        {progressLabel(facts)}
+        {restLabel(facts) && ` · ${restLabel(facts)}`}. The milestone is reached once you've recalled each one on its own day. They also come up in Today and Practice.
+      </p>
+      <MilestoneStrip tree={tree} highlight={next?.kind === "milestone" ? next.milestone.key : null} className="mt-3" />
+      <div className="mt-3.5 flex flex-wrap items-center gap-2">
+        {facts.due > 0 ? <RecallDue milestone={m} actions={actions} blocked={blocked} /> : next && <NextButton next={next} actions={actions} blocked={blocked} />}
+        <button type="button" className={SECONDARY} onClick={onOpenPlan}>
+          Open the plan
+        </button>
+      </div>
+    </section>
+  );
+}
+
+export function RecallDue({ milestone: m, actions, blocked }: { milestone: MilestoneView; actions: TreeActions; blocked: string | null }) {
+  return (
+    <button type="button" className={PRIMARY} disabled={!!blocked || actions.busy !== null} title={blocked ?? undefined} onClick={() => void actions.startMilestone(m.key)}>
+      <Play size={11} fill="currentColor" /> Recall {plural(m.facts?.due ?? 0, "fact")}
+    </button>
   );
 }
 
@@ -171,6 +210,7 @@ export function MilestoneStrip({ tree, highlight, className, earned }: { tree: T
           {m.key !== highlight && m.state === "ready" && <span className="text-ink-3"> · can start</span>}
           {m.state === "current" && <span className="text-ink-3"> · now</span>}
           {m.state === "stuck" && <span className="text-parked"> · stuck</span>}
+          {m.state === "covered" && m.facts && <span className="text-ink-2"> · {m.facts.held} of {m.facts.total}</span>}
         </li>
       ))}
     </ol>
@@ -193,6 +233,8 @@ function Quiet({ tone, children }: { tone: "reached" | "stuck"; children: React.
 export function PausedBar({ tree, actions, blocked, onOpenPlan }: { tree: TreeView; actions: TreeActions; blocked: string | null; onOpenPlan: () => void }) {
   const stuck = keptMilestones(tree).find((m) => m.state === "stuck");
   const next = nextUp(tree);
+  const due = dueMilestone(tree);
+  const settling = keptMilestones(tree).some((m) => m.state === "covered");
   const busy = actions.busy !== null;
   const link = "tap rounded-md px-2 py-0.5 font-medium transition hover:bg-ink/5 disabled:opacity-60";
   return (
@@ -214,6 +256,11 @@ export function PausedBar({ tree, actions, blocked, onOpenPlan }: { tree: TreeVi
         <>
           <PauseCircle size={13} className="mr-1 text-ink-3" />
           <span className="mr-1 font-medium text-ink">Paused</span>
+          {due && (
+            <button type="button" className={cx(link, "text-accent")} disabled={!!blocked || busy} title={blocked ?? undefined} onClick={() => void actions.startMilestone(due.key)}>
+              Recall {plural(due.facts!.due, "fact")}
+            </button>
+          )}
           {next ? (
             <button
               type="button"
@@ -224,6 +271,8 @@ export function PausedBar({ tree, actions, blocked, onOpenPlan }: { tree: TreeVi
             >
               {next.kind === "capstone" ? "Start the final task" : `Start ${next.milestone.name}`}
             </button>
+          ) : settling ? (
+            !due && <span className="mr-1">Your facts come back on their own days</span>
           ) : (
             <button type="button" className={cx(link, "text-accent")} onClick={actions.askWrapUp}>
               Wrap up here

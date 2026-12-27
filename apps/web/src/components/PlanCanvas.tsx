@@ -1,4 +1,4 @@
-import { Check, Crosshair, Flag, Maximize2, Minus, Plus } from "lucide-react";
+import { Check, Crosshair, Flag, Maximize2, Minus, Plus, RotateCcw } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { cx } from "../lib/format.ts";
 import { connectedPath, topic, type PlanGraph, type PlanNode } from "../lib/planGraph.ts";
@@ -27,6 +27,7 @@ export function PlanCanvas({ graph, full, selected, onOpen, toolbar, floating, c
   const [zoom, setZoom] = useState(() => cameras.get(address)?.zoom ?? 1);
   const [hover, setHover] = useState<string | null>(null);
   const highlight = hover ?? selected ?? graph.center;
+  const factIds = useMemo(() => new Set(graph.nodes.filter((n) => n.facts).map((n) => n.id)), [graph.nodes]);
   const lit = useMemo(() => connectedPath(graph.edges, highlight), [graph.edges, highlight]);
   const [layout, setLayout] = useState<ReturnType<typeof layoutBranch> | null>(null);
 
@@ -195,6 +196,8 @@ export function PlanCanvas({ graph, full, selected, onOpen, toolbar, floating, c
                   const key = edgeKey(e.from, e.to);
                   const on = lit.has(key);
                   const tone = on ? "accent" : "edge";
+                  // A fact is used by an idea, not something it rests on: dashed, with no arrow.
+                  if (factIds.has(e.from)) return <path key={key} d={pathThrough(e.points)} fill="none" stroke="var(--color-fact)" strokeWidth={1.6} strokeDasharray="5 5" opacity={hover && !on ? 0.4 : 1} />;
                   return <path key={key} d={pathThrough(e.points)} fill="none" stroke={`var(--color-${tone})`}
                     strokeWidth={on ? 2 : 1.5} opacity={on ? 1 : hover ? 0.28 : 0.78} markerEnd={`url(#plan-${tone})`} />;
                 })}
@@ -206,14 +209,14 @@ export function PlanCanvas({ graph, full, selected, onOpen, toolbar, floating, c
               const done = n.state === "known" || n.state === "placed" || n.milestone?.state === "reached";
               return (
                 <button key={n.id} data-plan-node={n.id} type="button" aria-pressed={selected === n.id}
-                  className={cx("plan-node", !full && center && "plan-center", n.state === "now" && "plan-now",
+                  className={cx("plan-node", !full && center && "plan-center", n.state === "now" && "plan-now", n.facts && "plan-facts",
                     full && center && "plan-anchor", selected === n.id && "plan-selected")}
                   style={{ left: (point?.x ?? 0) + margin, top: (point?.y ?? 0) + margin }}
                   onPointerEnter={() => setHover(n.id)} onPointerLeave={() => setHover(null)}
                   onFocus={() => setHover(n.id)} onBlur={() => setHover(null)} onClick={() => onOpen(n)}>
                   <span className="mb-1.5 flex items-center justify-center gap-1.5 text-[13px] font-medium text-ink-2">
                     {n.milestone ? <i className="size-2.5 rounded-full" style={{ background: topic(n.milestone.order) }} />
-                      : n.final ? <Flag size={14} /> : done ? <Check size={15} /> : n.state === "now" ? <Crosshair size={15} /> : null}
+                      : n.facts ? <RotateCcw size={14} /> : n.final ? <Flag size={14} /> : done ? <Check size={15} /> : n.state === "now" ? <Crosshair size={15} /> : null}
                     {n.label}
                   </span>
                   {n.name}

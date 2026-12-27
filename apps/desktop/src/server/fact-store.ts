@@ -1,5 +1,5 @@
 import type { Fact, FactDirection, FactLine, FactProgress, RecallForm, RecallKind, RecallOutcome } from "@lati/contracts";
-import { factNorm, factProgress, firstSchedule, itemState, nextSchedule, pairNorm, RECALL_GAP_MS, scoreOf, type ItemStatus } from "@lati/learning-core";
+import { factNorm, factProgress, firstSchedule, itemState, nextSchedule, optionsFor, pairNorm, RECALL_GAP_MS, scoreOf, type ItemStatus } from "@lati/learning-core";
 import { newId, nowIso, type Db } from "./db.ts";
 
 type Row = Record<string, unknown>;
@@ -48,6 +48,7 @@ const toFact = (r: Row): Fact => ({
   accept: list(r.accept),
   cueAccept: list(r.cue_accept),
   lookalikes: list(r.lookalikes),
+  cueLookalikes: list(r.cue_lookalikes),
   note: orNull(r.note),
   exact: Number(r.exact) === 1,
   createdAt: String(r.created_at),
@@ -118,8 +119,8 @@ export class FactStore {
     const id = newId();
     const now = nowIso();
     this.db
-      .prepare("INSERT INTO facts (id, ask, ask_back, cue, answer, accept, cue_accept, lookalikes, note, exact, norm, pair_norm, job_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, f.ask, f.askBack, f.cue, f.answer, JSON.stringify(f.accept), JSON.stringify(f.cueAccept), JSON.stringify(f.lookalikes), f.note, f.exact ? 1 : 0, factNorm(f), pairNorm(f), jobId, now, now);
+      .prepare("INSERT INTO facts (id, ask, ask_back, cue, answer, accept, cue_accept, lookalikes, cue_lookalikes, note, exact, norm, pair_norm, job_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, f.ask, f.askBack, f.cue, f.answer, JSON.stringify(f.accept), JSON.stringify(f.cueAccept), JSON.stringify(f.lookalikes), JSON.stringify(f.cueLookalikes), f.note, f.exact ? 1 : 0, factNorm(f), pairNorm(f), jobId, now, now);
     return id;
   }
 
@@ -130,11 +131,33 @@ export class FactStore {
   acceptAlso(id: string, direction: FactDirection, answer: string): void {
     const fact = this.fact(id);
     if (!fact) return;
+    const wider = { ...fact, ...(direction === "forward" ? { accept: [...fact.accept, answer] } : { cueAccept: [...fact.cueAccept, answer] }) };
+    if (!optionsFor(wider, direction, this.sameAsk(fact))) return;
     const [column, now] = direction === "forward" ? ["accept", fact.accept] : ["cue_accept", fact.cueAccept];
     this.db.prepare(`UPDATE facts SET ${column} = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify([...new Set([...now, answer])]), nowIso(), id);
   }
 
+  /** Every other saved fact that asks the same thing. */
+  sameAsk(fact: Fact): Fact[] {
+    return (this.db.prepare("SELECT * FROM facts WHERE ask = ? AND id <> ? AND job_id IS NULL ORDER BY created_at, rowid").all(fact.ask, fact.id) as Row[]).map(toFact);
+  }
+
+  /** What's left keeps enough wrong options: a fact that needs a deleted one's answer holds on to it as a lookalike. */
   delete(ids: readonly string[]): void {
+    const gone = new Set(ids);
+    for (const ask of new Set(this.facts(ids).map((f) => f.ask))) {
+      const all = (this.db.prepare("SELECT * FROM facts WHERE ask = ? AND job_id IS NULL ORDER BY created_at, rowid").all(ask) as Row[]).map(toFact);
+      const left = all.filter((f) => !gone.has(f.id));
+      const lost = all.filter((f) => gone.has(f.id)).slice(0, 12);
+      for (const f of left) {
+        const others = left.filter((o) => o !== f);
+        for (const [direction, column, now] of [["forward", "lookalikes", f.lookalikes], ["back", "cue_lookalikes", f.cueLookalikes]] as const) {
+          if (optionsFor(f, direction, others)) continue;
+          const kept = [...new Set([...now, ...lost.map((l) => (direction === "forward" ? l.answer : l.cue))])];
+          this.db.prepare(`UPDATE facts SET ${column} = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(kept), nowIso(), f.id);
+        }
+      }
+    }
     const del = this.db.prepare("DELETE FROM facts WHERE id = ?");
     for (const id of ids) del.run(id);
   }
@@ -239,8 +262,8 @@ export class FactStore {
     for (const r of this.within("SELECT * FROM fact_attempts WHERE fact_id IN $ids ORDER BY created_at, id", factIds)) {
       const a = toAttempt(r);
       const key = itemKey(a);
-      const list = out.get(key);
-      if (list) list.push(a);
+      const own = out.get(key);
+      if (own) own.push(a);
       else out.set(key, [a]);
     }
     return out;
@@ -262,17 +285,28 @@ export class FactStore {
     );
   }
 
+  /** One way round per fact: the one never asked, else the one asked longest ago, so neither waits behind the other. */
+  oneEach(items: readonly FactItem[]): FactItem[] {
+    const attempts = this.attempts([...new Set(items.map((i) => i.factId))]);
+    const asked = (i: FactItem) => attempts.get(itemKey(i))?.at(-1)?.at ?? "";
+    const pick = new Map<string, FactItem>();
+    for (const i of items) {
+      const other = pick.get(i.factId);
+      if (!other || asked(i) < asked(other)) pick.set(i.factId, i);
+    }
+    return items.filter((i) => pick.get(i.factId) === i);
+  }
+
   /** What can be asked now: new or due, not just seen, and one way round per fact. */
   askable(items: readonly FactItem[], now = nowIso()): FactItem[] {
     const status = this.statuses(items, now);
     const resting = this.resting([...new Set(items.map((i) => i.factId))], now);
-    const taken = new Set<string>();
-    return items.filter((i, at) => {
-      const s = status[at]!;
-      if (taken.has(i.factId) || resting.has(i.factId) || !(s.dueAt === null ? s.state === "new" : s.dueAt <= now)) return false;
-      taken.add(i.factId);
-      return true;
-    });
+    return this.oneEach(
+      items.filter((i, at) => {
+        const s = status[at]!;
+        return !resting.has(i.factId) && (s.dueAt === null ? s.state === "new" : s.dueAt <= now);
+      }),
+    );
   }
 
   /** Saves an answer and moves this item's own review, never an idea's. */

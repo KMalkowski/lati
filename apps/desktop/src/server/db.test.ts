@@ -103,7 +103,7 @@ describe("openDb", () => {
     db.exec("DROP TABLE study_notes; DROP TABLE study_sessions; DROP TABLE paired_clients; DROP TABLE device_preferences; PRAGMA user_version = 18;");
     db.close();
     const upgraded = openDb(file);
-    expect((upgraded.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(20);
+    expect((upgraded.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(21);
     expect(columns(upgraded, "study_notes")).toContain("message_id");
     expect(columns(upgraded, "paired_clients")).toContain("digest");
     upgraded.close();

@@ -121,6 +121,11 @@ export function nextUp(tree: TreeView): NextUp {
   return m ? { kind: "milestone", milestone: m } : null;
 }
 
+/** Facts-only milestones with something to recall today. */
+export function dueMilestone(tree: TreeView): MilestoneView | null {
+  return keptMilestones(tree).find((m) => m.state === "covered" && !!m.facts?.due) ?? null;
+}
+
 /** Milestones this one's reaching let start: kept ones that come after it and wait on nothing now. */
 export function unlockedBy(tree: TreeView, key: string): MilestoneView[] {
   return keptMilestones(tree).filter((m) => m.after.includes(key) && m.waitsOn.length === 0 && m.state === "ready");
@@ -133,6 +138,7 @@ export function defaultMilestone(tree: TreeView): string | null {
     kept.find((m) => m.state === "current")?.key ??
     kept.find((m) => m.state === "stuck")?.key ??
     kept.find((m) => m.state === "ready")?.key ??
+    kept.find((m) => m.state === "covered")?.key ??
     kept.findLast((m) => m.state === "reached")?.key ??
     kept[0]?.key ??
     null

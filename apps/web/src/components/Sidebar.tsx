@@ -34,8 +34,9 @@ export function Sidebar() {
   const actions = useChatActions();
   const nav = useMobileNav();
   const row = (c: ChatSummary) => <ChatRow key={c.id} chat={c} active={path === `/chat/${c.id}`} actions={actions} />;
-  const due = data?.practice.due ?? 0;
-  const fresh = data?.practice.fresh ?? 0;
+  const facts = data?.practice.facts;
+  const due = (data?.practice.due ?? 0) + (facts?.due ?? 0);
+  const fresh = (data?.practice.fresh ?? 0) + (facts?.fresh ?? 0);
 
   const practice = usePractice();
   const newChat = useAction(async () => {
@@ -76,9 +77,9 @@ export function Sidebar() {
           icon={<Dumbbell size={15} />}
           label="Practice"
           onClick={() => void practice.run()}
-          disabled={!data?.practice.available}
+          disabled={!data?.practice.available && due + fresh === 0}
           badge={due > 0 ? String(due) : fresh > 0 ? `${fresh} new` : null}
-          badgeTitle={due > 0 ? `${due} due for review` : fresh > 0 ? `${fresh} ideas in your graph not practiced yet` : undefined}
+          badgeTitle={due > 0 ? `${due} due for review` : fresh > 0 ? `${fresh} ideas and facts not practiced yet` : undefined}
           muted={due === 0}
         />
         <NavItem icon={<Network size={15} />} label="Knowledge graph" to="/graph" active={path === "/graph"} badge={data ? String(data.claimCount) : null} muted />

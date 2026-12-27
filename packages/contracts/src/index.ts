@@ -202,7 +202,9 @@ export interface Fact {
   answer: string;
   accept: string[];
   cueAccept: string[];
+  /** Wrong answers for multiple choice, and wrong cues for the other way round. */
   lookalikes: string[];
+  cueLookalikes: string[];
   note: string | null;
   /** Capitals and accents matter. */
   exact: boolean;

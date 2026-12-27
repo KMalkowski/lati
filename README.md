@@ -57,6 +57,18 @@ Attach a PDF, picture, Markdown or text file when creating a goal. Text extracti
 
 Library collects earlier lessons, mistakes and worked answers. Save a tutor message or write a personal note under it. Lessons and free chats also support interactive step diagrams, comparisons and numerical plots from structured data.
 
+### Facts to remember
+
+Some things can't be worked out: a symbol, a capital, a date, a word. When a goal needs them from memory, the tutor saves them as facts, each linked to the ideas that use it. A milestone can mix facts with ideas or be facts only.
+
+- Lati asks up to six at a time in the lesson, Practice or Today, and grades them itself. Case, Latin accents and closing punctuation are forgiven unless the set is marked exact.
+- A miss shows the answer and comes back once in the same round, then the next day. Each fact has its own review dates (1, 3, 7, 21 and 60 days), and each direction of a two-way fact has its own too.
+- Only an unaided first answer counts. Being shown a new fact, a retry, or an answer within four hours of seeing it doesn't. An answer given after the tutor has written since the question came up counts as an attempt, never as a success.
+- With multiple choice only, facts are asked with options and counted as recognized, apart from recalled.
+- Forgetting a fact never changes what Lati knows about your understanding of an idea.
+- A facts-only milestone is reached once the latest counted answer to every fact is right. Until then it doesn't hold up later milestones. A facts-only goal has no final task.
+- Think a miss was right? **My answer should count** sets it aside until the tutor has decided.
+
 ### Missing background
 
 Lessons open in a single reading column. Use the sidebar button to switch goals, **Plan** to see milestones, and **Question ↓** to jump to the answer. **Ask** opens a quick question without losing your draft.
@@ -88,6 +100,7 @@ apps/desktop      Electron main process + the local server
       teach-step          and the next teaching step, as pure functions
     runner, transcript  runs each chat's jobs one at a time: queue, turns, limits, stop, commit or discard
     asides              quick questions about a card
+    recall, fact-store  rounds of facts asked and graded without the tutor; their sets, links, answers and reviews
     tutor, connection   the agent behind the tutor: which one, model, sign-in, account or proxy
     study, devices,     Today sessions, Library notes, and Tailscale pairing
       remote
@@ -99,7 +112,7 @@ packages/learning-core  Pure learning rules: known/plan/outline, measure search,
 packages/providers      Provider interface, with two adapters: Claude Code (Agent SDK) and Antigravity (ACP)
 ```
 
-**Code steers, the agent fills in.** The engine holds each goal's stage (shaping its outline, then for each milestone draft, measure and teach, until done; Practice is its own session) and gives the tutor one job at a time. The tutor writes only through Lati's MCP tools: `search_claims`, `get_claim`, `set_outline`, `add_draft_tree`, `ask`, `grade`, `propose_premise`, `change_plan` and `set_study_preferences`. Every call is schema-checked. A job's graph writes stay pending until it finishes, then commit in one transaction. If the job fails or is cancelled, they are discarded.
+**Code steers, the agent fills in.** The engine holds each goal's stage (shaping its outline, then for each milestone draft, measure and teach, until done; Practice is its own session) and gives the tutor one job at a time. The tutor writes only through Lati's MCP tools: `search_claims`, `get_claim`, `set_outline`, `add_draft_tree`, `add_facts`, `ask`, `grade`, `settle_recall`, `propose_premise`, `change_plan` and `set_study_preferences`. Every call is schema-checked. A job's graph writes stay pending until it finishes, then commit in one transaction. If the job fails or is cancelled, they are discarded.
 
 **Claude Code integration.** This follows T3 Code's approach: the Agent SDK drives the user's installed `claude` binary.
 - Lati's prompt replaces the system prompt.
@@ -119,6 +132,6 @@ packages/providers      Provider interface, with two adapters: Claude Code (Agen
 
 **Goals.** Every goal starts with an outline of milestones in order and a final task that needs them together. Shape the outline in chat, untick what you don't want, and start. Milestones are learned one at a time, idea by idea, premises first. You can add, drop or switch milestones in the Plan tab or by asking in chat.
 
-**Practice** needs a knowledge graph, not a goal: due reviews first, then this session's retests, then ideas from the graph not practiced yet. Problems offer a hint ladder ("Hint") and a way out ("Show solution", which counts as a miss).
+**Practice** needs a knowledge graph, not a goal: a round of due facts, then due reviews, then this session's retests, then ideas from the graph not practiced yet. Problems offer a hint ladder ("Hint") and a way out ("Show solution", which counts as a miss).
 
-**Knowledge map.** Each learning path is an island. Inside an island, claims grow outward as a radial skill tree, with foundations by the core and claims built on them on rings further out. The layout (`apps/web/src/lib/islands.ts`) is pure and deterministic, and is tested.
+**Knowledge map.** Each learning path is an island. Inside an island, claims grow outward as a radial skill tree, with foundations by the core and claims built on them on rings further out. The layout (`apps/web/src/lib/islands.ts`) is pure and deterministic, and is tested. Solid lines are reasoning. Dashed lines lead to square nodes: the facts an idea uses. A set of more than four facts is one node that opens to a searchable list.

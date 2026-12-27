@@ -61,7 +61,7 @@ export const remoteBridge: LatiBridge = {
   owner: true,
   async invoke<M extends RpcMethod>(method: M, input: Parameters<LatiBridge["invoke"]>[1]): Promise<RpcResult<M>> {
     try {
-      if (method === "app.copyText" && "text" in input) {
+      if (method === "app.copyText" && "text" in input && input.text !== null) {
         await navigator.clipboard.writeText(input.text);
         return { ok: true, value: { ok: true } } as RpcResult<M>;
       }

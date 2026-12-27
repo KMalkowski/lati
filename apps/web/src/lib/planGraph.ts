@@ -19,6 +19,7 @@ export function milestoneStatus(m: MilestoneView) {
     case "ready": return m.ideas ? "Ready to continue" : "Ready to start";
     case "waiting": return "Waiting";
     case "stuck": return "Needs review";
+    case "covered": return m.facts?.due ? `${m.facts.due} to recall now` : "Facts come back later";
     case "unreached": return "Not reached";
     case "dropped": return "Dropped";
   }
@@ -40,6 +41,8 @@ export type PlanNode = {
   state?: IdeaState;
   milestone?: MilestoneView;
   final?: boolean;
+  /** A set of facts the idea in the middle uses. */
+  facts?: boolean;
 };
 export type PlanGraph = { nodes: PlanNode[]; edges: [string, string][]; center: string };
 
@@ -61,7 +64,15 @@ export function focusGraph(m: MilestoneView, ideas: TreeIdea[], center: string):
       }
     }
   }
-  return { center, edges, nodes: ideas.filter((i) => ids.has(i.id)).map((i) => ideaNode(i, m, states.get(i.id)!)) };
+  const nodes = ideas.filter((i) => ids.has(i.id)).map((i) => ideaNode(i, m, states.get(i.id)!));
+  for (const set of m.factSets) {
+    const used = set.facts.filter((f) => f.claimIds.includes(center));
+    if (used.length === 0) continue;
+    const id = `facts:${set.id}`;
+    nodes.push({ id, branch: m.key, name: set.name, label: `${used.length} ${used.length === 1 ? "fact" : "facts"} used here`, facts: true });
+    edges.push([id, center]);
+  }
+  return { center, edges, nodes };
 }
 
 /** Give borrowed ideas one address, preferring the owning branch. Milestone links exist

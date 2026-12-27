@@ -94,10 +94,12 @@ const routeTree = rootRoute.addChildren([
     getParentRoute: () => rootRoute,
     path: "/graph",
     component: GraphPage,
-    validateSearch: (s: Record<string, unknown>): { goal?: string; topic?: string; claim?: string } => ({
+    validateSearch: (s: Record<string, unknown>): { goal?: string; topic?: string; claim?: string; fact?: string; set?: string } => ({
       ...(typeof s.goal === "string" ? { goal: s.goal } : {}),
       ...(typeof s.topic === "string" ? { topic: s.topic } : {}),
       ...(typeof s.claim === "string" ? { claim: s.claim } : {}),
+      ...(typeof s.fact === "string" ? { fact: s.fact } : {}),
+      ...(typeof s.set === "string" ? { set: s.set } : {}),
     }),
   }),
   createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage }),

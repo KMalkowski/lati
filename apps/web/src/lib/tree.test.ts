@@ -121,6 +121,10 @@ const ms = (key: string, state: MilestoneView["state"], after: string[] = [], wa
   step: null,
   ideas: 0,
   known: 0,
+  factsPlanned: null,
+  factsOnly: false,
+  facts: null,
+  factSets: [],
   reachedAt: null,
   order,
 });

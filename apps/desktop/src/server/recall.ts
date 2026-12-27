@@ -1,5 +1,5 @@
 import type { Fact, MessagePart, RecallItem, RecallResult, RecallRound, ServerEvent } from "@lati/contracts";
-import { accepts, isClose, recallOptions, ROUND_SIZE } from "@lati/learning-core";
+import { accepts, isClose, optionsFor, ROUND_SIZE, wanted } from "@lati/learning-core";
 import { newId, nowIso } from "./db.ts";
 import { itemKey, type FactItem } from "./fact-store.ts";
 import type { Repo } from "./repo.ts";
@@ -7,15 +7,14 @@ import type { JobInput } from "./runner.ts";
 
 type RecallPart = Extract<MessagePart, { type: "recall" }>;
 
-const wanted = (fact: Fact, direction: RecallItem["direction"]) =>
-  direction === "forward" ? { answer: fact.answer, accepted: [fact.answer, ...fact.accept] } : { answer: fact.cue, accepted: [fact.cue, ...fact.cueAccept] };
-
 function shuffled<T>(items: readonly T[]): T[] {
   return items.map((item) => ({ item, at: Math.random() })).toSorted((a, b) => a.at - b.at).map((x) => x.item);
 }
 
 /** What the learner's screen gets: nothing not asked yet, and no answer to a question that's open again. */
-export function roundForView({ resume: _, ...round }: RecallRound): RecallRound {
+export function roundForView(saved: RecallRound): RecallRound {
+  const round = { ...saved };
+  delete round.resume;
   const now = round.closed ? undefined : round.queue[0];
   const items = round.items.flatMap((i): RecallItem[] => {
     if (i.id !== now?.itemId) return i.result ? [i] : [];
@@ -49,7 +48,7 @@ export class Recall {
     return this.repo.visibleMessages(chatId).findLast((m) => m.role === "tutor")?.parts.at(-1)?.type === "recall";
   }
 
-  start(chatId: string, items: readonly FactItem[], title: string, resume?: JobInput): void {
+  start(chatId: string, items: readonly FactItem[], title: string, resume?: JobInput): boolean {
     const picked = items.slice(0, ROUND_SIZE);
     const facts = new Map(this.repo.facts.facts(picked.map((i) => i.factId)).map((f) => [f.id, f]));
     const tried = this.repo.facts.attempts([...facts.keys()]);
@@ -59,11 +58,13 @@ export class Recall {
       const forward = i.direction === "forward";
       return [{ id: newId(), ...i, ask: forward ? f.ask : (f.askBack ?? "What is this the answer for?"), cue: forward ? f.cue : f.answer, isNew: !tried.has(itemKey(i)) }];
     });
-    if (asked.length === 0) return;
+    if (asked.length === 0) return false;
     const round: RecallRound = { id: newId(), title, total: asked.length, items: asked, queue: asked.map((i) => ({ itemId: i.id, retry: false })), closed: null, ...(resume ? { resume } : {}) };
     this.present(chatId, round);
+    if (round.closed) return false;
     this.repo.insertMessage(chatId, "tutor", [{ type: "recall", round }]);
     this.changed(chatId);
+    return true;
   }
 
   answer(chatId: string, at: { roundId: string; itemId: string; retry: boolean }, text: string | null): { result: RecallResult; round: RecallRound; factId: string } {
@@ -100,8 +101,7 @@ export class Recall {
     round.queue.shift();
     // Back once, after something else: asked again straight away it would only show what's still on screen.
     if (!right && !now.retry && round.queue.length > 0) round.queue.push({ itemId: item.id, retry: true });
-    if (round.queue.length === 0) round.closed = "done";
-    else this.present(chatId, round);
+    this.present(chatId, round);
     this.save(chatId, messageId, round);
     return { result, round, factId: fact.id };
   }
@@ -115,12 +115,15 @@ export class Recall {
     return round;
   }
 
-  /** The question on screen, after the thread switched between typing and options. */
-  refresh(chatId: string): void {
+  /** The question on screen, after the thread switched between typing and options. Returns the round if that ended it. */
+  refresh(chatId: string): RecallRound | null {
     const found = this.open(chatId);
-    if (!found) return;
+    if (!found) return null;
+    const now = found.round.items.find((i) => i.id === found.round.queue[0]?.itemId);
+    if (!!now?.choices === (this.repo.studyPreferences(chatId).questionFormat === "choices")) return null;
     this.present(chatId, found.round);
     this.save(chatId, found.messageId, found.round);
+    return found.round.closed ? found.round : null;
   }
 
   /** Deleted facts leave the open rounds they were waiting in. */
@@ -134,8 +137,7 @@ export class Recall {
       round.items = round.items.filter((i) => !gone.has(i.id) || i.result);
       round.queue = round.queue.filter((q) => !gone.has(q.itemId));
       round.total = round.items.length;
-      if (round.queue.length > 0) this.present(chat.id, round);
-      else round.closed = "done";
+      this.present(chat.id, round);
       this.save(chat.id, messageId, round);
       if (round.closed) touched.push(chat.id);
     }
@@ -152,26 +154,37 @@ export class Recall {
     }
   }
 
+  /** Puts the next question up. In a thread set to multiple choice, one with nothing to choose between is left out, never typed. */
   private present(chatId: string, round: RecallRound): void {
-    const item = round.items.find((i) => i.id === round.queue[0]?.itemId);
-    if (!item) return;
-    item.askedAt = nowIso();
-    delete item.choices;
-    if (this.repo.studyPreferences(chatId).questionFormat !== "choices") return;
-    const fact = this.repo.facts.fact(item.factId);
-    if (!fact) return;
-    const forward = item.direction === "forward";
-    const others = shuffled(this.neighbours(fact)).map((f) => (forward ? f.answer : f.cue));
-    const { answer, accepted } = wanted(fact, item.direction);
-    const options = recallOptions(answer, accepted, forward ? [...fact.lookalikes, ...others] : others, fact.exact);
-    if (options) item.choices = options;
+    const choices = this.repo.studyPreferences(chatId).questionFormat === "choices";
+    while (round.queue.length > 0) {
+      const { itemId } = round.queue[0]!;
+      const item = round.items.find((i) => i.id === itemId)!;
+      delete item.choices;
+      const fact = this.repo.facts.fact(item.factId);
+      const options = choices && fact ? this.options(fact, item.direction) : null;
+      if (fact && (options || !choices)) {
+        if (options) item.choices = options;
+        item.askedAt ??= nowIso();
+        return;
+      }
+      round.queue = round.queue.filter((q) => q.itemId !== itemId);
+      if (!item.result) round.items = round.items.filter((i) => i !== item);
+      round.total = round.items.length;
+    }
+    round.closed = "done";
+  }
+
+  private options(fact: Fact, direction: RecallItem["direction"]): string[] | null {
+    const near = shuffled(this.neighbours(fact));
+    return optionsFor(fact, direction, near) ?? optionsFor(fact, direction, [...near, ...this.repo.facts.sameAsk(fact), ...shuffled(this.repo.facts.facts(this.repo.facts.allIds()).filter((f) => f.id !== fact.id))]);
   }
 
   /** The facts it's learned beside: same sets first, then anything that answers the same question. */
   private neighbours(fact: Fact): Fact[] {
     const ids = new Set(this.repo.facts.setsWith(fact.id).flatMap((s) => s.factIds));
     const beside = this.repo.facts.facts([...ids]).filter((f) => f.id !== fact.id && f.ask === fact.ask);
-    return beside.length >= 3 ? beside : this.repo.facts.facts(this.repo.facts.allIds()).filter((f) => f.id !== fact.id && f.ask === fact.ask);
+    return beside.length >= 3 ? beside : this.repo.facts.sameAsk(fact);
   }
 
   private belongsTo(fact: Fact, direction: RecallItem["direction"], text: string): string | null {

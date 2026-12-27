@@ -1,5 +1,5 @@
 import type { ChatView, MilestoneView, Stage, TreeIdea, TreeView } from "@lati/contracts";
-import { Check, ChevronRight, Crosshair, Flag, GitBranch, List as ListIcon, Lock, Network, Play, RotateCcw, Search, X } from "lucide-react";
+import { Check, ChevronRight, Crosshair, Flag, GitBranch, List as ListIcon, Lock, Network, Play, Repeat, RotateCcw, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { cx } from "../lib/format.ts";
 import { rpc } from "../lib/rpc.ts";
@@ -11,9 +11,11 @@ import { focusGraph, focusIdea, fullGraph, ideaLabels, milestoneStatus, topic, t
 import { PlanCanvas, type Camera } from "./PlanCanvas.tsx";
 import { usePhone, useSmallScreen, useTouch } from "../lib/useNarrow.ts";
 import { toast } from "../lib/toast.ts";
+import { FactList, PracticeFacts } from "./Facts.tsx";
+import { progressLabel, restLabel } from "../lib/facts.ts";
 import { startBlocked, type TreeActions } from "./TreeActions.tsx";
 
-type Mode = "Focus" | "List" | "Full map";
+type Mode = "Focus" | "List" | "Full map" | "Facts";
 const modes = [["Focus", GitBranch], ["List", ListIcon], ["Full map", Network]] as const;
 const order: IdeaState[] = ["now", "ready", "locked", "aside", "placed", "known"];
 const number = (i: number) => String(i + 1).padStart(2, "0");
@@ -37,7 +39,10 @@ export function TreePlan(props: {
   const ideas = tree.branches[key];
   const finished = view.goal?.goal.stage === "done";
   const blocked = startBlocked(view);
-  const [mode, setMode] = useState<Mode>("Focus");
+  const [picked, setMode] = useState<Mode>("Focus");
+  const hasFacts = !!m && m.factSets.some((s) => s.facts.length > 0);
+  // A facts-only milestone has no ideas to draw, so its facts are the plan.
+  const mode: Mode = picked === "Full map" ? picked : m?.factsOnly && hasFacts ? "Facts" : picked === "Facts" && !hasFacts ? "Focus" : picked;
   const [readyOnly, setReadyOnly] = useState(false);
   const [details, setDetails] = useState<{ branch: string; id: string } | null>(null);
   const [centers, setCenters] = useState(() => new Map<string, string>(props.initialIdea ? [[key, props.initialIdea]] : []));
@@ -47,7 +52,7 @@ export function TreePlan(props: {
   const opener = useRef<HTMLElement | null>(null);
   const center = ideas && focusIdea(ideas, centers.get(key));
   const graph = useMemo(() => {
-    if (!m || mode === "List") return null;
+    if (!m || mode === "List" || mode === "Facts") return null;
     if (mode === "Full map") return fullGraph(tree, m, center?.id);
     return ideas && center ? focusGraph(m, ideas, center.id) : null;
   }, [m, mode, ideas, center, tree]);
@@ -110,7 +115,9 @@ export function TreePlan(props: {
     setDetails({ branch, id });
   };
   const openNode = (node: PlanNode) => {
-    if (node.final) {
+    if (node.facts) {
+      changeMode("Facts");
+    } else if (node.final) {
       rail.current?.querySelector<HTMLElement>("[data-final]")?.focus();
     } else if (node.milestone && mode === "Full map") {
       props.onSelect(node.branch);
@@ -126,11 +133,14 @@ export function TreePlan(props: {
   const toolbar = <div className="plan-modes" role="group" aria-label="Plan view">
     {modes.map(([name, Icon]) => (
       <button key={name} type="button" aria-pressed={mode === name}
-        disabled={name === "List" && !ideas?.length} title={name === "List" && !ideas?.length ? "Ideas appear when this milestone starts" : undefined}
+        disabled={(name === "List" && !ideas?.length) || (name !== "Full map" && !!m?.factsOnly)} title={name === "List" && !ideas?.length ? "Ideas appear when this milestone starts" : undefined}
         onClick={() => changeMode(name)}>
         <Icon size={16} />{name}
       </button>
     ))}
+    {hasFacts && <button type="button" aria-pressed={mode === "Facts"} onClick={() => changeMode("Facts")}>
+      <Repeat size={16} />Facts
+    </button>}
     <button type="button" aria-pressed={readyOnly} disabled={!ready.length && !readyOnly}
       onClick={() => changeMode("List", !readyOnly)} className="plan-ready">
       Ready now <span className="tabular-nums">{ready.length}</span>
@@ -140,9 +150,10 @@ export function TreePlan(props: {
   const startFinal = cap?.state === "open" && !finished && <button type="button" disabled={!!blocked || actions.busy !== null} onClick={() => void actions.startCapstone()}
     className="tap rounded-lg bg-accent px-3 py-2 font-medium text-accent-ink disabled:opacity-60">Start the final task</button>;
   // A milestone with no ideas yet keeps its action beside what it covers, except on a small screen: there it's always in the bar.
-  const nextAction = !m || finished || !(ideas?.length || small) ? null
+  const nextAction = !m || finished || !(ideas?.length || hasFacts || small) ? null
     : m.state === "stuck" ? <StuckActions milestone={m} actions={actions} blocked={blocked} />
-    : m.state === "ready" ? <StartAction started={!!ideas?.length} tree={tree} milestone={m} actions={actions} blocked={blocked} /> : null;
+    : m.state === "covered" ? (m.facts?.due ? <StartButton label={`Recall ${plural(m.facts.due, "fact")}`} milestone={m} actions={actions} blocked={blocked} current={null} /> : null)
+    : m.state === "ready" ? <StartAction started={!!ideas?.length || hasFacts} tree={tree} milestone={m} actions={actions} blocked={blocked} /> : null;
   // Beside another action on a small screen, the icon is enough.
   const find = <button type="button" className="plan-find" onClick={findCurrent}>
     <Crosshair size={16} /> <span className={cx(small && (nextAction || startFinal) && "sr-only")}>Find current</span>
@@ -169,6 +180,7 @@ export function TreePlan(props: {
                 {item.state === "reached" ? <Check size={14} /> : item.state === "waiting" ? <Lock size={12} /> : null}
                 {waits.length ? "Needs " + waits.map(number).join(" + ") : milestoneStatus(item)}
                 {(item.state === "current" || small) && item.ideas > 0 && ` · ${item.known} of ${item.ideas}`}
+                {item.factsOnly && item.facts && ` · ${item.facts.held} of ${item.facts.total}`}
               </span>
             </span>
           </button>;
@@ -198,6 +210,7 @@ export function TreePlan(props: {
                 <i className="size-2.5 rounded-full" style={{ background: topic(m.order) }} />
                 Milestone {kept.findIndex((x) => x.key === key) + 1} of {kept.length}
                 <span>·</span> {m.ideas ? `${m.known} of ${plural(m.ideas, "idea")} covered` : milestoneStatus(m)}
+                {m.facts && <><span>·</span> {progressLabel(m.facts)}</>}
               </p>
               <h2 title={m.name} className="line-clamp-2 font-reading text-[28px] leading-[1.08] tracking-tight">{m.name}</h2>
             </div>
@@ -208,13 +221,14 @@ export function TreePlan(props: {
               full={mode === "Full map"} selected={idea?.id} onOpen={openNode} toolbar={toolbar} floating={small} />
           ) : <>
             <div className="plan-toolbar">{toolbar}</div>
-            {ideas?.length ? <IdeaList key={key + readyOnly} ideas={ideas} readyOnly={readyOnly} onOpen={(id) => inspect(key, id)} onFocus={(id) => focus(key, id)} />
+            {mode === "Facts" ? <MilestoneFacts milestone={m} /> : ideas?.length ? <IdeaList key={key + readyOnly} ideas={ideas} readyOnly={readyOnly} onOpen={(id) => inspect(key, id)} onFocus={(id) => focus(key, id)} />
               : <MilestoneInfo tree={tree} milestone={m} actions={actions} blocked={blocked} finished={finished} onSelect={select} actionBelow={small} />}
           </>}
           <div className="plan-footer">
             {small && find}
             {small && startFinal ? <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1">{blocked && <span>{blocked}.</span>}{startFinal}</div>
               : nextAction ?? (!small && <span className="min-w-0 truncate">{mode === "Full map" ? (touch ? "Drag to pan. Pinch to zoom." : "Drag to pan. Hover to trace connections.") :
+                mode === "Facts" ? "Select a fact for its history." :
                 mode === "List" && ideas?.length ? "Select an idea for details." :
                 center ? "Select the center for details." : "Ideas are mapped when this milestone starts."}</span>)}
             {backToLesson}
@@ -262,6 +276,27 @@ function IdeaList({ ideas, readyOnly, onOpen, onFocus }: {
             </div>)}
           </section>;
         })}
+      </div>
+    </div>
+  );
+}
+
+function MilestoneFacts({ milestone: m }: { milestone: MilestoneView }) {
+  const rest = m.facts && restLabel(m.facts);
+  return (
+    <div className="min-h-0 flex-1 overflow-auto px-6 py-6 max-md:px-4">
+      <div className="mx-auto max-w-[680px]">
+        {m.facts && <p className="text-[14px] text-ink-2">{progressLabel(m.facts)}{rest && ` · ${rest}`}</p>}
+        {m.factSets.filter((s) => s.facts.length > 0).map((s) => (
+          <section key={s.id} className="mt-5">
+            <div className="mb-1 flex flex-wrap items-center gap-2">
+              <h3 className="min-w-0 flex-1 font-reading text-[22px] leading-tight tracking-tight">{s.name}</h3>
+              <PracticeFacts factIds={s.facts.map((f) => f.id)} title={s.name} label="Practice" secondary />
+            </div>
+            <p className="mb-1 text-[13px] text-ink-2">{plural(s.facts.length, "fact")}{s.both && ", asked both ways"}{s.source && ` · ${s.source}`}</p>
+            <FactList facts={s.facts} inline />
+          </section>
+        ))}
       </div>
     </div>
   );
@@ -321,6 +356,7 @@ function MilestoneInfo({ tree, milestone: m, actions, blocked, finished, onSelec
         {m.preview.length > 0 && <ul className="mt-4 list-disc space-y-2 pl-5 text-[15px] leading-relaxed text-ink-2 marker:text-accent">
           {m.preview.map((p) => <li key={p}>{p}</li>)}
         </ul>}
+        {m.factsPlanned && <p className="mt-4 text-[15px] leading-relaxed text-ink-2">You’ll recall these from memory: {m.factsPlanned}.</p>}
         {m.after.length > 0 && <>
           <h3 className="mt-7 mb-2 text-sm font-medium text-ink-2">Builds on</h3>
           {m.after.map((key) => <button key={key} type="button" className="mb-2 flex w-full items-center gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-left text-[15px] hover:border-accent" onClick={() => onSelect(key)}>
@@ -331,7 +367,7 @@ function MilestoneInfo({ tree, milestone: m, actions, blocked, finished, onSelec
       {finished ? (
         <p className="mt-3 text-[14px] text-ink-2">This goal is wrapped up. Keep going (in ⋯) to start it.</p>
       ) : m.state === "current" ? (
-        <p className="mt-3 text-[14px] text-ink-2">The tutor is drafting its ideas now.</p>
+        <p className="mt-3 text-[14px] text-ink-2">{m.factsOnly ? "The tutor is collecting its facts now." : "The tutor is drafting its ideas now."}</p>
       ) : actionBelow && (m.state === "stuck" || m.state === "ready") ? null : m.state === "stuck" ? (
         <div className="mt-3">
           <StuckActions milestone={m} actions={actions} blocked={blocked} />
@@ -538,6 +574,7 @@ function IdeaSheet(props: {
           </>
         )}
 
+        <FactsUsed milestone={m} ideaId={idea.id} />
         {!idea.milestone && !frozen && (
           <div className="plan-actions mt-3.5 flex flex-wrap gap-1.5">
             {state === "known" && idea.selfReported ? (
@@ -565,6 +602,17 @@ function IdeaSheet(props: {
         )}
       </div>
     </section>
+  );
+}
+
+function FactsUsed({ milestone, ideaId }: { milestone: MilestoneView; ideaId: string }) {
+  const facts = milestone.factSets.flatMap((s) => s.facts).filter((f) => f.claimIds.includes(ideaId));
+  if (facts.length === 0) return null;
+  return (
+    <div className="mt-4">
+      <p className="text-[12px] font-medium tracking-[0.06em] text-ink-2 uppercase">Facts used here</p>
+      <FactList facts={facts} inline />
+    </div>
   );
 }
 

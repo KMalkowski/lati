@@ -1,4 +1,4 @@
-import type { GraphNodeView, GraphTopicView, GraphView } from "@lati/contracts";
+import type { GraphFactView, GraphNodeView, GraphTopicView, GraphView } from "@lati/contracts";
 import {
   ArrowLeftRight,
   Atom,
@@ -22,19 +22,25 @@ import {
 } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { islandBounds, layoutIslands, onTrail, pairKey, pathThrough, trailOf, type Island, type IslandLayout, type PlacedNode, type Point, type Trail } from "../lib/islands.ts";
+import { factEdges, factNodes, factTrail, isFactNode, type FactEdge, type FactNode } from "../lib/factMap.ts";
+import { factMatches } from "../lib/facts.ts";
 import { cx } from "../lib/format.ts";
 
-export type MapFilter = "all" | "due" | "parked" | "unchecked";
+export type MapFilter = "all" | "due" | "parked" | "unchecked" | "facts";
 
 export const FILTERS: { id: MapFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "due", label: "Due" },
   { id: "parked", label: "Still to crack" },
   { id: "unchecked", label: "To learn" },
+  { id: "facts", label: "Facts" },
 ];
 
 export const matchesFilter = (n: GraphNodeView, f: MapFilter) =>
-  f === "all" || (f === "due" ? n.due : f === "parked" ? n.status === "parked" : n.status === "unknown" || n.status === "pending");
+  f === "all" || (f === "facts" ? false : f === "due" ? n.due : f === "parked" ? n.status === "parked" : !n.factsOnly && (n.status === "unknown" || n.status === "pending"));
+
+export const factMatchesFilter = (f: Pick<GraphFactView, "due" | "state">, filter: MapFilter) =>
+  filter === "all" || filter === "facts" || (filter === "due" ? f.due : filter === "unchecked" ? f.state === "new" : false);
 
 export function topicColor(topics: readonly GraphTopicView[], id: string | null): string {
   const i = topics.findIndex((t) => t.id === id);
@@ -79,7 +85,9 @@ const LOOSE_R = 4.6;
 const CAPTION_PX = 58;
 const PILL_NAME_MAX = 180;
 
-const nodeR = (p: PlacedNode) => (p.unlinked ? LOOSE_R : NODE_R);
+const SET_R = 11;
+
+const nodeR = (p: PlacedNode) => (p.id.startsWith("set:") ? SET_R : p.unlinked ? LOOSE_R : NODE_R);
 
 let measureCtx: CanvasRenderingContext2D | null = null;
 const widthCache = new Map<string, number>();
@@ -160,6 +168,9 @@ interface IslandMapProps {
   view: GraphView;
   focus: string | null;
   selected: string | null;
+  /** A fact or set picked on the map (its node), and the one fact within it. */
+  selectedFact: { node: string; factId: string | null } | null;
+  onSelectFact: (node: string) => void;
   query: string;
   filter: MapFilter;
   crossLinks: boolean;
@@ -174,7 +185,7 @@ interface IslandMapProps {
 
 export type MapMenuTarget = { claimId: string } | { topicId: string };
 
-export function IslandMap({ view, focus, selected, query, filter, crossLinks, onFocus, onSelect, onCrossLinks, insetTop = 56, insetRight = 0, goalLinked = false, onMenu }: IslandMapProps) {
+export function IslandMap({ view, focus, selected, selectedFact, onSelectFact, query, filter, crossLinks, onFocus, onSelect, onCrossLinks, insetTop = 56, insetRight = 0, goalLinked = false, onMenu }: IslandMapProps) {
   const menuRef = useRef(onMenu);
   menuRef.current = onMenu;
   const onMenuStable = useCallback((target: MapMenuTarget, x: number, y: number) => menuRef.current?.(target, x, y), []);
@@ -203,9 +214,14 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
   // Only the graph's shape re-arranges the map, not every refresh.
   const aspectBucket = Math.round(aspect * 2) / 2;
   const shape = useMemo(
-    () => `${view.topics.map((t) => t.id).join("\u0000")}|${view.nodes.map((n) => `${n.id}:${n.topicId}:${n.links}`).join(",")}|${view.edges.map((e) => `${e.premiseId}>${e.claimId}`).join(",")}`,
+    () => `${view.topics.map((t) => t.id).join("\u0000")}|${view.nodes.map((n) => `${n.id}:${n.topicId}:${n.links}`).join(",")}|${view.edges.map((e) => `${e.premiseId}>${e.claimId}`).join(",")}|${view.facts.map((f) => `${f.id}:${f.collectionId}:${f.claimIds.join("+")}`).join(",")}`,
     [view],
   );
+  const facts = useMemo(() => factNodes(view), [view]);
+  const factById = useMemo(() => new Map(facts.map((f) => [f.id, f])), [facts]);
+  const usedIn = useMemo(() => factEdges(facts), [facts]);
+  const factsRef = useRef({ facts, usedIn });
+  factsRef.current = { facts, usedIn };
   const viewRef = useRef(view);
   viewRef.current = view;
   const layout: IslandLayout = useMemo(() => {
@@ -215,10 +231,17 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       drawn.set(e.premiseId, (drawn.get(e.premiseId) ?? 0) + 1);
       drawn.set(e.claimId, (drawn.get(e.claimId) ?? 0) + 1);
     }
+    // Facts hang outside the ideas that use them, so no idea changes ring.
+    const topicOf = new Map(v.nodes.map((n) => [n.id, n.topicId ?? "other"]));
+    const { facts: hung, usedIn: used } = factsRef.current;
+    const home = new Map(hung.map((f) => [f.id, f.topicId]));
     return layoutIslands(
       v.topics,
-      v.nodes.map((n) => ({ id: n.id, topicId: n.topicId ?? "other", hiddenLinks: n.links > (drawn.get(n.id) ?? 0) })),
-      v.edges,
+      [
+        ...v.nodes.map((n) => ({ id: n.id, topicId: n.topicId ?? "other", hiddenLinks: n.links > (drawn.get(n.id) ?? 0) })),
+        ...hung.map((f) => ({ id: f.id, topicId: f.topicId, hiddenLinks: true })),
+      ],
+      [...v.edges, ...used.filter((e) => topicOf.get(e.claimId) === home.get(e.factNode)).map((e) => ({ premiseId: e.claimId, claimId: e.factNode }))],
       aspectBucket,
     );
   }, [shape, aspectBucket]);
@@ -275,18 +298,20 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     return { minX: Math.min(...bs.map((b) => b.minX)), minY: Math.min(...bs.map((b) => b.minY)), maxX: Math.max(...bs.map((b) => b.maxX)), maxY: Math.max(...bs.map((b) => b.maxY)) };
   }, [goalLinked, view.nodes, layout]);
   const goalIslands = useMemo(
-    () => (goalLinked && !selected && !query.trim() && filter === "all" && view.nodes.some((n) => n.inGoal) ? new Set(view.nodes.filter((n) => n.inGoal).map((n) => n.topicId ?? "other")) : null),
-    [goalLinked, view.nodes, selected, query, filter],
+    () => (goalLinked && !selected && !selectedFact && !query.trim() && filter === "all" && view.nodes.some((n) => n.inGoal) ? new Set(view.nodes.filter((n) => n.inGoal).map((n) => n.topicId ?? "other")) : null),
+    [goalLinked, view.nodes, selected, selectedFact, query, filter],
   );
   const fitCurrent = useCallback(
     (animate: boolean) => fitTo(focusIsland ? islandBounds(focusIsland) : (goalBounds ?? layout.bounds), animate, focusIsland ? 32 : 48),
     [fitTo, focusIsland, layout.bounds, goalBounds],
   );
 
+  const picked = selected ?? selectedFact?.node ?? null;
   const revealSelected = useCallback(
     (animate: boolean) => {
-      if (!selected || !layout.nodes.has(selected)) return;
-      const ids = [...pathThrough(selected, view.edges)].filter((id) => layout.nodes.has(id));
+      if (!picked || !layout.nodes.has(picked)) return;
+      const links = selected ? view.edges : usedIn.map((e) => ({ premiseId: e.factNode, claimId: e.claimId }));
+      const ids = [...pathThrough(picked, links)].filter((id) => layout.nodes.has(id));
       const c = goal.current;
       const w = size.w - insetRight;
       const top = insetTop + (focus !== null ? CAPTION_PX : 0);
@@ -316,12 +341,12 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       let frame = ids;
       let frameBox = boxOf(ids);
       if (frameBox.k < READ_K * 0.85) {
-        const me = layout.nodes.get(selected)!;
-        const near = view.edges
-          .flatMap((e) => (e.premiseId === selected ? [e.claimId] : e.claimId === selected ? [e.premiseId] : []))
+        const me = layout.nodes.get(picked)!;
+        const near = links
+          .flatMap((e) => (e.premiseId === picked ? [e.claimId] : e.claimId === picked ? [e.premiseId] : []))
           .filter((id) => layout.nodes.has(id))
           .toSorted((a, b) => Math.hypot(layout.nodes.get(a)!.x - me.x, layout.nodes.get(a)!.y - me.y) - Math.hypot(layout.nodes.get(b)!.x - me.x, layout.nodes.get(b)!.y - me.y));
-        frame = [selected, ...near];
+        frame = [picked, ...near];
         frameBox = boxOf(frame);
         while (frameBox.k < READ_K * 0.85 && frame.length > 2) {
           frame = frame.slice(0, -1);
@@ -335,7 +360,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       autoMoved.current = true;
       flyTo({ k, x: w / 2 - ((minX + maxX) / 2) * k, y: top + (size.h - top - 52) / 2 - ((minY + maxY) / 2) * k }, animate);
     },
-    [selected, layout, view.edges, size.w, size.h, insetTop, insetRight, focus],
+    [picked, selected, usedIn, layout, view.edges, size.w, size.h, insetTop, insetRight, focus],
   );
 
   // A data refresh alone never moves the camera, so exploring isn't interrupted.
@@ -365,7 +390,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     revealSelected(animate);
   }, [focus, layout, size.w, size.h, insetTop, insetRight, goalLinked, view.goal?.id]);
 
-  const selectedPlaced = selected !== null && layout.nodes.has(selected);
+  const selectedPlaced = picked !== null && layout.nodes.has(picked);
   const revealedOnce = useRef(false);
   useEffect(() => {
     if (size.w === 0) return;
@@ -374,7 +399,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       if (framed.current !== null) return;
     }
     revealSelected(true);
-  }, [selected, selectedPlaced, size.w > 0]);
+  }, [picked, selectedPlaced, size.w > 0]);
 
   useEffect(() => setUnlinkedOpen(null), [focus]);
   useEffect(() => {
@@ -501,18 +526,30 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
   };
 
   const trail = useMemo(() => (selected && nodeById.has(selected) ? trailOf(selected, view.edges) : null), [selected, view.edges, nodeById]);
-  const path = trail?.all ?? null;
+  const path = useMemo(() => {
+    if (trail && selected) return new Set([...trail.all, ...usedIn.filter((e) => e.claimId === selected).map((e) => e.factNode)]);
+    const node = selectedFact && factById.get(selectedFact.node);
+    return node ? factTrail(node, selectedFact.factId) : null;
+  }, [trail, selected, selectedFact?.node, selectedFact?.factId, usedIn, factById]);
   const q = query.trim().toLowerCase();
   const matches = useMemo(() => {
-    if (!q && filter === "all") return goalLinked && view.nodes.some((n) => n.inGoal) ? new Set(view.nodes.filter((n) => n.inGoal).map((n) => n.id)) : null;
+    if (!q && filter === "all") {
+      const goalIdeas = new Set(goalLinked ? view.nodes.filter((n) => n.inGoal).map((n) => n.id) : []);
+      return goalIdeas.size > 0 ? new Set([...goalIdeas, ...facts.filter((f) => f.claimIds.some((id) => goalIdeas.has(id))).map((f) => f.id)]) : null;
+    }
     const s = new Set<string>();
     for (const n of view.nodes) {
       if (!matchesFilter(n, filter)) continue;
       if (q && !n.name.toLowerCase().includes(q) && !n.statement.toLowerCase().includes(q)) continue;
       s.add(n.id);
     }
+    for (const n of facts) {
+      if (!n.facts.some((f) => factMatchesFilter(f, filter) && (!q || factMatches(f, q) || n.name.toLowerCase().includes(q)))) continue;
+      s.add(n.id);
+      if (filter === "facts" && !q) for (const id of n.claimIds) s.add(id);
+    }
     return s;
-  }, [view.nodes, q, filter, goalLinked]);
+  }, [view.nodes, facts, q, filter, goalLinked]);
   const lit = useCallback((id: string) => (path || matches ? Boolean(path?.has(id) || matches?.has(id)) : true), [path, matches]);
   const degree = useMemo(() => {
     const d = new Map<string, number>();
@@ -532,7 +569,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
 
   const unlinkedCount = useMemo(() => {
     const m = new Map<string, number>();
-    for (const p of layout.nodes.values()) if (p.unlinked) m.set(p.topicId, (m.get(p.topicId) ?? 0) + 1);
+    for (const p of layout.nodes.values()) if (p.unlinked && !isFactNode(p.id)) m.set(p.topicId, (m.get(p.topicId) ?? 0) + 1);
     return m;
   }, [layout]);
 
@@ -540,7 +577,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
     (id: string): Rect => {
       const i = layout.islands.get(id)!;
       const t = topicById.get(id);
-      const stats = t ? `${t.known}/${t.claims} known   ${t.due} due   ${t.parked} still to crack   ${unlinkedCount.get(id) ?? 0} unlinked` : "";
+      const stats = t ? `${t.known}/${t.claims} known   ${t.due} due   ${t.parked} still to crack   ${unlinkedCount.get(id) ?? 0} unlinked   ${t.facts} facts recalled` : "";
       const half = Math.max(textWidth(t?.name ?? "") * 1.18 + 44, textWidth(stats)) / 2 + 10;
       let ix = i.x * cam.k + cam.x;
       let top = (i.y - i.r) * cam.k + cam.y;
@@ -669,8 +706,8 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const sy = p.y * k + oy;
       if (sx < -40 || sy < -40 || sx > w0 + 40 || sy > size.h + 40) continue;
       let prio: number;
-      if (p.id === selected) prio = 1e6;
-      else if (trail?.direct.has(p.id)) prio = 2e5 + d;
+      if (p.id === picked) prio = 1e6;
+      else if (trail?.direct.has(p.id) || (isFactNode(p.id) !== isFactNode(picked ?? "") && path?.has(p.id))) prio = 2e5 + d;
       else if (path?.has(p.id)) prio = 1e5 + d;
       else if (focus && p.topicId !== focus) continue;
       else if (matches?.has(p.id)) prio = 1e4 + d;
@@ -691,7 +728,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       brightDots.push({ id: p.id, rect: { x0: sx - r, y0: sy - r, x1: sx + r, y1: sy + r } });
     }
     for (const { p, prio } of candidates) {
-      const name = nodeById.get(p.id)?.name ?? "";
+      const name = nodeById.get(p.id)?.name ?? factLabel(factById.get(p.id));
       const lines = wrap(name);
       const w = Math.max(...lines.map(textWidth));
       const h = lines.length * LABEL_LINE;
@@ -744,14 +781,14 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
       const { anchor, x, top } = spot;
       taken.push(rectOf(spot));
       placed.push(rectOf(spot));
-      out.push({ id: p.id, lines, x, y: top + LABEL_LINE - 3.5, anchor, tone: p.id === selected ? "selected" : path?.has(p.id) || matches?.has(p.id) ? "strong" : "normal" });
+      out.push({ id: p.id, lines, x, y: top + LABEL_LINE - 3.5, anchor, tone: p.id === picked ? "selected" : path?.has(p.id) || matches?.has(p.id) ? "strong" : "normal" });
     }
     return out;
-  }, [cam, size.w, size.h, layout, ranked, nodeById, focus, selected, path, trail, matches, insetTop, insetRight, pills, pillHalf, captionRect, lit]);
+  }, [cam, size.w, size.h, layout, ranked, nodeById, factById, focus, picked, path, trail, matches, insetTop, insetRight, pills, pillHalf, captionRect, lit]);
 
   // The memoised node layer doesn't re-render with these, so its callbacks read them through a ref.
-  const latest = useRef({ size, insetTop, insetRight, selected, layout, onSelect });
-  latest.current = { size, insetTop, insetRight, selected, layout, onSelect };
+  const latest = useRef({ size, insetTop, insetRight, picked, layout, onSelect, onSelectFact });
+  latest.current = { size, insetTop, insetRight, picked, layout, onSelect, onSelectFact };
   const onKeyFocusStable = useCallback((id: string) => {
     const { size: sz, insetTop: top, insetRight: right, layout: l } = latest.current;
     const p = l.nodes.get(id);
@@ -765,15 +802,18 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
   }, []);
   const onPickStable = useCallback((id: string) => {
     if (wasDrag()) return;
-    const { selected: sel, onSelect: pick } = latest.current;
-    pick(id === sel ? null : id);
+    const { picked: now, onSelect: pick, onSelectFact: pickFact } = latest.current;
+    if (id === now) pick(null);
+    else if (isFactNode(id)) pickFact(id);
+    else pick(id);
   }, []);
 
   const hovered = hover ? nodeById.get(hover.id) : undefined;
+  const hoveredFact = hover ? factById.get(hover.id) : undefined;
   const onBackground = () => {
     if (wasDrag()) return;
     setUnlinkedOpen(null);
-    if (selected) onSelect(null);
+    if (picked) onSelect(null);
   };
 
   return (
@@ -822,13 +862,25 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
           ))}
           <TreeEdges layout={layout} edges={view.edges} color={color} lit={lit} dimAll={path !== null || matches !== null} trail={trail} focus={focus} />
           <CrossEdges layout={layout} edges={view.edges} show={crossLinks} trail={trail} color={color} focus={focus} lit={lit} dimAll={path !== null || matches !== null} />
+          <FactLinks layout={layout} edges={usedIn} path={path} chosen={picked} focus={focus} lit={lit} dimAll={path !== null || matches !== null} />
+          <FactNodes
+            layout={layout}
+            facts={facts}
+            chosen={picked}
+            path={path}
+            lit={lit}
+            focus={focus}
+            onHover={(id, x, y) => setHover(id ? { id, x, y } : null)}
+            onKeyFocus={onKeyFocusStable}
+            onPick={onPickStable}
+          />
           <Nodes
             layout={layout}
             nodes={nodeById}
             color={color}
             topics={view.topics}
             selected={selected}
-            litKey={`${selected}|${q}|${filter}|${goalLinked}`}
+            litKey={`${picked}|${selectedFact?.factId}|${q}|${filter}|${goalLinked}`}
             lit={lit}
             focus={focus}
             path={path}
@@ -887,7 +939,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
         const rect = captionRect(i.topicId);
         const sx = (rect.x0 + rect.x1) / 2;
         const sy = rect.y1 - 2;
-        const unlinked = [...layout.nodes.values()].filter((p) => p.topicId === i.topicId && p.unlinked);
+        const unlinked = [...layout.nodes.values()].filter((p) => p.topicId === i.topicId && p.unlinked && !isFactNode(p.id));
         return (
           <div
             key={i.topicId}
@@ -911,13 +963,20 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
               {t.subtopics.length > 0 && <span className="shrink-0 text-[11.5px] font-normal text-ink-3">+{t.subtopics.length}</span>}
             </button>
             <div className="mx-auto mt-0.5 flex w-fit items-center justify-center gap-2.5 rounded-md bg-canvas/80 px-1.5 text-[11.5px] whitespace-nowrap text-ink-3 backdrop-blur-[2px]">
-              <span>
-                <b className="font-semibold text-ink-2 tabular-nums">{t.known}</b>/{t.claims} known
-              </span>
-              {t.due > 0 && (
+              {t.claims > 0 && (
+                <span>
+                  <b className="font-semibold text-ink-2 tabular-nums">{t.known}</b>/{t.claims} known
+                </span>
+              )}
+              {t.facts > 0 && (
+                <span>
+                  <b className="font-semibold text-ink-2 tabular-nums">{t.factsHeld}</b>/{t.facts} facts
+                </span>
+              )}
+              {t.due + t.factsDue > 0 && (
                 <span className="inline-flex items-center gap-1">
                   <span className="size-1.5 rounded-full" style={{ background: "var(--color-map-due)" }} />
-                  {t.due} due
+                  {t.due + t.factsDue} due
                 </span>
               )}
               {t.parked > 0 && (
@@ -1004,6 +1063,16 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
         </div>
       )}
 
+      {hoveredFact && hover && !drag.current?.moved && (
+        <div
+          className="pointer-events-none absolute z-30 max-w-[280px] rounded-lg border border-line-strong bg-raised px-2.5 py-1.5 shadow-[0_8px_24px_rgb(0_0_0/0.3)]"
+          style={{ left: Math.max(8, Math.min(hover.x + 14, size.w - insetRight - 290)), top: hover.y + 70 > size.h ? hover.y - 56 : hover.y + 14 }}
+        >
+          <p className="text-[12.5px] leading-snug font-medium text-ink">{hoveredFact.name}</p>
+          <p className="mt-0.5 text-[11.5px] text-ink-2">{factStatus(hoveredFact)}</p>
+        </div>
+      )}
+
       <div className="absolute bottom-3 flex flex-col overflow-hidden rounded-lg border border-line bg-surface/90 backdrop-blur" style={{ right: insetRight + 12 }} onPointerDown={(e) => e.stopPropagation()}>
         <MapButton title="Zoom in" onClick={() => zoomAt(1.3, (size.w - insetRight) / 2, size.h / 2)}>
           <Plus size={14} />
@@ -1023,7 +1092,7 @@ export function IslandMap({ view, focus, selected, query, filter, crossLinks, on
         </MapButton>
       </div>
 
-      {size.w - insetRight >= 620 && <Legend />}
+      {size.w - insetRight >= 620 && <Legend facts={facts.length > 0} />}
     </div>
   );
 }
@@ -1068,7 +1137,88 @@ function MapButton({ title, onClick, children }: { title: string; onClick: () =>
   );
 }
 
-function Legend() {
+const factLabel = (n: FactNode | undefined) => (!n ? "" : n.facts.length > 1 ? `${n.name} (${n.facts.length})` : n.name);
+
+function factStatus(n: FactNode): string {
+  const [only] = n.facts;
+  const state = n.facts.length > 1 ? `${n.held} of ${n.facts.length} facts held` : only!.state === "held" ? "Held" : only!.state === "new" ? "Not tried yet" : "Not held yet";
+  return `${state}${n.due ? " · due" : ""}${n.claimIds.length > 0 ? ` · used in ${n.claimIds.length} ${n.claimIds.length === 1 ? "idea" : "ideas"}` : ""}`;
+}
+
+/** Dashed, with no arrow: an idea uses the fact, and never waits for it. */
+const FactLinks = memo(function FactLinks({ layout, edges, path, chosen, focus, lit, dimAll }: { layout: IslandLayout; edges: FactEdge[]; path: Set<string> | null; chosen: string | null; focus: string | null; lit: (id: string) => boolean; dimAll: boolean }) {
+  return (
+    <g className="pointer-events-none" style={{ fill: "none" }}>
+      {edges.map((e) => {
+        const idea = layout.nodes.get(e.claimId);
+        const fact = layout.nodes.get(e.factNode);
+        if (!idea || !fact) return null;
+        const strong = !!path?.has(e.claimId) && path.has(e.factNode) && (chosen === e.claimId || chosen === e.factNode);
+        const away = idea.topicId !== fact.topicId;
+        if (away && !strong) return null;
+        const faded = focus !== null && idea.topicId !== focus;
+        return (
+          <path
+            key={`${e.factNode}-${e.claimId}`}
+            d={away ? crossEdgePath(idea, fact, { x: (idea.x + fact.x) / 2, y: (idea.y + fact.y) / 2 }) : treeEdgePath(layout.islands.get(idea.topicId)!, idea, fact)}
+            vectorEffect="non-scaling-stroke"
+            style={{ stroke: "var(--color-fact)", strokeDasharray: "4 4", strokeWidth: strong ? 1.8 : 1.2, strokeOpacity: strong ? 1 : faded ? 0.12 : path ? 0.12 : dimAll ? (lit(e.claimId) && lit(e.factNode) ? 0.7 : 0.08) : 0.7 }}
+          />
+        );
+      })}
+    </g>
+  );
+});
+
+function FactNodes({ layout, facts, chosen, path, lit, focus, onHover, onKeyFocus, onPick }: { layout: IslandLayout; facts: FactNode[]; chosen: string | null; path: Set<string> | null; lit: (id: string) => boolean; focus: string | null; onHover: (id: string | null, x: number, y: number) => void; onKeyFocus: (id: string) => void; onPick: (id: string) => void }) {
+  return (
+    <g>
+      {facts.map((n) => {
+        const p = layout.nodes.get(n.id);
+        if (!p) return null;
+        const r = n.facts.length > 1 ? 8.5 : 5;
+        const away = focus !== null && p.topicId !== focus && !path?.has(n.id);
+        const share = n.held / n.facts.length;
+        return (
+          <g
+            key={n.id}
+            className="cursor-pointer outline-none focus-visible:[&>rect:first-child]:stroke-[var(--color-accent)] focus-visible:[&>rect:first-child]:[stroke-width:2px]"
+            style={{ opacity: away ? 0.22 : lit(n.id) ? 1 : 0.16, transition: "opacity 200ms" }}
+            role="button"
+            tabIndex={focus === p.topicId || path?.has(n.id) ? 0 : -1}
+            aria-label={`${factLabel(n)}: ${factStatus(n)}`}
+            aria-pressed={n.id === chosen}
+            onFocus={(e) => e.currentTarget.matches(":focus-visible") && onKeyFocus(n.id)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              e.preventDefault();
+              onPick(n.id);
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              onPick(n.id);
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+            onPointerEnter={(e) => {
+              const rect = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
+              onHover(n.id, e.clientX - rect.left, e.clientY - rect.top);
+            }}
+            onPointerLeave={() => onHover(null, 0, 0)}
+          >
+            <rect x={p.x - r - 7} y={p.y - r - 7} width={(r + 7) * 2} height={(r + 7) * 2} style={{ fill: "transparent" }} />
+            {n.id === chosen && <rect x={p.x - r - 4} y={p.y - r - 4} width={(r + 4) * 2} height={(r + 4) * 2} rx={4} vectorEffect="non-scaling-stroke" style={{ fill: "none", stroke: "var(--color-ink)", strokeWidth: 1.6 }} />}
+            {n.facts.length > 1 && <rect x={p.x - r + 3} y={p.y - r - 3} width={r * 2} height={r * 2} rx={2.5} vectorEffect="non-scaling-stroke" style={{ fill: "var(--color-canvas)", stroke: "var(--color-fact)", strokeWidth: 1.2 }} />}
+            <rect x={p.x - r} y={p.y - r} width={r * 2} height={r * 2} rx={2.5} vectorEffect="non-scaling-stroke" style={{ fill: "var(--color-canvas)", stroke: "var(--color-fact)", strokeWidth: 1.4 }} />
+            {share > 0 && <rect x={p.x - r} y={p.y + r - r * 2 * share} width={r * 2} height={r * 2 * share} rx={share === 1 ? 2.5 : 1} style={{ fill: "var(--color-fact)", opacity: 0.85 }} />}
+            {n.due && <circle cx={p.x + r} cy={p.y - r} r={2.7} vectorEffect="non-scaling-stroke" style={{ fill: "var(--color-map-due)", stroke: "var(--color-canvas)", strokeWidth: 1 }} />}
+          </g>
+        );
+      })}
+    </g>
+  );
+}
+
+function Legend({ facts }: { facts: boolean }) {
   const c = "var(--color-ink-2)";
   return (
     <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap items-center gap-x-3.5 gap-y-1 rounded-lg border border-line bg-surface/85 px-3 py-1.5 text-[11.5px] text-ink-3 backdrop-blur">
@@ -1103,6 +1253,15 @@ function Legend() {
         </svg>
         Builds outward
       </span>
+      {facts && (
+        <span className="inline-flex items-center gap-1.5">
+          <svg width="30" height="12" aria-hidden>
+            <line x1="1" y1="6" x2="19" y2="6" style={{ stroke: "var(--color-fact)", strokeWidth: 1.4, strokeDasharray: "4 3" }} />
+            <rect x="20" y="2" width="8" height="8" rx="2" style={{ fill: "none", stroke: "var(--color-fact)", strokeWidth: 1.4 }} />
+          </svg>
+          Fact it uses
+        </span>
+      )}
     </div>
   );
 }
@@ -1128,7 +1287,7 @@ const IslandShape = memo(function IslandShape({
     onMenu({ topicId: i.topicId }, e.clientX, e.clientY);
   };
   const dueKnown = topic.dueKnown;
-  const known = topic.claims ? (topic.known - dueKnown) / topic.claims : 0;
+  const known = topic.claims ? (topic.known - dueKnown) / topic.claims : topic.facts ? topic.factsHeld / topic.facts : 0;
   const due = topic.claims ? dueKnown / topic.claims : 0;
   const Icon = iconFor(topic.name);
   return (
@@ -1163,7 +1322,7 @@ const Bridges = memo(function Bridges({ layout, focus }: { layout: IslandLayout;
           key={b.key}
           d={`M${b.pa.x},${b.pa.y} L${b.pb.x},${b.pb.y}`}
           vectorEffect="non-scaling-stroke"
-          style={{ fill: "none", stroke: "var(--color-ink-3)", strokeWidth: 1.3, strokeDasharray: "3 4", opacity: focus === null || focus === b.a || focus === b.b ? 0.8 : 0.25 }}
+          style={{ fill: "none", stroke: "var(--color-ink-3)", strokeWidth: 1.3, opacity: focus === null || focus === b.a || focus === b.b ? 0.5 : 0.2 }}
         />
       ))}
     </g>
@@ -1262,7 +1421,8 @@ const CrossEdges = memo(function CrossEdges({
               stroke: onPath ? "var(--color-ink)" : color(a.topicId),
               strokeOpacity: onPath ? 0.8 : dimAll && !(lit(e.premiseId) && lit(e.claimId)) ? 0.07 : focus !== null && a.topicId !== focus && b.topicId !== focus ? 0.1 : 0.5,
               strokeWidth: onPath ? 1.4 : 1.1,
-              strokeDasharray: onPath ? undefined : "4 4",
+              // Dashes mean a fact, so a link between ideas is solid everywhere.
+              strokeDasharray: e.pending ? "4 4" : undefined,
             }}
           />
         );

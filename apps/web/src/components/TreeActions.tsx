@@ -14,9 +14,10 @@ interface Ask {
   run: () => Promise<unknown>;
 }
 
-export function startBlocked(view: Pick<ChatView, "job" | "openCardId">): string | null {
+export function startBlocked(view: Pick<ChatView, "job" | "openCardId" | "openRoundId">): string | null {
   if (view.job) return "Wait for the tutor to finish";
   if (view.openCardId) return "Answer or skip the open card first";
+  if (view.openRoundId) return "Finish the quick recall first, or pick Not now";
   return null;
 }
 

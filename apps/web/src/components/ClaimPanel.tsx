@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { ArrowDown, ArrowUp, BookOpen, Dumbbell, X } from "lucide-react";
 import { cx, dueLabel, relativeTime, STATUS_LABEL } from "../lib/format.ts";
 import { useAction } from "../lib/action.ts";
+import { FactList } from "./Facts.tsx";
 import { rpc, useRpc } from "../lib/rpc.ts";
 
 const EVIDENCE_LABEL: Record<EvidenceType, string> = {
@@ -21,7 +22,7 @@ const refresh = (e: ServerEvent) => e.type === "graph.changed";
 const sameText = (a: string, b: string) => a.trim().replace(/[.!]$/, "").toLowerCase() === b.trim().replace(/[.!]$/, "").toLowerCase();
 
 /** `overlay`: a floating card over the map instead of a docked column. */
-export function ClaimPanel({ claimId, onClose, onSelect, overlay = false }: { claimId: string; onClose: () => void; onSelect: (id: string) => void; overlay?: boolean }) {
+export function ClaimPanel({ claimId, onClose, onSelect, onFact, overlay = false }: { claimId: string; onClose: () => void; onSelect: (id: string) => void; onFact?: (id: string) => void; overlay?: boolean }) {
   const { data, error } = useRpc("graph.claim", { claimId }, refresh);
   return (
     <aside
@@ -46,7 +47,7 @@ export function ClaimPanel({ claimId, onClose, onSelect, overlay = false }: { cl
                 data.status === "known" ? "bg-known-soft text-known" : data.status === "parked" ? "bg-parked-soft text-parked" : "bg-raised text-ink-2",
               )}
             >
-              {STATUS_LABEL[data.status]}
+              {data.factsOnly ? (data.status === "known" ? "All recalled" : "A set of facts") : STATUS_LABEL[data.status]}
             </span>
             <h2 className="mt-2 text-[17px] font-semibold tracking-tight text-ink">{data.claim.name}</h2>
             {!sameText(data.claim.statement, data.claim.name) && <p className="selectable mt-1.5 text-[13.5px] leading-relaxed text-ink">{data.claim.statement}</p>}
@@ -57,10 +58,18 @@ export function ClaimPanel({ claimId, onClose, onSelect, overlay = false }: { cl
             {/* Learned somewhere (known, scheduled, or brought in from LearnHarness): practice it now, on its own. */}
             {data.practicable && <PracticeIdea claimId={data.claim.id} name={data.claim.name} />}
 
+            {data.facts.length > 0 && (
+              <section className="mt-6">
+                <h4 className="mb-1 text-[11px] font-medium tracking-wide text-ink-2 uppercase">Facts used here</h4>
+                <FactList key={data.claim.id} facts={data.facts} onOpen={onFact} inline={!onFact} />
+              </section>
+            )}
+            {!data.factsOnly && <>
             <Links title="Rests on" icon={<ArrowDown size={12} />} claims={data.premises} onSelect={onSelect} empty="Nothing below it: a foundation." />
             <Links title="Supports" icon={<ArrowUp size={12} />} claims={data.dependents} onSelect={onSelect} empty="Nothing rests on it yet." />
+            </>}
 
-            <section className="mt-6">
+            <section className="mt-6" hidden={data.factsOnly}>
               <h4 className="mb-2 text-[11px] font-medium tracking-wide text-ink-3 uppercase">Evidence</h4>
               {data.evidence.length === 0 ? (
                 <p className="text-[12.5px] text-ink-3">No evidence yet.</p>

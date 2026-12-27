@@ -21,7 +21,9 @@ function useSummary(chatId: string) {
 }
 
 const primary = "inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-[13px] font-medium text-accent-ink hover:opacity-90 disabled:opacity-60";
-export function Today({ goals, due }: { goals: ChatSummary[]; due: number }) {
+export function Today({ goals, due, factsDue }: { goals: ChatSummary[]; due: number; factsDue: number }) {
+  const total = due + factsDue;
+  const reviewed = [due > 0 ? plural(Math.min(due, 3), "idea") : "", factsDue > 0 ? plural(Math.min(factsDue, 6), "fact") : ""].filter(Boolean).join(" and ");
   const [picked, setPicked] = useState<string | null>(() => localStorage.getItem("lati.today.goal"));
   const focus = goals.find((g) => g.id === picked) ?? goals[0]!;
   const navigate = useNavigate();
@@ -52,10 +54,10 @@ export function Today({ goals, due }: { goals: ChatSummary[]; due: number }) {
         </div>
       </section>
       <div className="mt-5 divide-y divide-line px-2 max-md:px-1">
-        <button disabled={review.busy} className="group flex w-full items-center gap-3 py-4 text-left hover:text-accent" onClick={() => void (due ? review.run() : navigate({ to: "/graph" }))}>
-          {due ? <Dumbbell size={17} /> : <Network size={17} />}
-          <span className="min-w-0 flex-1 font-medium">{due ? "Review " + plural(Math.min(due, 3), "idea") : "Explore your graph"}</span>
-          <span className="text-[13px] text-ink-2">{due > 3 ? due + " due" : due ? "Due today" : "No reviews due"}</span>
+        <button disabled={review.busy} className="group flex w-full items-center gap-3 py-4 text-left hover:text-accent" onClick={() => void (total ? review.run() : navigate({ to: "/graph" }))}>
+          {total ? <Dumbbell size={17} /> : <Network size={17} />}
+          <span className="min-w-0 flex-1 font-medium">{total ? "Review " + reviewed : "Explore your graph"}</span>
+          <span className="text-[13px] text-ink-2">{due > 3 || factsDue > 6 ? total + " due" : total ? "Due today" : "No reviews due"}</span>
           <ArrowRight size={15} className="text-ink-2 group-hover:text-accent" />
         </button>
         <Link to="/library" hash="visuals" className="group flex items-center gap-3 py-4 hover:text-accent">
@@ -281,6 +283,7 @@ export function SessionBar({ chatId, busy, card }: { chatId: string; busy: boole
             <p className="mb-1 font-medium text-ink">What you got right</p>
             <ul>{data.wins.map((win, i) => <li key={i} className="flex items-start gap-2 py-1"><Check size={15} className="mt-0.5 shrink-0 text-known" />{win}</li>)}</ul>
           </div>}
+          {data.facts.answered > 0 && <p><strong>Facts</strong> · {data.facts.recalled} of {data.facts.answered} right</p>}
           {!!data.revisit.length && <p><strong>Worth revisiting</strong> · {data.revisit.join(", ")}</p>}
           <p><strong>Next time</strong> · {data.next}</p>
           <p>{busy ? "The tutor is still working. Finish once the reply is ready." : "Your place is saved. You can continue at any time."}</p>

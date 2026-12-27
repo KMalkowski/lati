@@ -247,6 +247,7 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
                     <span className={cx("block text-[12.5px] leading-snug", checked ? "text-ink-2" : "text-ink-3 line-through decoration-line-strong")}>
                       You'll {lowerFirst(m.canDo)}
                     </span>
+                    {m.facts && <span className="mt-0.5 block text-[12.5px] text-ink-2">To recall: {m.facts.name}</span>}
                     {m.preview.length > 0 && <span className="mt-0.5 block text-[12px] text-ink-3">{m.preview.join(" · ")}</span>}
                   </span>
                   <span className="mt-[3px] max-w-[200px] text-right text-[11px] leading-snug text-ink-3">{checked && after.length > 0 && `after ${after.join(", ")}`}</span>

@@ -48,6 +48,7 @@
   --color-danger-solid: #ae3029;
   --color-danger-ink: #ffffff;
   --color-edge: #868e84;
+  --color-fact: #8b581c;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -76,6 +77,7 @@
     --color-danger-solid: #b8392f;
     --color-danger-ink: #ffffff;
     --color-edge: #8d9389;
+    --color-fact: #e0b66f;
   }
 }
 
@@ -561,6 +563,7 @@ textarea:focus-visible, input:focus-visible, select:focus-visible {
 .plan-compact .plan-center { width: min(290px, calc(100cqw - 32px)); padding: 18px; }
 .plan-now { background: var(--color-accent-soft); border-color: var(--color-accent); }
 .plan-now > span { color: var(--color-accent); }
+.plan-facts { border-style: dashed; border-color: var(--color-fact); border-radius: 8px; }
 .plan-anchor { outline: 2px solid var(--color-accent); outline-offset: 4px; }
 .plan-footer { height: 66px; border-top: 1px solid var(--color-line); font-size: 13px; color: var(--color-ink-2); }
 @container (max-width: 1030px) {

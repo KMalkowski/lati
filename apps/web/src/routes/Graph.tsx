@@ -1,16 +1,20 @@
-import type { Claim, ServerEvent } from "@lati/contracts";
+import type { Claim, GraphNodeView, ServerEvent } from "@lati/contracts";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import { ArrowLeftRight, ChevronRight, Dumbbell, Network, Search, Target, X } from "lucide-react";
+import { ArrowLeftRight, ChevronLeft, ChevronRight, Dumbbell, Network, Search, Target, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ClaimPanel } from "../components/ClaimPanel.tsx";
-import { FILTERS, IslandMap, matchesFilter, topicColor, type MapFilter } from "../components/IslandMap.tsx";
+import { FactDetails, FactList, FactScoreBadge, PracticeFacts } from "../components/Facts.tsx";
+import { factMatchesFilter, FILTERS, IslandMap, matchesFilter, topicColor, type MapFilter } from "../components/IslandMap.tsx";
 import { useMapMenu } from "../components/MapMenu.tsx";
 import { NavButton, useMobileNav } from "../components/MobileNav.tsx";
+import { factNodes, nodeOfFact } from "../lib/factMap.ts";
+import { factMatches } from "../lib/facts.ts";
 import { cx } from "../lib/format.ts";
 import { usePractice } from "../lib/practice.ts";
 import { errorText, remote, rpc, useRpc } from "../lib/rpc.ts";
+import { plural } from "../lib/tree.ts";
 
-type GraphSearch = { goal?: string; topic?: string; claim?: string };
+type GraphSearch = { goal?: string; topic?: string; claim?: string; fact?: string; set?: string };
 
 const PANEL_W = 320;
 
@@ -71,7 +75,8 @@ export function GraphPage() {
     return () => ro.disconnect();
   }, [search.topic, goalId, data?.focusTopicId, data?.topics.length, data !== undefined]);
 
-  const drawnTopics = useMemo(() => new Set((data?.nodes ?? []).map((n) => n.topicId)), [data]);
+  const drawnTopics = useMemo(() => new Set([...(data?.nodes ?? []), ...(data?.collections ?? [])].map((n) => n.topicId)), [data]);
+  const factGroups = useMemo(() => (data ? factNodes(data) : []), [data]);
   const focus = search.topic && (!data || drawnTopics.has(search.topic)) ? search.topic : null;
   const openedGoal = useRef<string | null>(null);
   useEffect(() => {
@@ -94,12 +99,27 @@ export function GraphPage() {
         if (patch.topic === undefined && "topic" in patch) delete next.topic;
         if (patch.claim === undefined && "claim" in patch) delete next.claim;
         if (patch.goal === undefined && "goal" in patch) delete next.goal;
+        if (patch.fact === undefined) delete next.fact;
+        if (patch.set === undefined) delete next.set;
+        if (patch.fact || patch.set) delete next.claim;
         return next;
       },
     });
   const topicOfClaim = (id: string | null) => (id ? (data?.nodes.find((n) => n.id === id)?.topicId ?? null) : null);
   const setFocus = (topicId: string | null) =>
     go(topicId !== null && selected && topicOfClaim(selected) !== topicId ? { topic: topicId, claim: undefined } : { topic: topicId ?? undefined });
+  const fact = search.fact ? data?.facts.find((f) => f.id === search.fact) : undefined;
+  const factNode = fact ? nodeOfFact(factGroups, fact.id) : search.set ? (factGroups.find((n) => n.id === `set:${search.set}`) ?? null) : null;
+  const openFact = (factId: string) => {
+    const t = nodeOfFact(factGroups, factId)?.topicId;
+    go({ fact: factId, ...(focus && t && t !== focus ? { topic: t } : {}) });
+  };
+  const openFactNode = (nodeId: string) => {
+    const t = factGroups.find((n) => n.id === nodeId)?.topicId;
+    const topic = focus && t && t !== focus ? { topic: t } : {};
+    if (nodeId.startsWith("fact:")) go({ fact: nodeId.slice(5), ...topic });
+    else go({ set: nodeId.slice(4), ...topic });
+  };
   const setSelected = (claimId: string | null) => {
     const t = topicOfClaim(claimId);
     go(claimId && focus && t && t !== focus ? { claim: claimId, topic: t } : { claim: claimId ?? undefined });
@@ -125,9 +145,12 @@ export function GraphPage() {
     if (!q || !data) return [];
     return data.nodes.filter((n) => matchesFilter(n, filter) && (n.name.toLowerCase().includes(q) || n.statement.toLowerCase().includes(q)));
   }, [query, data, filter]);
+  const factHits = useMemo(() => (query.trim() && data ? data.facts.filter((f) => factMatchesFilter(f, filter) && factMatches(f, query)) : []), [query, data, filter]);
+  const hits = matches.length + factHits.length;
   const [offMap, setOffMapState] = useState<{ query: string; items: Claim[]; error?: string }>({ query: "", items: [] });
   const setOffMap = (items: Claim[], q = query.trim(), error?: string) => setOffMapState({ query: q, items, error });
   const [dismissed, setDismissed] = useState<string | null>(null);
+  const showFacts = factHits.length > 0 && dismissed !== query;
   const showOffMap = (offMap.items.length > 0 || offMap.error) && offMap.query === query.trim() && dismissed !== query;
   useEffect(() => {
     const q = query.trim();
@@ -146,7 +169,7 @@ export function GraphPage() {
   }, [query, data]);
   const [matchIndex, setMatchIndex] = useState(-1);
   useEffect(() => setMatchIndex(-1), [query, filter]);
-  useEffect(() => setMatchIndex((i) => (i >= matches.length ? matches.length - 1 : i)), [matches.length]);
+  useEffect(() => setMatchIndex((i) => (i >= hits ? hits - 1 : i)), [hits]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -160,7 +183,7 @@ export function GraphPage() {
       const typing = document.activeElement instanceof HTMLInputElement;
       if (typing && query) return setQuery("");
       if (typing) return searchBox.current?.blur();
-      if (selected) setSelected(null);
+      if (selected || factNode) setSelected(null);
       else if (focus) setFocus(null);
     };
     window.addEventListener("keydown", onKey);
@@ -168,18 +191,21 @@ export function GraphPage() {
   });
 
   const jumpToMatch = (back: boolean) => {
-    if (matches.length === 0) return;
-    const i = matchIndex < 0 ? (back ? matches.length - 1 : 0) : (matchIndex + (back ? -1 : 1) + matches.length) % matches.length;
+    if (hits === 0) return;
+    const i = matchIndex < 0 ? (back ? hits - 1 : 0) : (matchIndex + (back ? -1 : 1) + hits) % hits;
     setMatchIndex(i);
-    setSelected(matches[i]!.id);
+    if (i < matches.length) setSelected(matches[i]!.id);
+    else openFact(factHits[i - matches.length]!.id);
   };
 
   const totals = useMemo(() => {
-    const t = { known: 0, due: 0, parked: 0, toLearn: 0 };
+    const t = { known: 0, due: 0, parked: 0, toLearn: 0, facts: 0, factsHeld: 0 };
     for (const x of data?.topics ?? []) {
       if (focus && x.id !== focus) continue;
       t.known += x.known;
-      t.due += x.due;
+      t.due += x.due + x.factsDue;
+      t.facts += x.facts;
+      t.factsHeld += x.factsHeld;
       t.parked += x.parked;
       t.toLearn += x.claims - x.known - x.parked;
     }
@@ -188,7 +214,7 @@ export function GraphPage() {
 
   const empty = data && data.nodes.length === 0;
   const { phone } = useMobileNav();
-  const panelInset = selected && !phone ? PANEL_W + 12 : 0;
+  const panelInset = (selected || factNode) && !phone ? PANEL_W + 12 : 0;
 
   return (
     <div className="flex h-full min-h-0">
@@ -213,7 +239,7 @@ export function GraphPage() {
               </>
             )}
           </nav>
-          {focusTopic && focusTopic.practicable > 0 && <PracticeTopic topicId={focusTopic.id} name={focusTopic.name} />}
+          {focusTopic && focusTopic.practicable + focusTopic.facts > 0 && <PracticeTopic topicId={focusTopic.id} name={focusTopic.name} />}
           {data && !empty && (
             <span className="hidden shrink-0 text-[12px] text-ink-3 tabular-nums lg:inline">
               {focusTopic ? (
@@ -225,6 +251,7 @@ export function GraphPage() {
                   {totals.known}/{data.totalClaims} known · {data.topics.length} {data.topics.length === 1 ? "topic" : "topics"}
                 </>
               )}
+              {totals.facts > 0 && ` · ${totals.factsHeld}/${totals.facts} facts`}
             </span>
           )}
           <div
@@ -243,19 +270,19 @@ export function GraphPage() {
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") jumpToMatch(e.shiftKey);
-                if (e.key === "Escape" && showOffMap) {
+                if (e.key === "Escape" && (showOffMap || showFacts)) {
                   e.preventDefault();
                   setDismissed(query);
                 }
               }}
               onFocus={() => setDismissed(null)}
-              placeholder="Find an idea…"
-              aria-label="Find an idea"
+              placeholder={data?.facts.length ? "Find an idea or fact…" : "Find an idea…"}
+              aria-label="Find an idea or fact"
               className={cx("w-full rounded-md border border-line bg-surface py-1 pl-7 text-[12.5px] outline-none placeholder:text-ink-3 focus:border-line-strong max-md:py-2", query ? "pr-16" : phone || remote ? "pr-3" : "pr-9")}
             />
             {query ? (
               <span className="absolute top-1/2 right-2 flex -translate-y-1/2 items-center gap-1.5">
-                <span className="text-[11px] text-ink-3 tabular-nums">{matchIndex >= 0 ? `${matchIndex + 1}/${matches.length}` : matches.length}</span>
+                <span className="text-[11px] text-ink-3 tabular-nums">{matchIndex >= 0 ? `${matchIndex + 1}/${hits}` : hits}</span>
                 <button type="button" onClick={() => setQuery("")} className="text-ink-3 hover:text-ink" aria-label="Clear search">
                   <X size={12} />
                 </button>
@@ -263,10 +290,26 @@ export function GraphPage() {
             ) : phone || remote ? null : (
               <kbd className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 font-sans text-[10.5px] text-ink-3 [@media(hover:none)]:hidden">⌘F</kbd>
             )}
-            {showOffMap && (
-              <div className="absolute top-full right-0 z-30 mt-1 w-72 max-w-[calc(100vw-16px)] rounded-lg border border-line bg-surface p-1 shadow-lg">
-                <p className="px-2 pt-1 pb-1.5 text-[11px] text-ink-3">{offMap.error ? `Couldn't search beyond the map: ${offMap.error}` : "Not drawn on the map"}</p>
-                {offMap.items.map((c) => (
+            {(showOffMap || showFacts) && (
+              <div className="absolute top-full right-0 z-30 mt-1 max-h-[60vh] w-72 max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg border border-line bg-surface p-1 shadow-lg">
+                {showFacts && <p className="px-2 pt-1 pb-1.5 text-[11px] text-ink-2">Facts</p>}
+                {showFacts && factHits.slice(0, 8).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      openFact(f.id);
+                      setDismissed(query);
+                    }}
+                    className="tap flex w-full items-baseline gap-2 rounded-md px-2 py-1.5 text-left hover:bg-raised"
+                  >
+                    <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink">{f.cue} <span className="text-ink-2">· {f.answer}</span></span>
+                    <FactScoreBadge fact={f} />
+                  </button>
+                ))}
+                {showFacts && factHits.length > 8 && <p className="px-2 py-1.5 text-[11.5px] text-ink-2">{factHits.length - 8} more. Press Enter to go through them.</p>}
+                {showOffMap && <p className="px-2 pt-1 pb-1.5 text-[11px] text-ink-3">{offMap.error ? `Couldn't search beyond the map: ${offMap.error}` : "Not drawn on the map"}</p>}
+                {showOffMap && offMap.items.map((c) => (
                   <button
                     key={c.id}
                     type="button"
@@ -300,6 +343,8 @@ export function GraphPage() {
                 view={data}
                 focus={focus}
                 selected={selected}
+                selectedFact={factNode && { node: factNode.id, factId: fact?.id ?? null }}
+                onSelectFact={openFactNode}
                 query={query}
                 filter={filter}
                 crossLinks={crossLinks}
@@ -346,7 +391,7 @@ export function GraphPage() {
                   )}
                   <div className="flex rounded-lg border border-line bg-surface/85 p-1 backdrop-blur" role="radiogroup" aria-label="Show">
                     {FILTERS.map((f) => {
-                      const n = f.id === "due" ? totals.due : f.id === "parked" ? totals.parked : f.id === "unchecked" ? totals.toLearn : null;
+                      const n = f.id === "due" ? totals.due : f.id === "parked" ? totals.parked : f.id === "unchecked" ? totals.toLearn : f.id === "facts" ? totals.facts : null;
                       if (n === 0 && filter !== f.id) return null;
                       return (
                         <button
@@ -378,13 +423,26 @@ export function GraphPage() {
                   </button>
                 </div>
               </div>
-              {selected && (
+              {(selected || factNode) && (
                 // Below the toolbar, so opening it never reflows the toolbar or moves the map.
                 <div
                   className="absolute right-3 bottom-3 z-20 max-md:right-2 max-md:bottom-[max(0.5rem,env(safe-area-inset-bottom))] max-md:left-2"
                   style={phone ? { top: `max(${toolbarH + 18}px, 42%)` } : { width: PANEL_W, top: toolbarH + 18 }}
                 >
-                  <ClaimPanel overlay claimId={selected} onClose={() => setSelected(null)} onSelect={(id) => setSelected(id)} />
+                  {selected ? (
+                    <ClaimPanel overlay claimId={selected} onClose={() => setSelected(null)} onSelect={(id) => setSelected(id)} onFact={openFact} />
+                  ) : (
+                    <FactPanel
+                      key={search.fact ?? search.set}
+                      node={factNode!}
+                      factId={fact?.id ?? null}
+                      ideas={data.nodes}
+                      onFact={openFact}
+                      onIdea={(id) => setSelected(id)}
+                      onSet={() => openFactNode(factNode!.id)}
+                      onClose={() => setSelected(null)}
+                    />
+                  )}
                 </div>
               )}
               {data.truncated && (
@@ -403,6 +461,60 @@ export function GraphPage() {
   );
 }
 
+/** One fact, or a set to look through: how recall is going, and the ideas that use it. */
+function FactPanel({ node, factId, ideas, onFact, onIdea, onSet, onClose }: { node: ReturnType<typeof factNodes>[number]; factId: string | null; ideas: GraphNodeView[]; onFact: (id: string) => void; onIdea: (id: string) => void; onSet: () => void; onClose: () => void }) {
+  const inSet = node.facts.length > 1;
+  const names = new Map(ideas.map((n) => [n.id, n.name]));
+  return (
+    <aside aria-label={factId ? "Fact" : "Set of facts"} className="flex h-full w-full flex-col overflow-hidden rounded-xl border border-line-strong bg-surface/95 shadow-[0_16px_40px_rgb(0_0_0/0.28)] backdrop-blur" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="flex h-10 shrink-0 items-center justify-between px-3">
+        {factId && inSet ? (
+          <button type="button" onClick={onSet} className="tap inline-flex min-w-0 items-center gap-1 rounded-md px-1.5 text-[12.5px] text-ink-2 hover:text-ink">
+            <ChevronLeft size={14} className="shrink-0" /> <span className="truncate">{node.name}</span>
+          </button>
+        ) : (
+          <span />
+        )}
+        <button type="button" onClick={onClose} className="grid size-7 shrink-0 place-items-center rounded-md text-ink-3 transition hover:bg-ink/5 hover:text-ink max-md:size-10" title="Close" aria-label="Close">
+          <X size={15} />
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
+        {factId ? (
+          <FactDetails factId={factId} titled onIdea={onIdea} onDeleted={onClose} />
+        ) : (
+          <>
+            <h2 className="font-reading text-[24px] leading-tight tracking-tight break-words text-ink">{node.name}</h2>
+            <p className="mt-1 mb-3 text-[13px] text-ink-2">
+              {node.held} of {plural(node.facts.length, "fact")} held
+            </p>
+            <PracticeFacts factIds={node.facts.map((f) => f.id)} title={node.name} label="Practice this set" />
+            {node.claimIds.length > 0 && (
+              <section className="mt-5">
+                <h4 className="mb-2 text-[11px] font-medium tracking-wide text-ink-2 uppercase">Used in</h4>
+                <ul className="space-y-1">
+                  {node.claimIds.map((id) => (
+                    <li key={id}>
+                      <button type="button" onClick={() => onIdea(id)} className="tap flex w-full items-baseline gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-left text-[13px] font-medium text-ink transition hover:border-line-strong">
+                        <span className="min-w-0 flex-1 break-words">{names.get(id)}</span>
+                        <span className="text-[12px] font-normal text-ink-2 tabular-nums">{plural(node.facts.filter((f) => f.claimIds.includes(id)).length, "fact")}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            <section className="mt-5">
+              <h4 className="mb-1 text-[11px] font-medium tracking-wide text-ink-2 uppercase">Facts</h4>
+              <FactList facts={node.facts} onOpen={onFact} />
+            </section>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+}
+
 function PracticeTopic({ topicId, name }: { topicId: string; name: string }) {
   const practice = usePractice();
   return (
@@ -411,7 +523,7 @@ function PracticeTopic({ topicId, name }: { topicId: string; name: string }) {
       disabled={practice.busy}
       onClick={() => void practice.run({ topicId, title: name })}
       className="no-drag inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-0.5 text-[12px] text-ink-2 transition hover:border-line-strong hover:text-ink disabled:opacity-60 max-md:py-2"
-      title="A practice session on this topic's ideas"
+      title="A practice session on this topic's ideas and facts"
     >
       <Dumbbell size={12} className="text-accent" /> <span className="max-md:hidden">Practice this topic</span>
       <span className="md:hidden">Practice</span>

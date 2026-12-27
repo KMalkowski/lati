@@ -239,6 +239,8 @@ Outcome colors. Each has a soft version for backgrounds.
 
 The knowledge map uses eight topic hues, one per learning path (`--color-topic-0` to `--color-topic-7`), plus a gray for the rest. They have their own light and dark values in `styles.css`.
 
+**Umber** (`fact`, `#8b581c` light, `#e0b66f` dark) marks facts on the map and in the Plan, always with a square shape or a dashed line.
+
 ### Named Rules
 
 **The Next Step Rule.** Pine marks what to do next, what is selected or how far you are. If something green is none of these, make it neutral.
@@ -376,6 +378,14 @@ Menus are Sheet panels with 8px corners and 4px of padding. Dialogs are up to 38
 ### Idea nodes
 
 In the Plan, ideas are Sheet boxes with a firm border and 13px corners. The current idea is larger (19px text) with a Pine border. Lines between ideas are thin and neutral. A faint dot grid marks the area that can be dragged.
+
+### Quick recall
+
+A card like the question card. It shows the question in Soft Ink, the cue in the serif, one field or a list of options, then the answer in the same place. "Not now" is always there. It never asks how sure the learner is. Results say Recalled, Recognized, Shown or Not yet in words.
+
+### Facts on the map
+
+Solid lines are reasoning. A dashed Umber line without an arrow leads from an idea to a fact it uses. Facts are small squares, filled by how much is held. More than four in a set become one stacked square.
 
 ### Motion
 

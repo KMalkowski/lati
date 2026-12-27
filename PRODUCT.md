@@ -37,7 +37,8 @@ Lati looks for the missing pieces under a goal instead of teaching from the top.
 
 - **Main screens:** Today, lesson chat, Plan (Focus, List, Full map), Library, Practice, knowledge map, Settings.
 - **Loop:** outline, "Where you are", teach, final task, practice.
-- **Terms:** goal, milestone, idea (called a claim in code), known, parked ("still to crack"), Ready now, Practice.
+- **Facts:** agreed names, symbols, dates and values are recalled, not derived. Each has its own reviews and history, apart from understanding.
+- **Terms:** goal, milestone, idea (called a claim in code), fact, quick recall, known, parked ("still to crack"), Ready now, Practice.
 - Paired devices cannot open Mac files, change provider credentials, manage devices or run desktop imports and exports.
 - Lessons can show step diagrams, comparisons and number plots built from structured data. They cannot run scripts from the tutor.
 - The production build loads over `file://` with a strict content policy, so fonts, scripts and images must ship with the app.
@@ -59,7 +60,7 @@ Lati looks for the missing pieces under a goal instead of teaching from the top.
 ## Product Principles
 
 1. **Go under the goal.** Find the missing piece before explaining the thing on top of it.
-2. **Be honest about progress.** Finishing a session is not mastering an idea. Only shown understanding, or the learner's own "I know this", counts.
+2. **Be honest about progress.** Finishing a session is not mastering an idea, and picking an answer is not recalling it. Only shown understanding, or the learner's own "I know this", counts.
 3. **Never make the learner feel bad.** No red alarms, no shaming over lost streaks. A found gap is progress.
 4. **One clear next step.** Give one idea, one example and one action at a time.
 5. **Keep assessments clean.** Never leak answer hints into a question.

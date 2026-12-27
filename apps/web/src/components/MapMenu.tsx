@@ -39,6 +39,7 @@ export function useMapMenu({ view, onOpen, onDeleted }: { view: GraphView | unde
                 {plural(plan.orphans, "idea that only led to it leaves", "ideas that only led to it leave")} the {plan.orphanGoals.length === 1 ? "plan" : "plans"} of {plan.orphanGoals.map((t) => `“${t}”`).join(", ")} too.
               </p>
             )}
+            {plan.facts > 0 && <p className="mt-1.5">{plural(plan.facts, "fact")} only it used {plan.facts === 1 ? "goes" : "go"} with it.</p>}
             {lost.length > 0 && <p className="mt-1.5">{lost.map((g) => `“${g.title}”`).join(", ")} (finished) {lost.length === 1 ? "loses what it was for" : "lose what they were for"}.</p>}
           </>
         ),
@@ -77,6 +78,7 @@ export function useMapMenu({ view, onOpen, onDeleted }: { view: GraphView | unde
               </ul>
             </>
           )}
+          {plan.facts > 0 && <p className="mt-1.5">{plural(plan.facts, "fact")} and {plan.facts === 1 ? "its" : "their"} recall history.</p>}
           {plan.dependents > 0 && <p className="mt-1.5">{plural(plan.dependents, "idea that stays loses a link", "ideas that stay lose a link")} to these.</p>}
           {plan.kept > 0 && <p className="mt-1.5">{plural(plan.kept, "idea another topic also uses stays", "ideas other topics also use stay")}.</p>}
         </>

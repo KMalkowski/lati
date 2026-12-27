@@ -30,6 +30,8 @@ Use known, parked, warning and danger tokens for outcomes, with a word or icon. 
 - Give the answer one visible writing area. Open help on request, keep drafts and allow a return to the same question. Show the path back from a background lesson.
 - Recognize a concrete idea the learner got right. Distinguish completing a session from mastering a concept. Keep motion brief and respect reduced motion.
 
+- Keep reasoning and facts apart in every diagram: solid with an arrow for what an idea rests on, dashed without one for a fact it uses. Show recalled out of attempts, and label recognition as such.
+
 ## Teaching
 
 Write like a patient colleague. Name the reasoning that worked and isolate the next step. Prefer short paragraphs, one worked example and a diagram people can change. Use plain labels and keyboard controls. Keep the explanation useful without interaction. Leave assessments free of answer hints.

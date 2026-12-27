@@ -12,6 +12,7 @@ import { DoneCard } from "../components/DoneCard.tsx";
 import { GoalPanel } from "../components/GoalPanel.tsx";
 import { PairFigure } from "../components/LessonFigure.tsx";
 import { anchorBelow, Menu, type MenuAnchor, type MenuItem } from "../components/Menu.tsx";
+import { RecallCard } from "../components/RecallCard.tsx";
 import { MilestoneCard, PausedBar } from "../components/MilestoneCard.tsx";
 import { NavButton, useMobileNav } from "../components/MobileNav.tsx";
 import { leftOutFor, OutlineCard, ShapingContext, type Shaping } from "../components/OutlineCard.tsx";
@@ -95,6 +96,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
   const notesReady = !!annotations.data || !!annotations.error;
   const byMessage = useMemo(() => new Map(annotations.data?.map((e) => [e.messageId, e])), [annotations.data]);
   const openCardId = view.openCardId;
+  const asking = !!openCardId || !!view.openRoundId;
   const lastCard = useMemo(() => findLastCard(messages), [messages]);
   const lastCardId = lastCard?.id ?? null;
   useEffect(() => {
@@ -417,7 +419,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                   anchor={menu}
                   label={chat.title}
                   items={[
-                    ...(openCardId && !planView ? [{ label: "Message tutor…", onSelect: () => setWriting(true) }] : []),
+                    ...(asking && !planView ? [{ label: "Message tutor…", onSelect: () => setWriting(true) }] : []),
                     ...(phone && started && !planView ? [{ label: "Goal progress", icon: <PanelRight size={13} />, onSelect: () => setPanelOpen(true) }] : []),
                     ...(goalItems.length ? [...goalItems, "separator" as const] : []),
                     ...actions.itemsFor({ ...chat, running: Boolean(job) }, rename.start),
@@ -447,6 +449,11 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                         openCardId={openCardId}
                         lastCardId={lastCardId}
                         running={Boolean(job)}
+                        nextRound={chat.kind === "practice" && !view.ended && !job && !asking && view.queued === 0 && m.id === messages.at(-1)?.id}
+                        onReading={(on) => {
+                          stick.current = !on;
+                          if (!on) requestAnimationFrame(() => scroller.current?.scrollTo({ top: scroller.current.scrollHeight }));
+                        }}
                         onAnswer={answer}
                         onNextProblem={view.ended ? undefined : () => void act.run(() => rpc("chats.nextProblem", { chatId: chat.id }))}
                         onShowPlan={() => (started ? openPlan() : setPanelOpen(true))}
@@ -509,7 +516,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                   }
                 />
               )}
-              {openCardId && (job || view.queued > 0) && (
+              {asking && (job || view.queued > 0) && (
                 <button
                   type="button"
                   className="mx-auto mb-4 rounded-lg border border-line bg-surface px-4 py-2 text-sm max-md:mb-[max(1rem,env(safe-area-inset-bottom))] max-md:min-h-11"
@@ -518,7 +525,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                   Stop
                 </button>
               )}
-              <div hidden={!!openCardId} className="shrink-0 px-6 pb-5 max-md:px-3 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+              <div hidden={asking} className="shrink-0 px-6 pb-5 max-md:px-3 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
                 <div className="mx-auto max-w-[720px]">
                   {showPausedBar && tree && <PausedBar tree={tree} actions={treeActions} blocked={blocked} onOpenPlan={() => openPlan()} />}
                   <Composer
@@ -530,7 +537,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                     onSend={send}
                     draftKey={chat.id}
                     // An open card takes focus itself, so its keys (A–D, 1–5, ⌘↵) work at once.
-                    autoFocus={!openCardId && !job}
+                    autoFocus={!asking && !job}
                     hint={view.queued > 0 ? `${view.queued} waiting until the tutor finishes` : job ? "The tutor is working. Messages wait their turn." : "Enter to send · Shift+Enter for a new line"}
                   />
                 </div>
@@ -605,6 +612,8 @@ function MessageRow(props: {
   openCardId: string | null;
   lastCardId: string | null;
   running: boolean;
+  nextRound: boolean;
+  onReading: (reading: boolean) => void;
   onAnswer: (cardId: string) => (a: CardAnswer) => Promise<unknown>;
   onNextProblem?: () => void;
   onShowPlan: () => void;
@@ -679,6 +688,8 @@ function TutorPart(props: {
   openCardId: string | null;
   lastCardId: string | null;
   running: boolean;
+  nextRound: boolean;
+  onReading: (reading: boolean) => void;
   onAnswer: (cardId: string) => (a: CardAnswer) => Promise<unknown>;
   onNextProblem?: () => void;
   measureProgress: string | null;
@@ -717,6 +728,7 @@ function TutorPart(props: {
       />
     );
   }
+  if (part.type === "recall") return <RecallCard chatId={props.chatId} round={part.round} onNext={props.nextRound ? props.onNextProblem : undefined} onReading={props.onReading} />;
   if (part.type === "card") {
     const card: Card = part.card;
     const preview = props.tree.preview?.cardId === card.id ? props.tree.preview : undefined;

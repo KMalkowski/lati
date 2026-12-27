@@ -73,7 +73,9 @@ export function studySummary(repo: Repo, chatId: string, now = new Date()): Stud
     }
   }
   const facts = repo.facts.answeredSince(chatId, since);
-  const due = goal && (goal.stage === "paused" || goal.stage === "done") ? repo.facts.askable(repo.facts.itemsOf(repo.facts.sets(goal.id)), now.toISOString()).length : 0;
+  // Only milestones gone through and waiting on recall: a lesson brings its own facts up itself.
+  const settling = goal && (goal.stage === "paused" || goal.stage === "done") ? repo.goalClaims(goal.id).filter((r) => r.coveredAt && !r.reachedAt) : [];
+  const due = settling.reduce((n, r) => n + repo.facts.askable(repo.facts.itemsOf(repo.facts.sets(goal!.id, r.claimId)), now.toISOString()).length, 0);
   const names = new Map(repo.claims([...new Set([...latest.keys(), ...(last ? [last] : [])])]).map((c) => [c.id, c.name]));
   const list = (right: boolean) => [...latest].flatMap(([id, good]) => good === right && names.has(id) ? [names.get(id)!] : []);
   const current = goal?.outline?.milestones.find((m) => m.claimId === goal.currentMilestoneId);

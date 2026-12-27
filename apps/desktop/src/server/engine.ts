@@ -55,6 +55,7 @@ import {
   planOrder,
   premiseLimit,
   practiceJob,
+  optionsFor,
   teachJob,
   TRADEOFF_ID,
   type AnsweredCard,
@@ -140,6 +141,8 @@ interface JobCtx {
   draftKeys: Map<string, string>;
   factsAdded: boolean;
   shownFacts: string[];
+  /** Questions the other way round for facts already saved, which must not change if this step is undone. */
+  askBacks: Map<string, string>;
   missedFacts: string[];
   /** Facts the next idea uses come first, in a round of their own. */
   recallNext: boolean;
@@ -234,7 +237,9 @@ export class Engine {
     midnight.setHours(0, 0, 0, 0);
     const today = this.repo.practiceChatSince(midnight.toISOString(), focus, factFocus);
     if (today) {
-      if (!this.runner.busy(today.id) && !this.openCard(today.id) && !this.recall.open(today.id) && this.resumable(today.id)?.kind !== "retry") this.practiceNext(today.id);
+      if (!this.runner.busy(today.id) && !this.openCard(today.id) && !this.recall.open(today.id) && this.resumable(today.id)?.kind !== "retry") {
+        this.practiceNext(today.id, !!factFocus && !focus?.length);
+      }
       return today.id;
     }
     const named = opts.title ?? (focus?.length ? (focus.length === 1 ? "one idea" : `${focus.length} ideas`) : factFocus?.length === 1 ? "one fact" : `${factFocus?.length ?? 0} facts`);
@@ -242,7 +247,7 @@ export class Engine {
     const chat = this.repo.insertChat("practice", title, focus, factFocus);
     this.applyStudyDefaults(chat.id);
     this.deps.emit({ type: "chats.changed" });
-    if (!this.practiceNext(chat.id)) {
+    if (!this.practiceNext(chat.id, !!factFocus)) {
       this.repo.insertMessage(chat.id, "system", [
         {
           type: "notice",
@@ -257,12 +262,11 @@ export class Engine {
   }
 
   /** Facts first, since they need no wait, then a problem; after that they take turns. False when there's nothing left. */
-  private practiceNext(chatId: string): boolean {
+  private practiceNext(chatId: string, requestedFacts = false): boolean {
     const claims = this.practiceClaims(chatId).length > 0;
-    const facts = this.practiceFacts(chatId);
+    const facts = this.practiceFacts(chatId, requestedFacts);
     if (facts.length > 0 && !(claims && this.recall.justDone(chatId))) {
-      this.recall.start(chatId, facts, this.titleFor(facts), claims ? { type: "next" } : undefined);
-      return true;
+      if (this.recall.start(chatId, facts, this.titleFor(facts), claims ? { type: "next" } : undefined)) return true;
     }
     if (!claims) return false;
     if (this.repo.countCards(chatId, "problem") > 0) this.askNext(chatId);
@@ -270,16 +274,16 @@ export class Engine {
     return true;
   }
 
-  private practiceFacts(chatId: string): FactItem[] {
+  private practiceFacts(chatId: string, requestedFacts: boolean): FactItem[] {
     const store = this.repo.facts;
     const only = this.repo.factFocus(chatId);
     if (this.repo.chat(chatId)?.focus && !only) return [];
-    const putOff = this.recall.putOff(chatId);
+    const putOff = requestedFacts ? new Set<string>() : this.recall.putOff(chatId);
     if (only) {
       const items = store.itemsFor(store.facts(only).map((f) => f.id)).filter((i) => !putOff.has(i.factId));
       const now = store.askable(items);
       // Asked for by name, so it's asked even early. Too soon after seeing it, it just doesn't count.
-      return now.length > 0 || this.recall.rounds(chatId).length > 0 ? now : items.filter((i) => i.direction === "forward");
+      return now.length > 0 || !requestedFacts ? now : store.oneEach(items);
     }
     const due = store.due(nowIso()).filter((i) => !putOff.has(i.factId));
     return due.length > 0 ? due : this.repo.freshFacts().filter((id) => !putOff.has(id)).map((factId) => ({ factId, direction: "forward" as const }));
@@ -342,10 +346,13 @@ export class Engine {
   }
 
   refreshRecall(chatId: string): void {
-    this.recall.refresh(chatId);
+    const over = this.recall.refresh(chatId);
+    if (over) this.afterRound(chatId, over.resume as JobInput | undefined);
   }
 
   factsDeleted(factIds: readonly string[]): void {
+    if (factIds.length === 0) return;
+    for (const id of this.repo.goalIds()) for (const set of this.repo.facts.sets(id)) this.settleMilestone(set);
     for (const chatId of this.recall.forget(new Set(factIds))) {
       const resume = this.recall.rounds(chatId).at(-1)?.round.resume as JobInput | undefined;
       this.afterRound(chatId, resume);
@@ -387,8 +394,8 @@ export class Engine {
     if (id && this.factsOnly(goal, id)) {
       const items = this.milestoneItems(goal.id, id);
       const now = this.repo.facts.askable(items);
-      if (now.length > 0) this.recall.start(chat.id, now, this.titleFor(now), { type: "continue" });
-      else if (this.allHeld(items)) this.milestoneReached(goal, chat.id);
+      if (this.recall.start(chat.id, now, this.titleFor(now), { type: "continue" })) return true;
+      if (this.allHeld(items)) this.milestoneReached(goal, chat.id);
       else this.milestoneCovered(goal, chat.id);
       this.deps.emit({ type: "chats.changed" });
       this.deps.emit({ type: "chat.changed", chatId: chat.id });
@@ -397,9 +404,7 @@ export class Engine {
     if (input.type !== "continue") return false;
     const step = this.currentTeachStep(goal.id, null);
     const now = step?.kind === "teach" ? this.untried(goal.id, step.claimId) : [];
-    if (now.length === 0) return false;
-    this.recall.start(chat.id, now, this.titleFor(now), input);
-    return true;
+    return this.recall.start(chat.id, now, this.titleFor(now), input);
   }
 
   private allHeld(items: readonly FactItem[]): boolean {
@@ -417,14 +422,17 @@ export class Engine {
 
   /** A fact recalled anywhere can finish the facts-only milestones that were waiting on it. */
   private settleFacts(factId: string): void {
-    for (const set of this.repo.facts.setsWith(factId)) {
-      const goal = this.repo.goal(set.goalId);
-      const row = goal ? this.milestoneRow(goal.id, set.claimId) : null;
-      if (!goal || !row?.expanded || row.reachedAt || !this.factsOnly(goal, set.claimId) || this.repo.parkedSet(goal.id, null).has(set.claimId)) continue;
-      if (goal.currentMilestoneId === set.claimId || !this.allHeld(this.milestoneItems(goal.id, set.claimId))) continue;
-      this.milestoneReached(goal, goal.chatId, set.claimId);
-      this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
-    }
+    for (const set of this.repo.facts.setsWith(factId)) this.settleMilestone(set);
+  }
+
+  private settleMilestone({ goalId, claimId }: Pick<FactSet, "goalId" | "claimId">): void {
+    const goal = this.repo.goal(goalId);
+    const row = goal ? this.milestoneRow(goal.id, claimId) : null;
+    if (!goal || !row?.expanded || row.reachedAt || !this.factsOnly(goal, claimId) || this.repo.parkedSet(goal.id, null).has(claimId)) return;
+    // The one being learned is settled by its own next step.
+    if (goal.currentMilestoneId === claimId || !this.allHeld(this.milestoneItems(goal.id, claimId))) return;
+    this.milestoneReached(goal, goal.chatId, claimId);
+    this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
   }
 
   requestBackground(chatId: string, cardId: string, detail: string): void {
@@ -939,7 +947,10 @@ export class Engine {
 
   nextProblem(chatId: string): void {
     if (this.practiceEnded(chatId) || this.recall.open(chatId)) return;
-    if (!this.practiceNext(chatId)) this.notice(chatId, "info", "That's everything for now. The rest comes back when it's due.");
+    if (this.practiceNext(chatId)) return;
+    // Without facts the step itself says there's nothing left.
+    if (this.recall.rounds(chatId).length === 0) this.askNext(chatId);
+    else this.notice(chatId, "info", "That's everything for now. The rest comes back when it's due.");
   }
 
   private askNext(chatId: string): void {
@@ -1108,6 +1119,7 @@ export class Engine {
       draftKeys: new Map(),
       factsAdded: false,
       shownFacts: [],
+      askBacks: new Map(),
       missedFacts: [],
       recallNext: false,
       disputeId: input.type === "message" ? (input.disputeId ?? null) : null,
@@ -1661,7 +1673,7 @@ export class Engine {
     ].filter(Boolean);
     if (notes.length > 0) this.repo.insertMessage(ctx.chat.id, "system", [{ type: "notice", tone: "info", text: `Updated for this thread: ${notes.join(" · ")}.` }]);
     if (ctx.pendingPreferences.replaceOpenCard && !ctx.planChange?.leaves && !ctx.transcript.cardId) ctx.replaceAfter = this.retireForReplacement(ctx.chat.id);
-    this.recall.refresh(ctx.chat.id);
+    this.refreshRecall(ctx.chat.id);
   }
 
   private toolSearch(ctx: JobCtx, input: ToolInput<"search_claims">): string {
@@ -1849,7 +1861,7 @@ export class Engine {
     if (input.shown && ctx.kind !== "teach") throw new ToolError("shown is for a fact you just told the learner in a lesson.");
     const inGoal = new Set(this.repo.goalClaims(goalId).map((r) => r.claimId));
     const ideaIds = (refs: readonly string[] | undefined, cue: string) =>
-      (refs ?? [ctx.kind === "teach" ? (ctx.currentClaimId ?? milestoneId) : milestoneId]).map((ref) => {
+      (refs?.length ? refs : [ctx.kind === "teach" ? (ctx.currentClaimId ?? milestoneId) : milestoneId]).map((ref) => {
         const id = ctx.draftKeys.get(ref) ?? ref;
         if (!inGoal.has(id)) throw new ToolError(`usedIn for "${cue}" names "${ref}", which isn't an idea in this goal. Use a draft key or a claim id${ctx.kind === "draft" && !ctx.draftSubmitted && !this.draftsFacts(ctx) ? ", after add_draft_tree" : ""}.`);
         return id;
@@ -1858,13 +1870,14 @@ export class Engine {
     const sets = store.sets(goalId, milestoneId, ctx.jobId);
     const asksSame = (s: FactSet) => store.facts(s.factIds.slice(0, 1), ctx.jobId)[0]?.ask === input.ask;
     const existing = sets.find((s) => s.name.toLowerCase() === input.name.toLowerCase()) ?? (input.shown && !input.askBack ? sets.find(asksSame) : undefined);
-    const both = input.askBack !== undefined || existing?.both === true;
+    const askBack = input.askBack ?? (existing?.both ? store.facts(existing.factIds, ctx.jobId).find((f) => f.askBack)?.askBack : undefined) ?? null;
+    const both = askBack !== null;
+    if (existing && both && !existing.both) throw new ToolError(`"${existing.name}" is asked one way. Give the two-way facts a set of their own.`);
     let reused = 0;
     const entries = input.facts.map((f) => {
       if ("existingId" in f) {
         const fact = store.fact(f.existingId, ctx.jobId);
         if (!fact) throw new ToolError(`No saved fact with id ${f.existingId}.`);
-        if (both && !fact.askBack && !input.askBack) throw new ToolError(`"${fact.cue}" has no question the other way round. Give askBack.`);
         reused++;
         return { fact, id: fact.id, ideas: ideaIds(f.usedIn, fact.cue) };
       }
@@ -1875,12 +1888,13 @@ export class Engine {
       if (twin) reused++;
       const fact = twin?.fact ?? {
         ask: input.ask,
-        askBack: input.askBack ?? null,
+        askBack,
         cue: f.cue,
         answer: f.answer,
         accept: f.accept ?? [],
         cueAccept: f.cueAccept ?? [],
         lookalikes: f.lookalikes ?? [],
+        cueLookalikes: [],
         note: f.note ?? null,
         exact: input.exact ?? false,
       };
@@ -1901,18 +1915,17 @@ export class Engine {
     if (twice) throw new ToolError(`"${twice[1].cue}" is in the set twice (${twice[0].answer}, ${twice[1].answer}). Merge them, using accept for a second right answer, or make the cues tell them apart.`);
     const unclear = both ? clash((f) => answerKey(f.answer, f.exact)) : null;
     if (unclear) throw new ToolError(`Asked the other way round, "${unclear[0].answer}" fits both "${unclear[0].cue}" and "${unclear[1].cue}". Leave askBack out, or make each answer fit one cue.`);
-    const answers = new Set(all.map((f) => answerKey(f.answer, f.exact)));
-    const thin = answers.size < 3 ? all.find((f) => new Set([...answers, ...f.lookalikes.map((l) => answerKey(l, f.exact))]).size < 3) : undefined;
-    if (thin) throw new ToolError(`The set has fewer than three different answers, so a learner on multiple choice has nothing to choose between. Give "${thin.cue}" lookalikes: at least two plausible wrong answers.`);
-    if (both && all.length < 3) throw new ToolError("A two-way set needs at least three pairs. Leave askBack out.");
+    const beside = (f: (typeof all)[number]) => all.filter((o) => o !== f && o.ask === f.ask);
+    const thin = all.find((f) => !optionsFor(f, "forward", beside(f)));
+    if (thin) throw new ToolError(`"${thin.cue}" has too few wrong answers around it, so a learner on multiple choice has nothing to choose between. Give it lookalikes: at least two plausible wrong answers.`);
+    if (both && all.some((f) => !optionsFor(f, "back", beside(f)))) throw new ToolError("A two-way set needs at least three pairs that ask the same thing. Leave askBack out.");
     const total = sets.reduce((n, s) => n + s.factIds.length, 0) + entries.length;
     if (total > MAX_FACTS_PER_MILESTONE) throw new ToolError(`A milestone holds at most ${MAX_FACTS_PER_MILESTONE} facts. Split the rest into another milestone.`);
 
     const set: FactSet = existing ?? store.insertSet({ goalId, claimId: milestoneId, name: input.name, source: input.source ?? null, both }, ctx.jobId);
-    if (existing && both && !existing.both) throw new ToolError(`"${existing.name}" is asked one way. Give the two-way facts a set of their own.`);
     for (const [i, e] of entries.entries()) {
       const id = e.id ?? store.insert(e.fact, ctx.jobId);
-      if (both && e.id && input.askBack) store.setAskBack(id, input.askBack);
+      if (e.id && askBack) ctx.askBacks.set(id, askBack);
       store.addToSet(set.id, id, (existing?.factIds.length ?? 0) + i, ctx.jobId);
       for (const claimId of e.ideas) store.link(id, claimId, ctx.jobId);
       if (input.shown) ctx.shownFacts.push(id);
@@ -2934,6 +2947,7 @@ export class Engine {
   private commitFacts(ctx: JobCtx, now: Date): void {
     const store = this.repo.facts;
     const about = { form: "typed" as const, response: null, chatId: ctx.chat.id, goalId: ctx.goalId };
+    for (const [id, askBack] of ctx.askBacks) store.setAskBack(id, askBack);
     const told = new Set(ctx.shownFacts);
     for (const factId of told) {
       if (store.lines([factId])[0]?.state === "new") store.record({ factId, direction: "forward" }, { ...about, kind: "first", outcome: "shown" }, now);

@@ -622,10 +622,12 @@ export class Repo {
       }
       return open.get(key)!;
     };
-    return this.facts.unseen().filter((id) => {
-      const sets = this.facts.setsWith(id);
-      return sets.length === 0 || sets.some(offered);
-    });
+    const unseen = this.facts.unseen();
+    if (unseen.length === 0) return [];
+    const sets = this.facts.allSets();
+    const inSet = new Set(sets.flatMap((s) => s.factIds));
+    const wanted = new Set(sets.filter(offered).flatMap((s) => s.factIds));
+    return unseen.filter((id) => wanted.has(id) || !inSet.has(id));
   }
 
   practiceSummary(now: string): PracticeSummary {

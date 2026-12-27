@@ -32,7 +32,7 @@ const SYNCED_TABLES = [
 ] as const;
 const FACT_TABLES = ["facts", "fact_sets", "fact_set_items", "fact_links", "fact_attempts", "fact_schedule"] as const;
 
-// 16: pre-cleanup schema; 17: Mac schema with study tables; 18: Linux pre-merge schema; 19: unified schema.
+// 16: pre-cleanup schema; 17: Mac schema with study tables; 18: Linux pre-merge schema; 19: unified schema; 20: study preferences; 21: facts.
 const SCHEMA_VERSION = 21;
 
 const SCHEMA = `
@@ -312,6 +312,7 @@ const FACTS = `
     accept TEXT NOT NULL DEFAULT '[]',
     cue_accept TEXT NOT NULL DEFAULT '[]',
     lookalikes TEXT NOT NULL DEFAULT '[]',
+    cue_lookalikes TEXT NOT NULL DEFAULT '[]',
     note TEXT,
     exact INTEGER NOT NULL DEFAULT 0,
     norm TEXT NOT NULL,

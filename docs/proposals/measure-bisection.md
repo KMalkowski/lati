@@ -1,6 +1,6 @@
 # Plan: bracket the edge, then settle it in writing (final, revision 6)
 
-> **Status.** This is the final plan after 5 council rounds.
+> **Status.** This is the final plan after 5 council rounds. The picker, the six-click cap and "one right click places a claim" have since been replaced: `docs/mvp-spec.md` describes the search as it is now.
 >
 > | Round | Opus | GPT | Gemini |
 > | --- | --- | --- | --- |

@@ -1,5 +1,5 @@
 import type { Card, Evidence, Goal, GoalOutline } from "@lati/contracts";
-import { bracket, isKnown, isMeasureClick, isVerdict, MAX_MEASURE_QUESTIONS, pickMeasure, probeDue, type ClaimLine, type GoalClaimState, type MeasurePick } from "@lati/learning-core";
+import { bracket, isKnown, isMeasureClick, isVerdict, MAX_MEASURE_QUESTIONS, pickMeasure, placeIdeas, probeDue, type ClaimLine, type GoalClaimState, type Placement } from "@lati/learning-core";
 import { isStarted, type EvidenceRow, type GoalClaimRow, type Repo } from "./repo.ts";
 
 type Link = { premiseId: string; claimId: string; createdAt: string };
@@ -49,11 +49,12 @@ export interface GoalState {
   evidence: Map<string, EvidenceRow[]>;
   /** The milestone was already answered in writing since its questions began. */
   probed: Set<string>;
+  /** What the milestone's "Where you are" clicks say about its ideas. */
+  placements: ReadonlyMap<string, Placement>;
 }
 
 const passes = (e: Evidence) => isKnown([{ ...e, cardKind: null }]);
 const isWritten = (e: Evidence) => e.cardKind === "check" || e.cardKind === "probe";
-export const placementLimit = (goal: Goal) => (goal.outline?.quickStart ? 2 : MAX_MEASURE_QUESTIONS);
 
 /** A goal read once. Everything asked of it afterwards is worked out in memory, so the answers agree. */
 export class GoalSnapshot {
@@ -152,13 +153,53 @@ export class GoalSnapshot {
     return isKnown(this.roots.has(claimId) ? ev.filter((e) => e.goalId === this.goal.id && isWritten(e)) : ev);
   }
 
+  /** A click counts only for the milestone it was asked for, since its questions began. */
+  private clickCounts(e: Evidence, milestone: GoalClaimRow): boolean {
+    return e.goalId === this.goal.id && e.targetId === milestone.claimId && (milestone.measureFrom === null || e.createdAt > milestone.measureFrom);
+  }
+
+  /** Read as things stood when the questions ended, so nothing taught or added since moves the plan. */
+  private placements(milestone: GoalClaimRow, ids: readonly string[]): ReadonlyMap<string, Placement> {
+    const then = milestone.measuredAt ? this.at(milestone.measuredAt) : this;
+    const ideas = ids
+      .filter((id) => then.rows.has(id) && !then.roots.has(id) && !then.parked.has(id))
+      .map((claimId) => ({
+        claimId,
+        known: then.known(claimId) && this.known(claimId),
+        clicks: then
+          .live(claimId)
+          .filter((e) => isVerdict(e.type) && isMeasureClick(e) && this.clickCounts(e, milestone))
+          .map((e) => ({ pass: passes(e), confidence: e.confidence })),
+      }));
+    return placeIdeas(ideas, then.premiseLinks);
+  }
+
+  /** What lies under ideas that seemed held until a written answer missed: never asked about itself, it can't be assumed any more. */
+  private shaken(placements: ReadonlyMap<string, Placement>): Set<string> {
+    const under = new Set<string>();
+    const stack = [...placements].flatMap(([id, p]) => {
+      const latest = this.live(id).findLast((e) => isVerdict(e.type));
+      return p.held && latest && !isMeasureClick(latest) && !passes(latest) ? [id] : [];
+    });
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      for (const l of this.premiseLinks) {
+        if (l.claimId !== id || under.has(l.premiseId)) continue;
+        under.add(l.premiseId);
+        stack.push(l.premiseId);
+      }
+    }
+    return under;
+  }
+
   private state(milestone: GoalClaimRow | null, ids: string[]): GoalState {
     const from = milestone?.measureFrom ?? null;
+    const placements = milestone ? this.placements(milestone, ids) : new Map<string, Placement>();
     const members = new Set(ids);
     const evidence = new Map<string, EvidenceRow[]>();
     const probed = new Set<string>();
-    // A click counts only for the milestone it was asked for, since its questions began.
-    const counts = (e: Evidence) => !isMeasureClick(e) || (e.goalId === this.goal.id && milestone !== null && e.targetId === milestone.claimId && (from === null || e.createdAt > from));
+    const counts = (e: Evidence) => !isMeasureClick(e) || (milestone !== null && this.clickCounts(e, milestone));
+    const shaken = this.shaken(placements);
     const states = ids.map((claimId) => {
       const verdicts = this.live(claimId).filter((e) => isVerdict(e.type) && counts(e));
       const here = verdicts.filter((e) => e.goalId === this.goal.id);
@@ -169,16 +210,12 @@ export class GoalSnapshot {
       const parked = this.parked.has(claimId);
       const latest = verdicts.at(-1);
       const latestHere = here.at(-1);
-      return {
-        claimId,
-        target,
-        known,
-        parked,
-        placed: !target && !known && !parked && !!latest && isMeasureClick(latest) && passes(latest),
-        missed: !known && !!latestHere && !passes(latestHere),
-      };
+      const placement = placements.get(claimId);
+      const placed = !target && !known && !parked && !!placement?.held && (!latest || isMeasureClick(latest)) && !(placement.asked === 0 && shaken.has(claimId));
+      const missed = !known && !!latestHere && (isMeasureClick(latestHere) ? !!placement?.missed : !passes(latestHere));
+      return { claimId, target, known, parked, placed, missed };
     });
-    return { goal: this.goal, milestone, ids, states, edges: this.premiseLinks.filter((l) => members.has(l.premiseId) && members.has(l.claimId)), evidence, probed };
+    return { goal: this.goal, milestone, ids, states, edges: this.premiseLinks.filter((l) => members.has(l.premiseId) && members.has(l.claimId)), evidence, probed, placements };
   }
 }
 
@@ -207,7 +244,7 @@ export interface MeasurePlan {
   asked: number;
   probeByReport: boolean;
   probe: string | null;
-  next: MeasurePick | null;
+  next: string | null;
   done: boolean;
 }
 
@@ -217,22 +254,9 @@ export function measurePlan(repo: Repo, d: GoalState): MeasurePlan {
   const all = milestone ? repo.cards(d.goal.chatId, "measure", milestone.measureFrom).filter((c) => c.targetId === milestone.claimId) : [];
   const undone = (c: Card) => !!c.answer?.knownAlready && !(c.knownTap && repo.evidenceStands(c.knownTap.evidenceId));
   const reported = new Set(all.filter((c) => c.answer?.knownAlready && !undone(c)).map((c) => c.claimIds[0]!));
-  const clicks = all.filter((c) => !c.answer?.knownAlready);
-  const tally = { cards: 0, passes: 0, misses: 0 };
-  // The k-th graded click on a claim pairs with its k-th click evidence: a claim can be asked again.
-  const seen = new Map<string, number>();
-  for (const [i, c] of clicks.entries()) {
-    if (c.verdict === null && i < clicks.length - 1) continue;
-    const claim = c.claimIds[0]!;
-    const k = seen.get(claim) ?? 0;
-    seen.set(claim, k + 1);
-    const click = (d.evidence.get(claim) ?? []).filter(isMeasureClick)[k];
-    tally.cards++;
-    if (click) tally[passes(click) ? "passes" : "misses"]++;
-  }
   const asked = all.filter((c) => !undone(c)).length;
-  const probe = d.goal.outline?.quickStart && !reported.size ? null : probeDue(d.states, d.edges, d.probed, reported);
+  const probe = probeDue(d.states, d.edges, d.probed, reported);
   const probeByReport = probe !== null && probeDue(d.states, d.edges, d.probed) === null;
-  const next = asked < placementLimit(d.goal) ? pickMeasure({ claims: d.states, edges: d.edges, tally: new Map(milestone ? [[milestone.claimId, tally]] : []) }) : null;
+  const next = milestone && asked < MAX_MEASURE_QUESTIONS ? pickMeasure(d.states, d.edges, d.placements) : null;
   return { asked, probeByReport, probe, next, done: !probe && !next };
 }

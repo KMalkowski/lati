@@ -63,7 +63,6 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
   const [ticked, setTickedState] = useState<Set<string>>(() => new Set(drafts.get(key) ?? milestones.filter((m) => !m.dropped).map((m) => m.key)));
   const [ask, setAsk] = useState<{ key: string; after: OutlineMilestone[] } | null>(null);
   const listId = useId();
-  const [quickStart, setQuickStart] = useState(true);
   const summary = useRpc(
     "study.summary",
     live && g ? { chatId: g.chatId } : null,
@@ -134,7 +133,6 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
         rpc("goals.startOutline", {
           goalId: g.id,
           revision: part.revision,
-          quickStart,
           questionFormat,
           keep: milestones.filter((m) => ticked.has(m.key)).map((m) => m.key),
         }),
@@ -317,10 +315,6 @@ export function OutlineCard({ part, goal, messageId }: { part: Extract<MessagePa
 
       {live && (
         <div className="mt-4 space-y-2">
-          <label className="flex cursor-pointer items-center gap-2 text-[13px] text-ink-2 max-md:min-h-10">
-            <input type="checkbox" className="accent-accent" checked={quickStart} disabled={busy} onChange={(e) => setQuickStart(e.target.checked)} />
-            Short placement · up to two quick questions per milestone
-          </label>
           <label className="flex cursor-pointer items-center gap-2 text-[13px] text-ink-2 max-md:min-h-10">
             <input
               type="checkbox"

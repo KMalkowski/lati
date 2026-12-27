@@ -64,6 +64,16 @@ describe("the next teaching step", () => {
     expect(nextTeachStep(load(repo, other.goalId))).toEqual({ kind: "teach", claimId: other.ids.C });
   });
 
+  it("stops relying on an idea, and what was assumed from it, once its \"I know this\" is undone", () => {
+    const repo = openRepo();
+    const { chatId, goalId, ids } = seedTree(repo, { at: "measure", ideas: { A: ["T"], B: ["A"] } });
+    const tap = repo.insertEvidence({ claimId: ids.A!, type: "self_reported", confidence: null, chatId, goalId, note: null, jobId: null });
+    endQuestions(repo, goalId);
+    expect(nextTeachStep(load(repo, goalId))).toEqual({ kind: "teach", claimId: ids.T });
+    repo.revokeEvidence(tap);
+    expect(nextTeachStep(load(repo, goalId))).toEqual({ kind: "teach", claimId: ids.B });
+  });
+
   it("after the last recheck, probes a part that was only clicked through", () => {
     const repo = openRepo();
     const { goalId, ids } = seedTree(repo, { at: "measure", ideas: { Part: ["A"], A: ["T"] } });

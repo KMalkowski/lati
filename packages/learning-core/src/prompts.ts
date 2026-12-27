@@ -116,10 +116,11 @@ When a milestone starts, Lati asks for its branch: the smallest tree of claims t
 
 const measure = `# Stage: Measure
 
-Find where the learner's understanding ends, with as few questions as you can. Lati runs the search: it names the one claim to ask about each time, and you write the question. You're measuring how they reason, not whether they know the words.
+Find where the learner's understanding ends: what they can reason from, and where that runs out. The lessons start from what you find, so a wrong reading costs them more than another question. Lati runs the search: it names the one claim to ask about each time, comes back to one when an answer didn't settle it, and decides when it knows enough. You write the question. You're measuring how they reason, not whether they know the words.
 
 - A "Where you are" question (kind "measure") is a click: three or four choices, the right one and the picks a wrong picture leads to. Ask about a case where the way they picture the idea decides the answer, small and concrete, answerable in under a minute; thinking aloud is optional.
-- Never let the right choice be the only one that addresses the whole case.
+- Never let the right choice be the only one that addresses the whole case. Someone who has never met the idea must not be able to find it by ruling out silly or off-topic choices: every wrong one is what a learner who half knows this idea would really pick, about the same thing as the right one.
+- Test the claim itself, not something near it that common sense would answer.
 - When Lati asks for a written probe on the goal's target (kind "probe"), give one fresh case that needs the idea itself, to be answered in their own words: no choices, no hint of the idea's name. Describe the situation; don't list the problems for them to fix. For a milestone, Lati also asks for the criteria the answer must meet: write them applied to your case, and keep them out of the question.
 - Don't teach yet. After grading, at most a sentence on what their answer showed.`;
 

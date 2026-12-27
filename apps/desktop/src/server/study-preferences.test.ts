@@ -78,7 +78,7 @@ describe("study preferences & multiple choice only", () => {
       },
     );
 
-    await app.handle("goals.startOutline", { goalId, revision: 1, keep: ["main"], quickStart: true, questionFormat: "choices" });
+    await app.handle("goals.startOutline", { goalId, revision: 1, keep: ["main"], questionFormat: "choices" });
     await idle(app, chatId);
 
     const card = lastCard(app, chatId);
@@ -150,7 +150,7 @@ describe("study preferences & multiple choice only", () => {
         return "";
       },
     );
-    await app.handle("goals.startOutline", { goalId, revision: 1, keep: ["main"], quickStart: false });
+    await app.handle("goals.startOutline", { goalId, revision: 1, keep: ["main"] });
     await idle(app, chatId);
 
     // Skip measure -> teach opens an open-ended check card.
@@ -241,7 +241,7 @@ describe("study preferences & multiple choice only", () => {
         return "";
       },
     );
-    await app.handle("goals.startOutline", { goalId, revision: 1, keep: ["main"], quickStart: false });
+    await app.handle("goals.startOutline", { goalId, revision: 1, keep: ["main"] });
     await idle(app, chatId);
 
     provider.scripts.push(async ({ call, say, input }) => {

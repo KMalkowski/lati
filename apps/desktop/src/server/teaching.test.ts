@@ -10,6 +10,7 @@ describe("engine: the learning loop", () => {
     const { app, provider } = setup();
     const { chatId, goalId, ids } = seedTree(app.repo, { at: "measure", milestones: ["Routing"], ideas: { Packets: ["Routing"], Bits: ["Packets"] } });
     const { Routing: routing, Packets: packets, Bits: bits } = ids as { Routing: string; Packets: string; Bits: string };
+    addAnswer(app.repo, goalId, bits, "measure", "correct");
     provider.scripts.push(async ({ call }) => {
       await expect(call("ask", { kind: "measure", choices: ["Forwards", "Stores", "Drops"], question: "What does a router do?", claimIds: [routing], modelSolution: "Forwards" })).rejects.toThrow(/this claim alone/);
       await expect(call("ask", { kind: "measure", question: "How does data travel?", claimIds: [packets], modelSolution: "Yes" })).rejects.toThrow(/choices/);
@@ -255,6 +256,7 @@ describe("engine: the learning loop", () => {
   it("leaves a card ungraded when the job fails after grading, so Retry works", async () => {
     const { app, provider } = setup();
     const { chatId, goalId, ids } = seedTree(app.repo, { at: "measure", milestones: ["Z"], ideas: { ZBase: ["Z"] } });
+    addAnswer(app.repo, goalId, ids.ZBase!, "measure", "wrong");
     provider.scripts.push(async ({ call }) => {
       await call("ask", measureCard(ids.ZBase!));
       return "";
@@ -270,7 +272,7 @@ describe("engine: the learning loop", () => {
     app.engine.answerCard(chatId, card.id, answer(5));
     await idle(app, chatId);
     expect(app.repo.findCard(chatId, card.id)!.card.verdict).toBeNull();
-    expect(app.repo.evidence(ids.ZBase!)).toHaveLength(0);
+    expect(app.repo.evidence(ids.ZBase!)).toHaveLength(1);
     expect(app.repo.providerSession(chatId)).toBeNull();
 
     provider.scripts.push(async ({ call, input }) => {
@@ -381,6 +383,7 @@ describe("engine: the learning loop", () => {
   it("keeps a failed learning step retryable across a restart, even after a failed side question", async () => {
     const { app, provider, dir } = setup();
     const { chatId, goalId, ids } = seedTree(app.repo, { at: "measure", milestones: ["W"], ideas: { WBase: ["W"] } });
+    addAnswer(app.repo, goalId, ids.WBase!, "measure", "wrong");
     provider.scripts.push(async ({ call }) => {
       await call("ask", measureCard(ids.WBase!));
       return "";
@@ -1403,22 +1406,22 @@ describe("engine: the learning loop", () => {
   });
 
   it("stops measuring after the question budget, and teaches the rest from the bottom", async () => {
-    for (const asked of [5, 6]) {
+    for (const asked of [11, 12]) {
       const { app, provider } = setup();
-      const { chatId, goalId, claims } = measuringGoal(app, Array.from({ length: 9 }, (_, i) => `N${i}`));
+      const { chatId, goalId, claims } = measuringGoal(app, Array.from({ length: 15 }, (_, i) => `N${i}`));
       for (let i = 1; i <= asked; i++) {
         app.repo.insertMessage(chatId, "tutor", [{ type: "card", card: { ...seededCard(`Q${i}`, "measure", claims[i]!), answer: answer(5, ""), verdict: "wrong", targetId: claims[0]! } }]);
         addAnswer(app.repo, goalId, claims[i]!, "measure", "wrong");
       }
-      provider.scripts.push(asked < 6 ? async ({ call, input }) => {
+      provider.scripts.push(asked < 12 ? async ({ call, input }) => {
         await call("ask", measureCard(/claimIds \["(\w+)"\]/.exec(input.prompt)![1]!));
         return "";
-      } : teachIdea(() => claims[8]!));
+      } : teachIdea(() => claims[14]!));
       app.engine.retry(chatId);
       await idle(app, chatId);
-      expect(app.repo.goal(goalId)!.stage).toBe(asked < 6 ? "measure" : "teach");
+      expect(app.repo.goal(goalId)!.stage).toBe(asked < 12 ? "measure" : "teach");
       expect(provider.prompts).toHaveLength(1);
-      expect(lastCard(app, chatId)).toMatchObject({ kind: asked < 6 ? "measure" : "check", verdict: null });
+      expect(lastCard(app, chatId)).toMatchObject({ kind: asked < 12 ? "measure" : "check", verdict: null });
     }
   });
 
@@ -1481,6 +1484,28 @@ describe("engine: the learning loop", () => {
     expect([...app.repo.knownSet(claims)]).toEqual([t]);
   });
 
+  it("comes back to an idea an unsure answer left open, with the earlier question to steer away from", async () => {
+    const { app, provider } = setup();
+    const { chatId, claims } = measuringGoal(app, ["T", "A"]);
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", { ...measureCard(claims[1]!), question: "The first case?" });
+      return "";
+    });
+    app.engine.retry(chatId);
+    await idle(app, chatId);
+    provider.scripts.push(async ({ call }) => {
+      const res = await call("grade", { cardId: lastCard(app, chatId).id, verdict: "correct" });
+      expect(res).toContain(`claimIds ["${claims[1]}"]`);
+      expect(res).toContain("Ask about a different case");
+      expect(res).toContain("- The first case?");
+      await call("ask", { ...measureCard(claims[1]!), question: "Another case?" });
+      return "";
+    });
+    app.engine.answerCard(chatId, lastCard(app, chatId).id, { ...answer(3, ""), choice: "This" });
+    await idle(app, chatId);
+    expect(lastCard(app, chatId)).toMatchObject({ kind: "measure", question: "Another case?", answer: null });
+  });
+
   it("treats a right guess as a miss for the search", async () => {
     const { app, provider } = setup();
     const { chatId, claims } = measuringGoal(app);
@@ -1527,9 +1552,9 @@ describe("engine: the learning loop", () => {
   it("still asks a milestone's written probe that the last click makes due, past the question budget", async () => {
     const { app, provider } = setup();
     const { chatId, goalId, claims } = measuringGoal(app);
-    const [t, a, b] = claims as [string, string, string];
-    addAnswer(app.repo, goalId, b, "measure", "correct");
-    for (let i = 0; i < 5; i++) {
+    const [t, a, b, c] = claims as [string, string, string, string];
+    for (const id of [b, c]) addAnswer(app.repo, goalId, id, "measure", "correct");
+    for (let i = 0; i < 11; i++) {
       app.repo.insertMessage(chatId, "tutor", [{ type: "card", card: { ...seededCard(`Q${i}`, "measure", b), answer: answer(5, ""), verdict: "correct", targetId: t } }]);
     }
     provider.scripts.push(async ({ call }) => {

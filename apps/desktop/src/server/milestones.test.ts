@@ -435,7 +435,7 @@ describe("tree goals: an outline, milestones one at a time, a final task", () =>
     goalId = (await treeGoal(app, provider, "Learn S", [milestone("a", "Alpha"), milestone("b", "Beta"), milestone("c", "Gamma", ["b"])])).goalId;
     const chatId = app.repo.goal(goalId)!.chatId;
     await idle(app, chatId);
-    expect(app.goal(goalId)!.measure).toEqual({ asked: 1, more: 0 });
+    expect(app.goal(goalId)!.measure).toEqual({ asked: 1, more: 1 });
     await expect(app.handle("goals.milestone", { goalId, key: "b", action: "start" })).rejects.toThrow(/open question/);
     await expect(app.handle("goals.milestone", { goalId, key: "c", action: "start" })).rejects.toThrow(/comes after others/);
     await app.handle("goals.milestone", { goalId, key: "b", action: "drop" });

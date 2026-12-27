@@ -12,7 +12,7 @@ export function premiseLimit(input: { proposals: number; backgroundLevels: numbe
   return null;
 }
 
-export const MAX_MEASURE_QUESTIONS = 6;
+export const MAX_MEASURE_QUESTIONS = 12;
 export const MAX_TURNS_PER_JOB = 4;
 
 export interface EvidenceLike {
@@ -22,7 +22,7 @@ export interface EvidenceLike {
   cardKind?: string | null;
 }
 
-// A "Where you are" click places an idea in its goal; it never makes it known.
+// "Where you are" clicks place ideas in their goal; they never make one known.
 export const isMeasureClick = (e: { cardKind?: string | null }) => e.cardKind === "measure";
 
 const VERDICT_TYPES = new Set<EvidenceType>([

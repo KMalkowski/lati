@@ -55,7 +55,7 @@ async function startGoal(app: LatiApp, provider: FakeProvider, ms: MilestoneSpec
   const chatId = app.engine.createGoal("Learn it");
   await idle(app, chatId);
   const goal = app.repo.goal(app.repo.chat(chatId)!.goalId!)!;
-  await app.handle("goals.startOutline", { goalId: goal.id, revision: goal.outlineRevision, keep: ms.map((m) => m.key), quickStart: true, questionFormat: opts.choices ? "choices" : "mixed" });
+  await app.handle("goals.startOutline", { goalId: goal.id, revision: goal.outlineRevision, keep: ms.map((m) => m.key), questionFormat: opts.choices ? "choices" : "mixed" });
   await idle(app, chatId);
   return { chatId, goalId: goal.id };
 }

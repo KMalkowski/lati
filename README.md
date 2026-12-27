@@ -51,7 +51,7 @@ LATI_WEB_PUBLIC_ORIGIN=https://<computer>.<tailnet>.ts.net pnpm web
 
 Today reopens the most recently viewed active goal. Choose another goal or start a review of up to three due ideas. A session defaults to three graded questions (adjustable to one, three, five or ten). Finish at any time to see what went well and what is worth revisiting.
 
-On a new outline, short placement starts checked (at most two multiple-choice questions per milestone, deferring written tests to teaching). Uncheck it for full placement. A first response can appear while the tutor prepares a follow-up; it becomes part of the record only when the step succeeds.
+Each milestone starts by finding where you are: up to 12 quick questions, fewer when your answers settle it early. Skip them at any time to start from the basics. A first response can appear while the tutor prepares a follow-up; it becomes part of the record only when the step succeeds.
 
 Attach a PDF, picture, Markdown or text file when creating a goal. Text extraction runs locally (including OCR on scans on macOS). Only the reviewed excerpt, up to 16,000 characters from at most 40 PDF pages, is saved with the goal and shared with the tutor.
 

@@ -21,9 +21,10 @@ describe("where you are: clicks place, written answers settle", () => {
 
   /** B held, A only clicked through, and T out of rechecks: A's ladder probe comes next. */
   function ladderDue(app: LatiApp) {
-    const g = goalWith(app, "teach");
-    g.answered(g.b, "check", "correct");
+    const g = goalWith(app, "measure");
     g.answered(g.a, "measure", "correct");
+    endQuestions(app.repo, g.goalId);
+    g.answered(g.b, "check", "correct");
     for (let i = 0; i < 3; i++) g.answered(g.t, "check", "wrong");
     return g;
   }
@@ -107,8 +108,9 @@ describe("where you are: clicks place, written answers settle", () => {
   it("ladders the highest placed parts first, then in draft order", async () => {
     const { app, provider } = setup();
     // C is under T directly and under B, so it's the deepest of the three, though drafted first.
-    const { chatId, goalId, ids } = seedTree(app.repo, { at: "teach", ideas: { C: ["T", "B"], B: ["T"], A: ["T"] } });
+    const { chatId, goalId, ids } = seedTree(app.repo, { at: "measure", ideas: { C: ["T", "B"], B: ["T"], A: ["T"] } });
     for (const name of ["C", "B", "A"]) addAnswer(app.repo, goalId, ids[name]!, "measure", "correct");
+    endQuestions(app.repo, goalId);
     for (let i = 0; i < 3; i++) addAnswer(app.repo, goalId, ids.T!, "check", "wrong");
     for (const name of ["B", "A", "C"]) {
       expect(await nextStep(app, provider, chatId)).toEqual({ kind: "probe", claimId: ids[name] });
@@ -120,7 +122,7 @@ describe("where you are: clicks place, written answers settle", () => {
     const { app, provider } = setup();
     // T1 rests on A, A on B; T2 needs B directly.
     const two = seedTree(app.repo, { at: "measure", milestones: ["T1", "T2"], ideas: { A: ["T1"], B: ["A", "T2"] } });
-    addAnswer(app.repo, two.goalId, two.ids.A!, "measure", "correct");
+    for (let i = 0; i < 2; i++) addAnswer(app.repo, two.goalId, two.ids.A!, "measure", "correct");
     addAnswer(app.repo, two.goalId, two.ids.T1!, "probe", "wrong");
     endQuestions(app.repo, two.goalId);
     expect(await nextStep(app, provider, two.chatId)).toEqual({ kind: "teach", claimId: two.ids.T1 });
@@ -137,13 +139,13 @@ describe("where you are: clicks place, written answers settle", () => {
     app.repo.logGoalChange(aside.goalId, aside.ids.UB!, "unparked", null);
     expect(await nextStep(app, provider, aside.chatId)).toEqual({ kind: "teach", claimId: aside.ids.UB });
 
-    // X sat only under the placed VA when teaching started; a link made since puts it under VB.
+    // The answers on VA vouch for X under it, so a link made since, putting X under VB too, doesn't bring it back.
     const linked = seedTree(app.repo, { at: "measure", milestones: ["V"], ideas: { VA: ["V"], VB: ["V"], X: ["VA"] } });
-    addAnswer(app.repo, linked.goalId, linked.ids.VA!, "measure", "correct");
+    for (let i = 0; i < 2; i++) addAnswer(app.repo, linked.goalId, linked.ids.VA!, "measure", "correct");
     addAnswer(app.repo, linked.goalId, linked.ids.V!, "probe", "wrong");
     endQuestions(app.repo, linked.goalId);
     app.repo.insertEdge(linked.ids.X!, linked.ids.VB!, null);
-    expect(await nextStep(app, provider, linked.chatId)).toEqual({ kind: "teach", claimId: linked.ids.X });
+    expect(await nextStep(app, provider, linked.chatId)).toEqual({ kind: "probe", claimId: linked.ids.VB });
   });
 
   it("teaches a premise proposed mid-Teach to a beginner, never probing it cold", async () => {

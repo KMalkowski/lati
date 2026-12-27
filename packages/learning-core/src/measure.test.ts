@@ -1,99 +1,56 @@
 import { describe, expect, it } from "vitest";
-import type { GoalClaimState } from "./learning.ts";
-import { bracket, pickMeasure, probeDue, type MeasurePick } from "./measure.ts";
+import { MAX_MEASURE_QUESTIONS, type GoalClaimState } from "./learning.ts";
+import { beliefs, bracket, pickMeasure, placeIdeas, probeDue, type Click } from "./measure.ts";
 
 const e = (premiseId: string, claimId: string) => ({ premiseId, claimId });
 
-const UX = (() => {
-  const rests: Record<string, string[]> = {
-    visual: ["hier", "space", "system", "type", "color"],
-    ux: ["flow", "recog", "feedback", "errors", "observe"],
-    type: ["hier", "system"],
-    color: ["diff", "system"],
-    recog: ["wm"],
-    flow: ["tasks", "steps"],
-    feedback: ["tasks"],
-    errors: ["tasks", "wm"],
-    observe: ["tasks"],
-    hier: ["attn", "diff"],
-    system: ["space", "expect"],
-    steps: ["attn", "tasks", "wm"],
-    diff: ["attn"],
-    space: ["prox"],
-    expect: [],
-    tasks: [],
-    wm: [],
-    attn: [],
-    prox: [],
-  };
-  const ids = Object.keys(rests);
-  const edges = Object.entries(rests).flatMap(([c, ps]) => ps.map((p) => e(p, c)));
-  return { ids, edges, targets: new Set(["visual", "ux"]), rests };
-})();
+/** The milestone of the chat that was placed by two unsure clicks. */
+const RESTS: Record<string, string[]> = {
+  milestone: ["manual", "gc", "rust", "views", "origins", "linear"],
+  manual: ["dangling"],
+  gc: ["dangling"],
+  rust: ["ownership", "aliasing"],
+  views: ["ownership", "aliasing"],
+  origins: ["dangling", "ownership"],
+  linear: ["ownership"],
+  ownership: ["stack"],
+  aliasing: ["dangling", "race"],
+  dangling: ["stack"],
+  race: [],
+  stack: [],
+};
+const graph = { ids: Object.keys(RESTS), edges: Object.entries(RESTS).flatMap(([c, ps]) => ps.map((p) => e(p, c))), targets: new Set(["milestone"]) };
 
 const fresh = (ids: string[], targets: Set<string>): GoalClaimState[] =>
   ids.map((claimId) => ({ claimId, target: targets.has(claimId), known: false, parked: false }));
 
-type Picker = (input: Parameters<typeof pickMeasure>[0]) => MeasurePick | null;
-
-const shallowFirst: Picker = ({ claims, edges, tally }) => {
-  const b = bracket(claims, edges);
-  const targets = claims.filter((c) => c.target && !c.known && !c.parked);
-  const order = new Map(claims.map((c, i) => [c.claimId, i]));
-  const byId = new Map(claims.map((c) => [c.claimId, c]));
-  const best: { id: string; t: string; d: number; cards: number; at: number; tAt: number }[] = [];
-  for (const t of targets) {
-    const depth = new Map<string, number>([[t.claimId, 0]]);
-    const queue = [t.claimId];
-    while (queue.length > 0) {
-      const id = queue.shift()!;
-      const c = byId.get(id)!;
-      if (id !== t.claimId && (c.known || c.parked || c.placed)) continue;
-      for (const ed of edges) if (ed.claimId === id && !depth.has(ed.premiseId) && b.needed.has(ed.premiseId)) {
-        depth.set(ed.premiseId, depth.get(id)! + 1);
-        queue.push(ed.premiseId);
-      }
+function measure(over: { ids: string[]; edges: ReturnType<typeof e>[]; targets: Set<string> }, answer: (id: string, nth: number) => Click, cap = MAX_MEASURE_QUESTIONS) {
+  const clicks = new Map<string, Click[]>();
+  const asked: string[] = [];
+  for (;;) {
+    const placed = placeIdeas(over.ids.filter((id) => !over.targets.has(id)).map((claimId) => ({ claimId, known: false, clicks: clicks.get(claimId) ?? [] })), over.edges);
+    const claims = fresh(over.ids, over.targets).map((c) => ({ ...c, placed: !!placed.get(c.claimId)?.held, missed: !!placed.get(c.claimId)?.missed }));
+    const next = asked.length < cap ? pickMeasure(claims, over.edges, placed) : null;
+    if (!next) {
+      const { covered, unresolved } = bracket(claims, over.edges);
+      return { asked, unresolved, reliedOn: new Set([...claims.filter((c) => c.placed).map((c) => c.claimId), ...covered]) };
     }
-    for (const [id, d] of depth) if (b.unresolved.has(id)) best.push({ id, t: t.claimId, d, cards: tally.get(t.claimId)?.cards ?? 0, at: order.get(id)!, tAt: order.get(t.claimId)! });
+    const before = clicks.get(next) ?? [];
+    clicks.set(next, [...before, answer(next, before.length)]);
+    asked.push(next);
   }
-  best.sort((a, b2) => a.cards - b2.cards || a.tAt - b2.tAt || a.d - b2.d || a.at - b2.at);
-  return best[0] ? { claimId: best[0].id, targetId: best[0].t } : null;
-};
-
-function simulate(picker: Picker, holds: Set<string>, cap = 6) {
-  let claims = fresh(UX.ids, UX.targets);
-  const probed = new Set<string>();
-  const tally = new Map<string, { cards: number; passes: number; misses: number }>();
-  let clicks = 0;
-  for (let guard = 0; guard < 50; guard++) {
-    const due = probeDue(claims, UX.edges, probed);
-    if (due) {
-      probed.add(due);
-      const pass = holds.has(due);
-      claims = claims.map((c) => (c.claimId === due ? { ...c, known: pass, missed: !pass } : c));
-      continue;
-    }
-    if (clicks >= cap) break;
-    const next = picker({ claims, edges: UX.edges, tally });
-    if (!next) break;
-    clicks++;
-    const pass = holds.has(next.claimId);
-    const t = tally.get(next.targetId) ?? { cards: 0, passes: 0, misses: 0 };
-    tally.set(next.targetId, { cards: t.cards + 1, passes: t.passes + (pass ? 1 : 0), misses: t.misses + (pass ? 0 : 1) });
-    claims = claims.map((c) => (c.claimId === next.claimId ? { ...c, placed: pass, missed: !pass } : c));
-  }
-  const b = bracket(claims, UX.edges);
-  return { clicks, untested: b.unresolved.size, above: b.above.size, reached: [...UX.targets].filter((t) => claims.find((c) => c.claimId === t)!.known) };
 }
+
+const honest = (holds: ReadonlySet<string>) => (id: string): Click => ({ pass: holds.has(id), confidence: 5 });
 
 function allStates(): Set<string>[] {
   const out: Set<string>[] = [];
-  const order = UX.ids.toReversed();
+  const order = graph.ids.slice(1).toReversed();
   const walk = (i: number, held: Set<string>) => {
     if (i === order.length) return void out.push(new Set(held));
     const id = order[i]!;
     walk(i + 1, held);
-    if (UX.rests[id]!.every((p) => held.has(p))) {
+    if (RESTS[id]!.every((p) => held.has(p))) {
       held.add(id);
       walk(i + 1, held);
       held.delete(id);
@@ -104,27 +61,34 @@ function allStates(): Set<string>[] {
 }
 
 describe("bracketing the learner's edge", () => {
-  it("bisects a chain: at most ⌈log₂(n+1)⌉ clicks to find the edge wherever it is", () => {
-    for (const n of [3, 4, 7]) {
-      const ids = ["T", ...Array.from({ length: n }, (_, i) => `c${i + 1}`)];
-      const edges = ids.slice(1).map((id, i) => e(id, ids[i]!));
-      const bound = Math.ceil(Math.log2(n + 1));
-      for (let edge = 0; edge <= n; edge++) {
-        const holds = new Set(ids.slice(edge + 1));
-        let claims = fresh(ids, new Set(["T"]));
-        const tally = new Map<string, { cards: number; passes: number; misses: number }>();
-        let clicks = 0;
-        for (let next = pickMeasure({ claims, edges, tally }); next; next = pickMeasure({ claims, edges, tally })) {
-          clicks++;
-          const pass = holds.has(next.claimId);
-          const t = tally.get("T") ?? { cards: 0, passes: 0, misses: 0 };
-          tally.set("T", { cards: t.cards + 1, passes: t.passes + (pass ? 1 : 0), misses: t.misses + (pass ? 0 : 1) });
-          claims = claims.map((c) => (c.claimId === next.claimId ? { ...c, placed: pass, missed: !pass } : c));
-        }
-        expect(clicks).toBeLessThanOrEqual(bound);
-        expect(bracket(claims, edges).unresolved.size).toBe(0);
-      }
+  it("finds the edge of a chain wherever it is, without asking about everything", () => {
+    const ids = ["T", ...Array.from({ length: 8 }, (_, i) => `c${i + 1}`)];
+    const chain = { ids, edges: ids.slice(1).map((id, i) => e(id, ids[i]!)), targets: new Set(["T"]) };
+    let total = 0;
+    for (let edge = 0; edge <= 8; edge++) {
+      const holds = new Set(ids.slice(edge + 1));
+      const found = measure(chain, honest(holds));
+      expect(found.reliedOn).toEqual(holds);
+      total += found.asked.length;
     }
+    expect(total / 9).toBeLessThan(6);
+  });
+
+  it("reads each idea exactly as a count over every possible state of knowledge would", () => {
+    const edges = [e("a", "b"), e("a", "c"), e("b", "d"), e("c", "d"), e("x", "d")];
+    const odds = new Map([["a", 1], ["b", 4.5], ["c", 0.125], ["d", 2], ["x", 1]]);
+    const ids = [...odds.keys()];
+    let all = 0;
+    const held = new Map(ids.map((id) => [id, 0]));
+    for (let mask = 0; mask < 2 ** ids.length; mask++) {
+      const has = (id: string) => (mask & (1 << ids.indexOf(id))) !== 0;
+      const ready = (id: string) => edges.every((l) => l.claimId !== id || has(l.premiseId));
+      if (ids.some((id) => has(id) && !ready(id))) continue;
+      const w = ids.reduce((p, id) => p * (has(id) ? 0.7 * odds.get(id)! : ready(id) ? 0.3 : 1), 1);
+      all += w;
+      for (const id of ids) if (has(id)) held.set(id, held.get(id)! + w);
+    }
+    for (const [id, p] of beliefs(odds, edges)) expect(p).toBeCloseTo(held.get(id)! / all, 10);
   });
 
   it("never asks about a target, and a miss marks what rests on it as past the edge", () => {
@@ -133,7 +97,7 @@ describe("bracketing the learner's edge", () => {
     const b = bracket(claims, edges);
     expect(b.above).toEqual(new Set(["A", "T"]));
     expect(b.unresolved.size).toBe(0);
-    expect(pickMeasure({ claims, edges, tally: new Map() })).toBeNull();
+    expect(pickMeasure(claims, edges, new Map())).toBeNull();
   });
 
   it("stops at a placed claim: what's under it is covered, not asked, not planned", () => {
@@ -143,7 +107,7 @@ describe("bracketing the learner's edge", () => {
     expect(b.unresolved.size).toBe(0);
   });
 
-  it("is due to probe a target only on a placed direct part, never on a leaf pass or with a direct miss", () => {
+  it("is due to probe a target only once half its direct parts are held, never on a leaf pass or with a direct miss", () => {
     const edges = [e("A", "T"), e("B", "A")];
     const base = fresh(["T", "A", "B"], new Set(["T"]));
     expect(probeDue(base, edges, new Set())).toBeNull();
@@ -152,32 +116,50 @@ describe("bracketing the learner's edge", () => {
     expect(probeDue(base.map((c) => (c.claimId === "A" ? { ...c, placed: true } : c)), edges, new Set(["T"]))).toBeNull();
     expect(probeDue(base.map((c) => (c.claimId === "A" ? { ...c, known: true } : c)), edges, new Set())).toBe("T");
     expect(probeDue(fresh(["T"], new Set(["T"])), [], new Set())).toBeNull();
+    const wide = [e("A", "T"), e("B", "T"), e("C", "T")];
+    const held = (...ids: string[]) => fresh(["T", "A", "B", "C"], new Set(["T"])).map((c) => (ids.includes(c.claimId) ? { ...c, placed: true } : c));
+    expect(probeDue(held("A"), wide, new Set())).toBeNull();
+    expect(probeDue(held("A", "B"), wide, new Set())).toBe("T");
   });
 
-  it("on the reported chat's graph: the expert settles both targets in writing after a few clicks", () => {
-    const expert = simulate(pickMeasure, new Set(UX.ids));
-    expect(expert.reached).toEqual(["visual", "ux"]);
-    expect(expert.clicks).toBeLessThanOrEqual(3);
-  });
-
-  it("on the reported chat's graph: fewer untested than shallow-first on average, never worse by more than 2, and strictly better at the bottom", () => {
+  it("never relies on an idea they don't hold when every answer is honest, and leaves little unasked", () => {
     const states = allStates();
-    expect(states.length).toBe(1617);
-    let sumB = 0;
-    let sumS = 0;
-    const losses: { holds: string[]; bisect: number; shallow: number }[] = [];
+    let unasked = 0;
     for (const holds of states) {
-      const b = simulate(pickMeasure, holds).untested;
-      const s = simulate(shallowFirst, holds).untested;
-      sumB += b;
-      sumS += s;
-      if (b > s) losses.push({ holds: [...holds].toSorted(), bisect: b, shallow: s });
+      const found = measure(graph, honest(holds));
+      expect([...found.reliedOn].filter((id) => !holds.has(id))).toEqual([]);
+      unasked += found.unresolved.size;
     }
-    expect(sumB).toBeLessThan(sumS);
-    expect(losses).toEqual([]);
-    const knowsNothing = new Set<string>();
-    const leavesOnly = new Set(["attn", "tasks", "wm", "prox", "expect"]);
-    expect(simulate(pickMeasure, knowsNothing).untested).toBeLessThan(simulate(shallowFirst, knowsNothing).untested);
-    expect(simulate(pickMeasure, leavesOnly).untested).toBeLessThan(simulate(shallowFirst, leavesOnly).untested);
-  }, 20_000);
+    expect(unasked / states.length).toBeLessThan(2);
+  });
+
+  describe("on the chat that was placed by two unsure clicks", () => {
+    it("two right but unsure clicks near the top don't stand in for the basics", () => {
+      const right: Click[] = [{ pass: true, confidence: 3 }];
+      const placed = placeIdeas(
+        graph.ids.slice(1).map((claimId) => ({ claimId, known: false, clicks: claimId === "manual" || claimId === "aliasing" ? right : [] })),
+        graph.edges,
+      );
+      expect([...placed].filter(([, p]) => p.held)).toEqual([]);
+    });
+
+    it("finds the missing base under someone who gets the famous parts right", () => {
+      const found = measure(graph, (id) => ({ pass: ["manual", "aliasing", "gc", "race"].includes(id), confidence: 3 }));
+      expect(found.asked).toContain("stack");
+      expect(found.reliedOn.has("stack")).toBe(false);
+      expect(found.reliedOn.has("dangling")).toBe(false);
+    });
+
+    it("recovers from one slip by an expert", () => {
+      const found = measure(graph, (id, nth) => ({ pass: !(id === "ownership" && nth === 0), confidence: 5 }));
+      expect(found.asked.filter((id) => id === "ownership")).toHaveLength(2);
+      expect(found.reliedOn.has("stack")).toBe(true);
+    });
+
+    it("takes \"I don't know\" at its word, and a wrong pick on a basic idea twice", () => {
+      const asked = (confidence: number | null) => measure(graph, () => ({ pass: false, confidence })).asked;
+      expect(new Set(asked(null)).size).toBe(asked(null).length);
+      expect(asked(5).length).toBeGreaterThan(asked(null).length);
+    });
+  });
 });

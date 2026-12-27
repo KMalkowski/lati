@@ -165,4 +165,16 @@ describe("paired browsers", () => {
     expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
     expect((await fetch(url + "/lati.db")).status).toBe(404);
   });
+
+  it("serves the visual's page with rules of its own, framed only by the app", async () => {
+    writeFileSync(path.join(dir, "index.html"), `<head><meta http-equiv="Content-Security-Policy" content="frame-src lati-visual:" /></head>`);
+    writeFileSync(path.join(dir, "visual-frame.html"), "<p>frame</p>");
+    expect(await (await fetch(url)).text()).toContain(`content="frame-src 'self'"`);
+    const frame = await fetch(url + "/visual-frame.html");
+    expect(await frame.text()).toBe("<p>frame</p>");
+    const rules = frame.headers.get("content-security-policy")!;
+    expect(rules).toContain("default-src 'none'; script-src 'unsafe-inline'");
+    expect(rules).toContain("sandbox allow-scripts; frame-ancestors 'self'");
+    expect(rules).not.toContain("script-src 'self'");
+  });
 });

@@ -1,6 +1,6 @@
 import { DEFAULT_PROMPTS } from "../../../../packages/learning-core/src/prompts.ts";
 import { describe, expect, it } from "vitest";
-import { barScale, hasBirthdayExample, lessonParts, lessonVisuals, nearestPoint, pairDiagram, parseVisual } from "./visual.ts";
+import { barScale, hasBirthdayExample, HTML_LIMIT, HTML_REJECTED, lessonParts, lessonVisuals, nearestPoint, pairDiagram, parseHtmlVisual, parseVisual } from "./visual.ts";
 
 describe("lesson illustrations", () => {
   const visual = { type: "series", title: "Speed", x: "s", y: "m", points: [[0, 0], [1, 3]] };
@@ -23,6 +23,38 @@ describe("lesson illustrations", () => {
       expect(parseVisual(JSON.stringify(data))).toEqual(data);
       expect(parseVisual(JSON.stringify({ ...data, steps: [[1,2], [3,4]] }))).toBeNull();
     }
+  });
+});
+
+describe("tutor-written pages", () => {
+  const html = '<title>Slope of a line</title>\n<input type="range" id="m">\n<script>document.title = `x`;</script>';
+  const fenced = "Before\n```lati-html\n" + html + "\n```\nAfter";
+
+  it("takes a closed block out of the lesson and names it by its title", () => {
+    expect(lessonParts(fenced)).toEqual(["Before\n", { type: "html", title: "Slope of a line", html: html + "\n" }, "\nAfter"]);
+    expect(parseHtmlVisual("<p>Hi</p>")?.title).toBe("Interactive visual");
+    expect(lessonVisuals(fenced)).toHaveLength(1);
+  });
+
+  it("never shows markup while the block streams in", () => {
+    for (let end = 0; end <= fenced.length; end++) {
+      const text = lessonParts(fenced.slice(0, end), true).filter((part) => typeof part === "string").join("");
+      expect(text, `after ${end} characters`).not.toMatch(/<|script|range/);
+    }
+    expect(lessonParts("Before\n```lati-html\n<p>Hal", true)).toEqual(["Before\nPreparing a visual…"]);
+  });
+
+  it("replaces a block that is too large, empty or cut off with a short note", () => {
+    const large = "```lati-html\n" + "x".repeat(HTML_LIMIT + 1) + "\n```";
+    expect(lessonParts("Before\n" + large + "\nAfter")).toEqual(["Before\n", HTML_REJECTED, "\nAfter"]);
+    expect(lessonParts("```lati-html\n \n```")).toEqual([HTML_REJECTED]);
+    expect(lessonParts("Before\n```lati-html\n<p>Half")).toEqual(["Before\n" + HTML_REJECTED]);
+  });
+
+  it("leaves the fixed figures working next to it", () => {
+    const series = { type: "series", title: "Speed", x: "s", y: "m", points: [[0, 0], [1, 3]] };
+    const parts = lessonParts("```lati\n" + JSON.stringify(series) + "\n```\n" + fenced);
+    expect(parts.filter((part) => typeof part !== "string").map((part) => part.type)).toEqual(["series", "html"]);
   });
 });
 

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Lati visual</title>
+  </head>
+  <body>
+    <script>
+      // The page that embeds this hands over one document. Writing it here keeps the rules above in force for it.
+      addEventListener("message", function receive(event) {
+        if (event.source !== parent || !event.data || event.data.lati !== "document" || typeof event.data.html !== "string") return;
+        removeEventListener("message", receive);
+        document.open();
+        document.write(event.data.html);
+        document.close();
+      });
+      parent.postMessage({ lati: "ready" }, "*");
+    </script>
+  </body>
+</html>

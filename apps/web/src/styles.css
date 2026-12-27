@@ -710,3 +710,72 @@ textarea:focus-visible, input:focus-visible, select:focus-visible {
   from { max-height: 350px; }
   to { max-height: 32px; opacity: 0; }
 }
+
+/* A tutor-written visual. One <dialog> shows it in the lesson and full screen, so its frame is never moved or reloaded. */
+.html-visual {
+  position: static;
+  display: block;
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  overflow: visible;
+}
+.html-visual-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 20px;
+  border-radius: 16px;
+  background: var(--color-raised);
+}
+.html-visual-frame {
+  position: relative;
+}
+.html-visual-frame iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+}
+.html-visual:modal {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  height: 100%;
+  /* Clear of the window buttons on the Mac. */
+  padding: 44px 32px 32px;
+  background: rgb(0 0 0 / 0.25);
+  -webkit-app-region: no-drag;
+}
+.html-visual::backdrop {
+  background: none;
+}
+.html-visual:modal .html-visual-panel {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.html-visual:modal .html-visual-frame {
+  flex: 1;
+  min-height: 0;
+  height: auto !important;
+}
+@media (prefers-color-scheme: dark) {
+  .html-visual:modal {
+    background: rgb(0 0 0 / 0.45);
+  }
+}
+@media (max-width: 767px) {
+  .html-visual:modal {
+    padding: 0;
+  }
+  .html-visual:modal .html-visual-panel {
+    border-radius: 0;
+    padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  }
+}

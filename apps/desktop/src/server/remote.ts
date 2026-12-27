@@ -6,6 +6,7 @@ import { Effect } from "effect";
 import { z } from "zod";
 import type { DeviceStatus, RpcMethod, ServerEvent } from "@lati/contracts";
 import type { LatiApp } from "./app.ts";
+import { VISUAL_FRAME_PATH, readVisualFrame, servedIndex, visualFrameHeaders } from "./visual-frame.ts";
 
 // New desktop methods stay private until explicitly reviewed here.
 const allowed = new Set<string>([
@@ -211,7 +212,14 @@ export class RemoteServer {
     if (url === "/" || url === "/index.html") {
       const html = await readFile(path.join(this.webDir, "index.html"), "utf8");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(html.replace("<head>", '<head><meta name="lati-client" content="remote"><link rel="manifest" href="/lati.webmanifest"><link rel="apple-touch-icon" href="/lati.png">'));
+      res.end(servedIndex(html).replace("<head>", '<head><meta name="lati-client" content="remote"><link rel="manifest" href="/lati.webmanifest"><link rel="apple-touch-icon" href="/lati.png">'));
+      return;
+    }
+    if (url === VISUAL_FRAME_PATH) {
+      const frame = await readVisualFrame(this.webDir).catch(() => null);
+      if (!frame) return json(res, 404, {});
+      res.writeHead(200, visualFrameHeaders(true));
+      res.end(frame);
       return;
     }
     const mime = types[path.extname(url)];

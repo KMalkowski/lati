@@ -2,9 +2,11 @@ import { useState } from "react";
 import { ArrowLeft, ArrowRight, RotateCcw } from "lucide-react";
 import { pairDiagram, type LessonVisual } from "../lib/visual.ts";
 import { Bars, Series, Trials } from "./Experiments.tsx";
+import { HtmlFigure } from "./HtmlFigure.tsx";
 
 export function LessonFigure({ data }: { data: LessonVisual }) {
   if (data.type === "pairs") return <PairFigure title={data.title} />;
+  if (data.type === "html") return <HtmlFigure data={data} />;
   return (
     <figure className="@container my-6 rounded-2xl bg-raised p-5 text-[14px] break-words">
       <figcaption className="mb-4 font-reading text-[23px] leading-tight tracking-tight">{data.title}</figcaption>

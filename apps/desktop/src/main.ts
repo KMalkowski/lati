@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeTheme, safeStorage, session, shell } from "electron";
+import { BrowserWindow, Menu, app, clipboard, dialog, ipcMain, nativeTheme, protocol, safeStorage, session, shell } from "electron";
 import { IPC_EVENT, IPC_INVOKE, type RpcMethod, type ServerEvent } from "@lati/contracts";
 import { Antigravity, ClaudeProvider } from "@lati/providers";
 import { Effect, Layer, ManagedRuntime } from "effect";
@@ -10,6 +10,7 @@ import { readMaterial } from "./material.ts";
 import { Lati, type LatiApp, RpcError } from "./server/app.ts";
 import { Devices } from "./server/devices.ts";
 import { loadShellEnv } from "./server/shell-env.ts";
+import { VISUAL_FRAME_SCHEME, readVisualFrame, visualFrameHeaders } from "./server/visual-frame.ts";
 
 const DEV_URL = app.isPackaged ? undefined : process.env.LATI_DEV_URL;
 const isDev = Boolean(DEV_URL);
@@ -64,6 +65,8 @@ function createWindow(): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // The preload also runs in a visual's frame, where it removes WebRTC and exposes nothing.
+      nodeIntegrationInSubFrames: true,
       spellcheck: true,
     },
   });
@@ -164,6 +167,8 @@ function hardenSessions(): void {
   // Header hooks don't apply to file:// pages: the CSP is a meta tag (apps/web/vite.config.ts).
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
+  // Every address in the scheme is the same empty page, so a visual that navigates its frame gets nowhere.
+  protocol.handle(VISUAL_FRAME_SCHEME, async () => new Response(new Uint8Array(await readVisualFrame(path.dirname(INDEX_FILE))), { headers: visualFrameHeaders(false) }));
 }
 
 if (isPrimary) app.whenReady().then(async () => {

@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import path from "node:path";
 import type { ServerEvent } from "@lati/contracts";
 import type { Caller } from "./handlers.ts";
+import { VISUAL_FRAME_PATH, readVisualFrame, servedIndex, visualFrameHeaders } from "./visual-frame.ts";
 import { SESSION_MS, type WebAccess } from "./web-access.ts";
 
 const TYPES: Record<string, string> = {
@@ -122,6 +123,14 @@ export function createWebServer(options: WebServerOptions): { server: Server; pu
     // The host check stops DNS rebinding; the origin check below stops other sites' pages calling in.
     if (isPublic ? host !== publicOrigin?.host : local ? !hosts.has(host) : !LAN_HOST.test(host)) return text(res, 403, "Forbidden");
     const [pathname = "/"] = (req.url ?? "/").split("?");
+    // Before sign-in: the page holds nothing private, and its own frame can't be relied on to carry the session.
+    if (req.method === "GET" && pathname === VISUAL_FRAME_PATH) {
+      const frame = await readVisualFrame(root).catch(() => null);
+      if (!frame) return text(res, 404, "Not found");
+      res.writeHead(200, visualFrameHeaders(true));
+      res.end(frame);
+      return;
+    }
     const deviceOrigin = isPublic ? publicOrigin!.origin : `http://${host}`;
     const session = local ? null : await admit(req, res, pathname, deviceOrigin);
     if (!local && !session) return;
@@ -178,7 +187,7 @@ export function createWebServer(options: WebServerOptions): { server: Server; pu
     if (!body) return text(res, 404, "Not found");
     const type = TYPES[path.extname(file)] ?? "application/octet-stream";
     // Tells the page to talk to this server, and who it is (apps/web/src/lib/web-bridge.ts).
-    if (file === path.join(root, "index.html")) return send(res, 200, type, body.toString("utf8").replace("</head>", `<meta name="lati-server" content="${local ? "owner" : "device"}" /></head>`));
+    if (file === path.join(root, "index.html")) return send(res, 200, type, servedIndex(body.toString("utf8")).replace("</head>", `<meta name="lati-server" content="${local ? "owner" : "device"}" /></head>`));
     send(res, 200, type, body, pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-store");
   };
 

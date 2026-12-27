@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { request, type Server } from "node:http";
+import { request, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -34,11 +34,11 @@ afterEach(() => {
 });
 
 const send = (server: Server, method: string, url: string, headers: Record<string, string>, body?: string) =>
-  new Promise<{ status: number; cookie: string; body: string }>((resolve, reject) => {
+  new Promise<{ status: number; cookie: string; body: string; headers: IncomingHttpHeaders }>((resolve, reject) => {
     const req = request({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", method, path: url, headers }, (res) => {
       let out = "";
       res.on("data", (d) => (out += d));
-      res.on("end", () => resolve({ status: res.statusCode!, cookie: res.headers["set-cookie"]?.[0] ?? "", body: out }));
+      res.on("end", () => resolve({ status: res.statusCode!, cookie: res.headers["set-cookie"]?.[0] ?? "", body: out, headers: res.headers }));
     });
     req.on("error", reject);
     req.end(body);
@@ -52,6 +52,17 @@ describe("the web server", () => {
     const res = await call("POST", "/rpc/chats.list", { host: HOST, origin: ORIGIN, ...json }, "{}");
     expect(JSON.parse(res.body)).toEqual({ ok: true, value: 1 });
     expect(calls).toEqual([["chats.list", {}, "owner"]]);
+  });
+
+  it("lets the page frame only its own origin, and gives the visual's page rules of its own", async () => {
+    writeFileSync(path.join(dir, "index.html"), `<html><head><meta http-equiv="Content-Security-Policy" content="script-src 'self'; frame-src lati-visual:" /></head></html>`);
+    writeFileSync(path.join(dir, "visual-frame.html"), "<p>frame</p>");
+    expect((await call("GET", "/", { host: HOST })).body).toContain("script-src 'self'; frame-src 'self'\"");
+    const frame = await call("GET", "/visual-frame.html", { host: HOST });
+    expect(frame.body).toBe("<p>frame</p>");
+    expect(frame.headers["x-frame-options"]).toBeUndefined();
+    expect(frame.headers["content-security-policy"]).toBe("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'; sandbox allow-scripts; frame-ancestors 'self'");
+    expect((await call("GET", "/", { host: HOST })).headers["x-frame-options"]).toBe("DENY");
   });
 
   it("answers an odd path like any missing file", async () => {

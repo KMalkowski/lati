@@ -4,7 +4,20 @@ export type LessonVisual =
   | { type: "bars"; title: string; unit: string; items: [string, number][] }
   | { type: "pairs"; title: string }
   | { type: "steps" | "compare"; title: string; steps: [string, string][] }
-  | { type: "series"; title: string; x: string; y: string; points: [number, number][]; compare?: { name: string; values: number[] } };
+  | { type: "series"; title: string; x: string; y: string; points: [number, number][]; compare?: { name: string; values: number[] } }
+  | HtmlVisual;
+
+/** A page the tutor wrote itself. It only ever runs inside the locked frame (components/HtmlFigure.tsx). */
+export type HtmlVisual = { type: "html"; title: string; html: string };
+
+export const HTML_LIMIT = 60_000;
+export const HTML_REJECTED = "*This visual couldn't be shown.*";
+
+export function parseHtmlVisual(raw: string): HtmlVisual | null {
+  if (raw.length > HTML_LIMIT || !raw.trim()) return null;
+  const named = /<title[^>]*>([^<]{1,120})<\/title>/i.exec(raw)?.[1]?.replace(/\s+/g, " ").trim();
+  return { type: "html", title: named || "Interactive visual", html: raw };
+}
 
 const numeric = (value: unknown) => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 1e15;
 const label = (value: unknown) => typeof value === "string" && value.trim().length > 0 && value.length <= 500;
@@ -44,17 +57,19 @@ export function parseVisual(raw: string): LessonVisual | null {
 export function lessonParts(text: string, streaming = false): (string | LessonVisual)[] {
   const result: (string | LessonVisual)[] = [];
   let from = 0;
-  for (const match of text.matchAll(/^`{3}lati[ \t]*\r?\n([\s\S]*?)^`{3}[ \t]*\r?$/gm)) {
-    const visual = parseVisual(match[1]!);
-    if (!visual) continue;
+  for (const match of text.matchAll(/^`{3}lati(-html)?[ \t]*\r?\n([\s\S]*?)^`{3}[ \t]*\r?$/gm)) {
+    const visual = match[1] ? parseHtmlVisual(match[2]!) : parseVisual(match[2]!);
+    // Bad JSON stays readable as a code block. A page that is too large would only be a wall of markup.
+    if (!visual && !match[1]) continue;
     if (match.index > from) result.push(text.slice(from, match.index));
-    result.push(visual);
+    result.push(visual ?? HTML_REJECTED);
     from = match.index + match[0].length;
   }
   const tail = text.slice(from);
-  // Don't flash raw JSON while a demonstration is still streaming.
-  const pending = /^`{3}lati[ \t]*\r?\n(?![\s\S]*^`{3}[ \t]*\r?$)/m.exec(tail);
-  if (pending && streaming) result.push(tail.slice(0, pending.index) + "Preparing an example…");
+  // Don't flash raw JSON or HTML while a demonstration is still streaming.
+  const pending = /^`{3}lati(-html)?[ \t]*\r?\n(?![\s\S]*^`{3}[ \t]*\r?$)/m.exec(tail);
+  if (pending && streaming) result.push(tail.slice(0, pending.index) + (pending[1] ? "Preparing a visual…" : "Preparing an example…"));
+  else if (pending?.[1]) result.push(tail.slice(0, pending.index) + HTML_REJECTED);
   else if (tail || !result.length) result.push(tail);
   return result;
 }

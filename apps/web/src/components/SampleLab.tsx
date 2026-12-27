@@ -1,8 +1,50 @@
 import { useState } from "react";
 import type { LessonVisual } from "../lib/visual.ts";
 import { LessonFigure } from "./LessonFigure.tsx";
+import { VisualLab } from "./VisualLab.tsx";
+
+const SLOPE = `<title>How steep is the line?</title>
+<style>
+  .wrap { display: grid; gap: 14px; }
+  svg { display: block; width: 100%; height: auto; border-radius: 12px; background: var(--color-canvas); }
+  :root[data-fullscreen] svg { max-height: calc(100vh - 120px); }
+  label { display: flex; align-items: center; gap: 12px; }
+  input { flex: 1; min-width: 0; accent-color: var(--color-accent); }
+  output { min-width: 5ch; text-align: right; font-variant-numeric: tabular-nums; }
+  p { margin: 0; color: var(--color-ink-2); }
+</style>
+<div class="wrap">
+  <svg viewBox="0 0 320 170" role="img" aria-label="A line through the corner of a grid">
+    <path d="M20 150H310M40 160V10" fill="none" stroke="var(--color-line-strong)" />
+    <path id="step" fill="none" stroke="var(--color-ink-2)" stroke-dasharray="4 4" />
+    <line id="line" x1="40" y1="150" stroke="var(--color-accent)" stroke-width="3" stroke-linecap="round" />
+  </svg>
+  <label>Slope <input id="slope" type="range" min="-1" max="3" step="0.25" value="1"> <output id="value"></output></label>
+  <p id="words"></p>
+</div>
+<script>
+  const slope = document.getElementById("slope");
+  function draw() {
+    const m = Number(slope.value);
+    const line = document.getElementById("line");
+    line.setAttribute("x2", 40 + 4.5 * 60);
+    line.setAttribute("y2", 150 - m * 4.5 * 60);
+    document.getElementById("step").setAttribute("d", "M40 150H100V" + (150 - m * 60));
+    document.getElementById("value").textContent = m.toFixed(2);
+    document.getElementById("words").textContent = m === 0 ? "Flat: one step right, no change in height."
+      : "One step right, " + Math.abs(m) + (m > 0 ? " up." : " down.");
+  }
+  slope.addEventListener("input", draw);
+  draw();
+</script>
+`;
 
 const examples: { name: string; question: string; visual: LessonVisual }[] = [
+  {
+    name: "Slope",
+    question: "Drag the slider. What happens to the dashed step when the slope goes below zero?",
+    visual: { type: "html", title: "How steep is the line?", html: SLOPE },
+  },
   {
     name: "Growth",
     question: "Start at one. Which grows faster at first, adding two or doubling? Drag across the chart to find when the lead changes.",
@@ -49,5 +91,6 @@ export function SampleLab() {
     </div>
     <p className="mt-4 max-w-prose text-[15px] leading-relaxed">{example.question}</p>
     <LessonFigure key={index} data={example.visual} />
+    {(import.meta.env.DEV || import.meta.env.VITE_VISUAL_LAB === "1") && <VisualLab sample={SLOPE} />}
   </section>;
 }

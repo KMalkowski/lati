@@ -20,15 +20,20 @@ import {
   type JobKind,
   type JobStatus,
   type Message,
+  type PracticeSummary,
   type MessagePart,
   type Stage,
   type Settings,
   type StudyPreferences,
 } from "@lati/contracts";
 import { Islands, isKnown, isSelfReported, normalizeStatement, wouldCreateCycle } from "@lati/learning-core";
+import { FactStore } from "./fact-store.ts";
 import { newId, nowIso, PENDING_TABLES, transaction, type Db } from "./db.ts";
 
 const HISTORY_TABLES = new Set<string>(["evidence", "edges", "goal_claims", "goal_log"]);
+
+// Children first, so foreign keys hold.
+const PENDING_CHILDREN_FIRST = ["fact_links", "fact_set_items", "fact_sets", "facts", "goal_log", "goal_claims", "evidence", "claim_sources", "edges", "claims"] as const;
 
 type Row = Record<string, unknown>;
 
@@ -110,6 +115,7 @@ function toGoalClaim(r: Row): GoalClaimRow {
     stuck: Number(r.stuck ?? 0) === 1,
     attemptFrom: strOrNull(r.attempt_from),
     checkPending: Number(r.check_pending ?? 0) === 1,
+    coveredAt: strOrNull(r.covered_at),
   };
 }
 
@@ -179,16 +185,21 @@ export interface GoalClaimRow {
   stuck: boolean;
   attemptFrom: string | null;
   checkPending: boolean;
+  coveredAt: string | null;
 }
 
 export const isStarted = (goal: Pick<Goal, "outline">): boolean => !!goal.outline?.startedAt;
 
-export type MilestonePatch = Partial<Pick<GoalClaimRow, "expanded" | "measureFrom" | "measuredAt" | "reachedAt" | "stuck" | "attemptFrom" | "milestoneOrder" | "checkPending">>;
+export type MilestonePatch = Partial<Pick<GoalClaimRow, "expanded" | "measureFrom" | "measuredAt" | "reachedAt" | "stuck" | "attemptFrom" | "milestoneOrder" | "checkPending" | "coveredAt">>;
 
 export type StoredStage = "draft" | "teach" | "done";
 
 export class Repo {
-  constructor(readonly db: Db) {}
+  readonly facts: FactStore;
+
+  constructor(readonly db: Db) {
+    this.facts = new FactStore(db);
+  }
 
   claim(id: string): Claim | null {
     const r = this.db.prepare("SELECT * FROM claims WHERE id = ?").get(id) as Row | undefined;
@@ -600,12 +611,36 @@ export class Repo {
     return new Set([...scheduled, ...this.unpracticedClaims()]);
   }
 
-  practiceSummary(now: string): { due: number; available: number; fresh: number; nextDue: string | null } {
+  /** Facts never asked that no lesson is about to ask: their milestone was put off or is over, and wasn't dropped. */
+  freshFacts(): string[] {
+    const open = new Map<string, boolean>();
+    const offered = ({ goalId, claimId }: { goalId: string; claimId: string }) => {
+      const key = `${goalId}:${claimId}`;
+      if (!open.has(key)) {
+        const goal = this.goal(goalId);
+        open.set(key, !!goal && goal.closedReason !== "wrapped" && goal.currentMilestoneId !== claimId && !this.parkedSet(goalId, null).has(claimId));
+      }
+      return open.get(key)!;
+    };
+    return this.facts.unseen().filter((id) => {
+      const sets = this.facts.setsWith(id);
+      return sets.length === 0 || sets.some(offered);
+    });
+  }
+
+  practiceSummary(now: string): PracticeSummary {
     const due = (this.db.prepare("SELECT count(*) AS n FROM schedule WHERE due_at <= ?").get(now) as { n: number }).n;
     const scheduled = (this.db.prepare("SELECT count(*) AS n FROM schedule").get() as { n: number }).n;
     const next = this.db.prepare("SELECT min(due_at) AS d FROM schedule WHERE due_at > ?").get(now) as { d: string | null };
     const fresh = this.unpracticedClaims().length;
-    return { due, available: scheduled + fresh, fresh, nextDue: next.d };
+    const upcoming = [next.d, this.facts.nextDue(now)].filter((d) => d !== null).toSorted();
+    return {
+      due,
+      available: scheduled + fresh,
+      fresh,
+      nextDue: upcoming[0] ?? null,
+      facts: { due: this.facts.due(now).length, fresh: this.freshFacts().length, total: this.facts.count() },
+    };
   }
 
   goal(id: string): Goal | null {
@@ -667,6 +702,10 @@ export class Repo {
     return (this.db.prepare("SELECT * FROM goal_claims WHERE goal_id = ? ORDER BY created_at, rowid").all(goalId) as Row[]).map(toGoalClaim);
   }
 
+  reachedAnywhere(claimId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM goal_claims WHERE claim_id = ? AND reached_at IS NOT NULL LIMIT 1").get(claimId);
+  }
+
   goalClaim(goalId: string, claimId: string): GoalClaimRow | null {
     const r = this.db.prepare("SELECT * FROM goal_claims WHERE goal_id = ? AND claim_id = ?").get(goalId, claimId) as Row | undefined;
     return r ? toGoalClaim(r) : null;
@@ -691,6 +730,7 @@ export class Repo {
       attemptFrom: "attempt_from",
       milestoneOrder: "milestone_order",
       checkPending: "check_pending",
+      coveredAt: "covered_at",
     };
     const cols: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -812,8 +852,7 @@ export class Repo {
 
   discardJob(jobId: string, status: JobStatus, error: string | null): void {
     transaction(this.db, () => {
-      // Children first, so foreign keys hold.
-      for (const t of ["goal_log", "goal_claims", "evidence", "claim_sources", "edges", "claims"] as const) {
+      for (const t of PENDING_CHILDREN_FIRST) {
         this.db.prepare(`DELETE FROM ${t} WHERE job_id = ?`).run(jobId);
       }
       this.updateJob(jobId, { status, error });
@@ -863,7 +902,7 @@ export class Repo {
 
   discardOrphanedPending(): void {
     transaction(this.db, () => {
-      for (const t of ["goal_log", "goal_claims", "evidence", "claim_sources", "edges", "claims"] as const) {
+      for (const t of PENDING_CHILDREN_FIRST) {
         this.db.prepare(`DELETE FROM ${t} WHERE job_id IS NOT NULL AND job_id NOT IN (SELECT id FROM jobs WHERE status = 'running')`).run();
       }
     });
@@ -894,24 +933,25 @@ export class Repo {
     this.db.prepare("UPDATE chats SET provider_session_id = NULL").run();
   }
 
-  insertChat(kind: ChatKind, title: string, focus: string[] | null = null): Chat {
+  insertChat(kind: ChatKind, title: string, focus: string[] | null = null, factFocus: string[] | null = null): Chat {
     const now = nowIso();
     const id = newId();
     this.db
-      .prepare("INSERT INTO chats (id, kind, title, focus, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(id, kind, title, focus ? JSON.stringify(focus) : null, now, now);
+      .prepare("INSERT INTO chats (id, kind, title, focus, fact_focus, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, kind, title, focus ? JSON.stringify(focus) : null, factFocus ? JSON.stringify(factFocus) : null, now, now);
     return this.chat(id)!;
   }
 
-  practiceChatSince(since: string, focus: string[] | null): Chat | null {
-    const r = focus
-      ? (this.db
-          .prepare("SELECT * FROM chats WHERE kind = 'practice' AND focus = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1")
-          .get(JSON.stringify(focus), since) as Row | undefined)
-      : (this.db
-          .prepare("SELECT * FROM chats WHERE kind = 'practice' AND focus IS NULL AND created_at >= ? ORDER BY created_at DESC LIMIT 1")
-          .get(since) as Row | undefined);
+  practiceChatSince(since: string, focus: string[] | null, factFocus: string[] | null = null): Chat | null {
+    const r = this.db
+      .prepare("SELECT * FROM chats WHERE kind = 'practice' AND focus IS ? AND fact_focus IS ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1")
+      .get(focus ? JSON.stringify(focus) : null, factFocus ? JSON.stringify(factFocus) : null, since) as Row | undefined;
     return r ? toChat(r) : null;
+  }
+
+  factFocus(chatId: string): string[] | null {
+    const r = this.db.prepare("SELECT fact_focus FROM chats WHERE id = ?").get(chatId) as Row | undefined;
+    return r?.fact_focus == null ? null : (JSON.parse(str(r.fact_focus)) as string[]);
   }
 
   countCards(chatId: string, kind: Card["kind"], since: string | null = null): number {

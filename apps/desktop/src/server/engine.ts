@@ -6,8 +6,10 @@ import type {
   CardKind,
   Chat,
   Claim,
+  FactLine,
   Goal,
   GoalOutline,
+  RecallResult,
   JobKind,
   JobState,
   PromptId,
@@ -35,6 +37,7 @@ import {
   expandJob,
   firstSchedule,
   formatClaims,
+  formatFacts,
   formatPreferences,
   formatZodError,
   measureJob,
@@ -43,6 +46,9 @@ import {
   normalizeStatement,
   nextSchedule,
   outlineJob,
+  isFactsOnly,
+  MAX_FACTS_PER_MILESTONE,
+  answerKey,
   orderLoop,
   outlineProblem,
   parseToolInput,
@@ -61,7 +67,9 @@ import type { ToolResult, TurnTool } from "@lati/providers";
 import { Asides } from "./asides.ts";
 import { autoTitle, newId, nowIso, transaction } from "./db.ts";
 import { claimLines, GoalSnapshot, measurePlan, milestoneProgress, type GoalState, type MeasurePlan } from "./goal-snapshot.ts";
+import type { FactItem, FactSet } from "./fact-store.ts";
 import type { Prompts } from "./prompts.ts";
+import { Recall } from "./recall.ts";
 import { isStarted, LoopError, type GoalClaimRow } from "./repo.ts";
 import { Runner, type JobInput, type RunnerDeps, type Step } from "./runner.ts";
 import { isProbeStep, ladderProbes, nextTeachStep, type TeachStep } from "./teach-step.ts";
@@ -128,6 +136,15 @@ interface JobCtx {
   pendingPreferences: { patch: Partial<StudyPreferences>; replaceOpenCard: boolean } | null;
   replaceAfter: JobInput | null;
   turn: number;
+  /** Draft keys, so facts saved in the same step can name the ideas that use them. */
+  draftKeys: Map<string, string>;
+  factsAdded: boolean;
+  shownFacts: string[];
+  missedFacts: string[];
+  /** Facts the next idea uses come first, in a round of their own. */
+  recallNext: boolean;
+  disputeId: string | null;
+  settled: ToolInput<"settle_recall"> | null;
   askingCheck: boolean;
   setPreview: (preview: JobState["preview"]) => void;
 }
@@ -139,6 +156,7 @@ export interface EngineDeps extends Omit<RunnerDeps, "kindOf" | "prepare"> {
 export class Engine {
   private readonly runner: Runner;
   private readonly asides: Asides;
+  private readonly recall: Recall;
   private closed = false;
 
   constructor(private readonly deps: EngineDeps) {
@@ -148,6 +166,7 @@ export class Engine {
       kindOf: (chat, input) => this.jobKindFor(chat, input),
       prepare: (chat, input, jobId, setPreview) => this.prepareStep(chat, input, jobId, setPreview),
     });
+    this.recall = new Recall(deps.repo, deps.emit);
     this.asides = new Asides({ ...shared, describe: (chat, card) => this.openCardInfo(chat, card) });
   }
 
@@ -166,6 +185,7 @@ export class Engine {
   resumable(chatId: string): { kind: "retry" | "continue"; input: JobInput } | null {
     if (this.runner.busy(chatId)) return null;
     if (this.practiceEnded(chatId)) return null;
+    if (this.recall.open(chatId)) return null;
     const pending = this.repo.unresolvedInput(chatId);
     if (pending) return { kind: "retry", input: pending as JobInput };
     const chat = this.repo.chat(chatId);
@@ -201,9 +221,10 @@ export class Engine {
     return chat.id;
   }
 
-  createPractice(opts: { claimIds?: string[]; title?: string } = {}): string {
-    const focus = opts.claimIds ? [...new Set(opts.claimIds)].toSorted() : null;
-    if (focus) {
+  createPractice(opts: { claimIds?: string[]; factIds?: string[]; title?: string } = {}): string {
+    const focus = opts.claimIds || opts.factIds ? [...new Set(opts.claimIds)].toSorted() : null;
+    const factFocus = opts.factIds?.length ? [...new Set(opts.factIds)].toSorted() : null;
+    if (focus && !factFocus) {
       const practicable = this.repo.practicableSet();
       if (!focus.some((id) => practicable.has(id))) {
         throw new Error(focus.length === 1 ? "Nothing to practice here yet: an idea comes to Practice once you've learned it." : "Nothing here to practice yet: ideas come to Practice once you've learned them.");
@@ -211,19 +232,17 @@ export class Engine {
     }
     const midnight = new Date();
     midnight.setHours(0, 0, 0, 0);
-    const today = this.repo.practiceChatSince(midnight.toISOString(), focus);
+    const today = this.repo.practiceChatSince(midnight.toISOString(), focus, factFocus);
     if (today) {
-      if (!this.runner.busy(today.id) && !this.openCard(today.id) && this.resumable(today.id)?.kind !== "retry" && this.practiceClaims(today.id).length > 0) {
-        if (this.repo.countCards(today.id, "problem") > 0) this.nextProblem(today.id);
-        else this.enqueue(today.id, { type: "next" });
-      }
+      if (!this.runner.busy(today.id) && !this.openCard(today.id) && !this.recall.open(today.id) && this.resumable(today.id)?.kind !== "retry") this.practiceNext(today.id);
       return today.id;
     }
-    const title = focus ? `Practice · ${opts.title ?? (focus.length === 1 ? "one idea" : `${focus.length} ideas`)}` : `Practice · ${new Date().toLocaleDateString()}`;
-    const chat = this.repo.insertChat("practice", title, focus);
+    const named = opts.title ?? (focus?.length ? (focus.length === 1 ? "one idea" : `${focus.length} ideas`) : factFocus?.length === 1 ? "one fact" : `${factFocus?.length ?? 0} facts`);
+    const title = focus ? `Practice · ${named}` : `Practice · ${new Date().toLocaleDateString()}`;
+    const chat = this.repo.insertChat("practice", title, focus, factFocus);
     this.applyStudyDefaults(chat.id);
     this.deps.emit({ type: "chats.changed" });
-    if (this.practiceClaims(chat.id).length === 0) {
+    if (!this.practiceNext(chat.id)) {
       this.repo.insertMessage(chat.id, "system", [
         {
           type: "notice",
@@ -233,10 +252,179 @@ export class Engine {
             : "Nothing to practice yet. Ideas come here once they're in your knowledge graph: learn one in a goal, or bring your LearnHarness graph.",
         },
       ]);
-    } else {
-      this.enqueue(chat.id, { type: "next" });
     }
     return chat.id;
+  }
+
+  /** Facts first, since they need no wait, then a problem; after that they take turns. False when there's nothing left. */
+  private practiceNext(chatId: string): boolean {
+    const claims = this.practiceClaims(chatId).length > 0;
+    const facts = this.practiceFacts(chatId);
+    if (facts.length > 0 && !(claims && this.recall.justDone(chatId))) {
+      this.recall.start(chatId, facts, this.titleFor(facts), claims ? { type: "next" } : undefined);
+      return true;
+    }
+    if (!claims) return false;
+    if (this.repo.countCards(chatId, "problem") > 0) this.askNext(chatId);
+    else this.enqueue(chatId, { type: "next" });
+    return true;
+  }
+
+  private practiceFacts(chatId: string): FactItem[] {
+    const store = this.repo.facts;
+    const only = this.repo.factFocus(chatId);
+    if (this.repo.chat(chatId)?.focus && !only) return [];
+    const putOff = this.recall.putOff(chatId);
+    if (only) {
+      const items = store.itemsFor(store.facts(only).map((f) => f.id)).filter((i) => !putOff.has(i.factId));
+      const now = store.askable(items);
+      // Asked for by name, so it's asked even early. Too soon after seeing it, it just doesn't count.
+      return now.length > 0 || this.recall.rounds(chatId).length > 0 ? now : items.filter((i) => i.direction === "forward");
+    }
+    const due = store.due(nowIso()).filter((i) => !putOff.has(i.factId));
+    return due.length > 0 ? due : this.repo.freshFacts().filter((id) => !putOff.has(id)).map((factId) => ({ factId, direction: "forward" as const }));
+  }
+
+  private titleFor(items: readonly FactItem[]): string {
+    const names = new Set(items.slice(0, 6).map((i) => this.repo.facts.setsWith(i.factId)[0]?.name ?? ""));
+    return names.size === 1 ? [...names][0]! : "";
+  }
+
+  answerRecall(chatId: string, at: { roundId: string; itemId: string; retry: boolean }, text: string | null): RecallResult {
+    this.mustChat(chatId);
+    const { result } = transaction(this.repo.db, () => {
+      const answered = this.recall.answer(chatId, at, text);
+      if (answered.result.outcome === "recalled") this.settleFacts(answered.factId);
+      if (answered.round.closed) this.afterRound(chatId, answered.round.resume as JobInput | undefined);
+      return answered;
+    });
+    this.deps.emit({ type: "graph.changed" });
+    this.deps.emit({ type: "chats.changed" });
+    return result;
+  }
+
+  laterRecall(chatId: string, roundId: string): void {
+    const chat = this.mustChat(chatId);
+    if (this.recall.open(chatId)?.round.id !== roundId) throw new Error("That round is already over.");
+    transaction(this.repo.db, () => {
+      const round = this.recall.later(chatId)!;
+      const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
+      if (goal && this.factsOnly(goal, goal.currentMilestoneId)) {
+        this.repo.updateGoal(goal.id, { currentMilestoneId: null, currentClaimId: null, checkDue: null });
+      } else this.afterRound(chatId, round.resume as JobInput | undefined);
+    });
+    this.deps.emit({ type: "graph.changed" });
+    this.deps.emit({ type: "chats.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  private afterRound(chatId: string, resume: JobInput | undefined): void {
+    if (resume) this.enqueue(chatId, resume);
+  }
+
+  /** Sets the answer aside, so it counts neither way until the tutor has looked at it. */
+  disputeRecall(chatId: string, roundId: string, itemId: string): void {
+    this.mustChat(chatId);
+    const item = this.recall.rounds(chatId).find((r) => r.round.id === roundId)?.round.items.find((i) => i.id === itemId);
+    const result = item?.result;
+    if (!item || !result || result.outcome !== "missed" || result.kind !== "first" || result.form !== "typed" || result.response === null || result.disputed) {
+      throw new Error("That answer can't be looked at again.");
+    }
+    transaction(this.repo.db, () => {
+      this.repo.facts.dispute(result.attemptId, true);
+      this.recall.setDispute(chatId, result.attemptId, "open");
+      const text = `I answered “${result.response}” for ${item.cue}. Shouldn't that count?`;
+      const message = this.repo.insertMessage(chatId, "user", [{ type: "text", text }]);
+      this.repo.setMessageJob(message.id, this.enqueue(chatId, { type: "message", text, messageId: message.id, disputeId: result.attemptId }));
+    });
+    this.deps.emit({ type: "graph.changed" });
+    this.deps.emit({ type: "chat.changed", chatId });
+  }
+
+  refreshRecall(chatId: string): void {
+    this.recall.refresh(chatId);
+  }
+
+  factsDeleted(factIds: readonly string[]): void {
+    for (const chatId of this.recall.forget(new Set(factIds))) {
+      const resume = this.recall.rounds(chatId).at(-1)?.round.resume as JobInput | undefined;
+      this.afterRound(chatId, resume);
+    }
+  }
+
+  openRoundId(chatId: string): string | null {
+    return this.recall.open(chatId)?.round.id ?? null;
+  }
+
+  private factsOnly(goal: Goal, claimId: string | null): boolean {
+    const m = claimId ? goal.outline?.milestones.find((x) => x.claimId === claimId) : undefined;
+    return !!m && isFactsOnly(m);
+  }
+
+  private milestoneItems(goalId: string, claimId: string): FactItem[] {
+    return this.repo.facts.itemsOf(this.repo.facts.sets(goalId, claimId));
+  }
+
+  /** New facts the step about to be taught uses: an idea's own, or for the milestone's check every one left. */
+  private untried(goalId: string, claimId: string): FactItem[] {
+    const goal = this.repo.goal(goalId)!;
+    if (!goal.currentMilestoneId) return [];
+    const target = this.isTarget(goalId, claimId);
+    if (!target && this.recall.justDone(goal.chatId)) return [];
+    const used = target ? null : new Set(this.repo.facts.usedIn([claimId]));
+    const putOff = this.recall.putOff(goal.chatId);
+    const items = this.milestoneItems(goalId, goal.currentMilestoneId).filter((i) => (!used || used.has(i.factId)) && !putOff.has(i.factId));
+    const status = this.repo.facts.statuses(items);
+    const fresh = new Set(items.filter((_, at) => status[at]!.state === "new"));
+    return this.repo.facts.askable(items).filter((i) => fresh.has(i));
+  }
+
+  /** Asks what a step needs from memory before the tutor starts on it. True when there's nothing for the tutor to do now. */
+  private recallFirst(chat: Chat, input: JobInput): boolean {
+    const goal = this.repo.goal(chat.goalId!)!;
+    if (this.recall.open(chat.id)) return true;
+    const id = goal.currentMilestoneId;
+    if (id && this.factsOnly(goal, id)) {
+      const items = this.milestoneItems(goal.id, id);
+      const now = this.repo.facts.askable(items);
+      if (now.length > 0) this.recall.start(chat.id, now, this.titleFor(now), { type: "continue" });
+      else if (this.allHeld(items)) this.milestoneReached(goal, chat.id);
+      else this.milestoneCovered(goal, chat.id);
+      this.deps.emit({ type: "chats.changed" });
+      this.deps.emit({ type: "chat.changed", chatId: chat.id });
+      return true;
+    }
+    if (input.type !== "continue") return false;
+    const step = this.currentTeachStep(goal.id, null);
+    const now = step?.kind === "teach" ? this.untried(goal.id, step.claimId) : [];
+    if (now.length === 0) return false;
+    this.recall.start(chat.id, now, this.titleFor(now), input);
+    return true;
+  }
+
+  private allHeld(items: readonly FactItem[]): boolean {
+    return items.length > 0 && this.repo.facts.statuses(items).every((s) => s.state === "held");
+  }
+
+  /** Everything that could be asked today was. What's still shaky comes back on its own days, and holds nothing else up. */
+  private milestoneCovered(goal: Goal, chatId: string): void {
+    const id = goal.currentMilestoneId!;
+    if (!this.milestoneRow(goal.id, id)?.coveredAt) this.repo.setMilestone(goal.id, id, { coveredAt: nowIso() });
+    this.repo.updateGoal(goal.id, { currentMilestoneId: null, currentClaimId: null, checkDue: null });
+    const key = goal.outline!.milestones.find((m) => m.claimId === id)!.key;
+    this.repo.insertMessage(chatId, "tutor", [{ type: "milestone", event: "covered", key }]);
+  }
+
+  /** A fact recalled anywhere can finish the facts-only milestones that were waiting on it. */
+  private settleFacts(factId: string): void {
+    for (const set of this.repo.facts.setsWith(factId)) {
+      const goal = this.repo.goal(set.goalId);
+      const row = goal ? this.milestoneRow(goal.id, set.claimId) : null;
+      if (!goal || !row?.expanded || row.reachedAt || !this.factsOnly(goal, set.claimId) || this.repo.parkedSet(goal.id, null).has(set.claimId)) continue;
+      if (goal.currentMilestoneId === set.claimId || !this.allHeld(this.milestoneItems(goal.id, set.claimId))) continue;
+      this.milestoneReached(goal, goal.chatId, set.claimId);
+      this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
+    }
   }
 
   requestBackground(chatId: string, cardId: string, detail: string): void {
@@ -613,7 +801,7 @@ export class Engine {
         const midnight = new Date();
         midnight.setHours(0, 0, 0, 0);
         if (this.repo.practiceChatSince(midnight.toISOString(), focus)?.id !== chat.id) continue;
-        if (touched.includes(chat.id) && !this.openCard(chat.id) && this.practiceClaims(chat.id).length > 0) this.enqueue(chat.id, { type: "next" });
+        if (touched.includes(chat.id) && !this.openCard(chat.id) && !this.recall.open(chat.id) && this.practiceClaims(chat.id).length > 0) this.enqueue(chat.id, { type: "next" });
         continue;
       }
       const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
@@ -750,7 +938,11 @@ export class Engine {
   }
 
   nextProblem(chatId: string): void {
-    if (this.practiceEnded(chatId)) return;
+    if (this.practiceEnded(chatId) || this.recall.open(chatId)) return;
+    if (!this.practiceNext(chatId)) this.notice(chatId, "info", "That's everything for now. The rest comes back when it's due.");
+  }
+
+  private askNext(chatId: string): void {
     this.repo.insertMessage(chatId, "user", [{ type: "text", text: "Next problem." }]);
     this.deps.emit({ type: "chat.changed", chatId });
     this.enqueue(chatId, { type: "next" });
@@ -870,6 +1062,7 @@ export class Engine {
     }
     const stale = this.repo.openCard(chatId);
     if (stale && this.isStaleCard(chatId, stale)) this.repo.removeCard(chatId, stale.id);
+    if (kind === "teach" && !answered && this.recallFirst(chat, input)) return null;
     if (!answered && this.finishIfNoWork(chat, kind)) return null;
 
     const promptIds = this.promptIdsFor(chat, kind);
@@ -912,6 +1105,13 @@ export class Engine {
       pendingPreferences: null,
       replaceAfter: null,
       turn: 1,
+      draftKeys: new Map(),
+      factsAdded: false,
+      shownFacts: [],
+      missedFacts: [],
+      recallNext: false,
+      disputeId: input.type === "message" ? (input.disputeId ?? null) : null,
+      settled: null,
       askingCheck: false,
       setPreview,
     };
@@ -983,7 +1183,9 @@ export class Engine {
 
   practiceEnded(chatId: string): boolean {
     const chat = this.repo.chat(chatId);
-    return chat?.kind === "practice" && !!chat.focus && chat.focus.length > 0 && chat.focus.every((id) => !this.repo.claim(id));
+    if (chat?.kind !== "practice" || !chat.focus) return false;
+    const facts = this.repo.factFocus(chatId) ?? [];
+    return chat.focus.length + facts.length > 0 && chat.focus.every((id) => !this.repo.claim(id)) && this.repo.facts.facts(facts).length === 0;
   }
 
   private notice(chatId: string, tone: "info" | "progress" | "warning", text: string, action?: "show-plan"): void {
@@ -1042,7 +1244,8 @@ export class Engine {
       case "scope":
         break;
       case "draft":
-        if (!ctx.draftSubmitted) missing.push("add_draft_tree");
+        if (!ctx.draftSubmitted && !this.draftsFacts(ctx)) missing.push("add_draft_tree");
+        if (!ctx.factsAdded && this.plannedFacts(ctx)) missing.push("add_facts");
         break;
       case "measure":
         if (!ctx.measureComplete && !ctx.transcript.cardId) missing.push("ask");
@@ -1060,15 +1263,33 @@ export class Engine {
         ) {
           missing.push("ask (a check)");
         }
-        if (!ctx.goalReached && !ctx.stuck && !ctx.transcript.cardId && !this.targetLessonDone(ctx)) missing.push("ask");
+        if (!ctx.goalReached && !ctx.stuck && !ctx.recallNext && !ctx.transcript.cardId && !this.targetLessonDone(ctx)) missing.push("ask");
         break;
       case "practice":
         if (!ctx.answered && !ctx.transcript.cardId) missing.push("ask");
         break;
       case "chat":
+        if (ctx.disputeId && !ctx.settled) missing.push("settle_recall");
         break;
     }
     return missing;
+  }
+
+  /** The facts the outline promised for the milestone being built. */
+  private plannedFacts(ctx: JobCtx): { name: string; only: boolean } | null {
+    const goal = ctx.goalId ? this.repo.goal(ctx.goalId) : null;
+    return goal?.outline?.milestones.find((m) => m.claimId === goal.currentMilestoneId)?.facts ?? null;
+  }
+
+  private draftsFacts(ctx: JobCtx): boolean {
+    return ctx.kind === "draft" && this.plannedFacts(ctx)?.only === true;
+  }
+
+  private factLines(ctx: JobCtx, claimIds: readonly string[]): FactLine[] {
+    const goal = ctx.goalId ? this.repo.goal(ctx.goalId) : null;
+    const milestone = goal?.currentMilestoneId;
+    const ids = milestone && claimIds.includes(milestone) ? this.repo.facts.sets(goal.id, milestone).flatMap((s) => s.factIds) : this.repo.facts.usedIn(claimIds);
+    return this.repo.facts.lines([...new Set(ids)].slice(0, 40));
   }
 
   private snapshot(goalId: string, jobId: string | null = null): GoalSnapshot {
@@ -1250,6 +1471,7 @@ export class Engine {
           milestone: { id, name: m.name, statement: m.statement, canDo: m.canDo, preview: m.preview },
           others: goal!.outline!.milestones.filter((x) => !x.dropped && x.claimId !== id).map((x) => `${x.name} (${x.canDo})`),
           existing: lines,
+          facts: m.facts,
         });
       }
       case "measure": {
@@ -1312,7 +1534,7 @@ export class Engine {
         ]
           .filter(Boolean)
           .join("\n");
-        return teachJob({ goal: this.goalBrief(goal!), current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone, choicesOnly: this.choicesOnly(ctx), path: this.pathFor(ctx) });
+        return teachJob({ goal: this.goalBrief(goal!), current, premises, attempt, answered, note, mode: ctx.checkStep ? "check" : ctx.stepKind, target, milestone, capstone, choicesOnly: this.choicesOnly(ctx), path: this.pathFor(ctx), facts: this.factLines(ctx, [currentId]) });
       }
       case "practice": {
         const pools = this.practicePools(chat.id);
@@ -1320,12 +1542,12 @@ export class Engine {
         const status = this.repo.status(ids, null, ctx.jobId);
         const byId = new Map(this.repo.claims(ids).map((c) => [c.id, { id: c.id, name: c.name, statement: c.statement, status: status.get(c.id) ?? "unknown" }]));
         const lines = (list: string[]) => list.flatMap((id) => byId.get(id) ?? []);
-        return `${this.effortNote(chat.id)}\n${practiceJob({ review: lines(pools.review), due: pools.due, retest: lines(pools.retest), fresh: lines(pools.fresh), answered, next: input.type === "next" })}`;
+        return `${this.effortNote(chat.id)}\n${practiceJob({ review: lines(pools.review), due: pools.due, retest: lines(pools.retest), fresh: lines(pools.fresh), answered, next: input.type === "next", facts: this.factLines(ctx, ids) })}`;
       }
       case "chat": {
         const open = this.openCard(chat.id);
         const stage = chat.kind === "goal" ? (goal?.stage ?? "draft") : chat.kind;
-        const prompt = chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open ? this.openCardInfo(chat, open) : null, path: this.pathFor(ctx), prefs: this.preferences(ctx) });
+        const prompt = chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open ? this.openCardInfo(chat, open) : null, path: this.pathFor(ctx), prefs: this.preferences(ctx), recall: this.openRecall(chat.id), dispute: this.dispute(ctx) });
         if (stage === "teach" && open && (open.kind === "check" || open.kind === "predict") && goal?.capstoneClaimId !== open.claimIds[0]) {
           return `${prompt}\nIf they describe a missing prerequisite, name the specific step and point them to “I’m missing some background” on the card. That pauses the question and lets you adjust the plan without a grade.`;
         }
@@ -1334,9 +1556,28 @@ export class Engine {
     }
   }
 
+  private openRecall(chatId: string): { ask: string; cue: string } | null {
+    const round = this.recall.open(chatId)?.round;
+    return round?.items.find((i) => i.id === round.queue[0]?.itemId) ?? null;
+  }
+
+  private dispute(ctx: JobCtx): { attemptId: string; ask: string; cue: string; answer: string; response: string } | null {
+    const a = ctx.disputeId ? this.repo.facts.attempt(ctx.disputeId) : null;
+    const f = a ? this.repo.facts.fact(a.factId) : null;
+    if (!a || !f) return null;
+    const forward = a.direction === "forward";
+    return { attemptId: a.id, ask: forward ? f.ask : (f.askBack ?? ""), cue: forward ? f.cue : f.answer, answer: forward ? f.answer : f.cue, response: a.response ?? "" };
+  }
+
   private toolsFor(ctx: JobCtx): TurnTool[] {
     const canChangePlan = this.pathFor(ctx) !== null;
-    return TOOLS_BY_JOB[ctx.kind].filter((name) => name !== "change_plan" || canChangePlan).map((name) => ({
+    const factsOnly = this.draftsFacts(ctx);
+    const offered = (name: ToolName) => {
+      if (name === "change_plan") return canChangePlan;
+      if (name === "settle_recall") return ctx.disputeId !== null;
+      return !factsOnly || (name !== "add_draft_tree" && name !== "ask");
+    };
+    return TOOLS_BY_JOB[ctx.kind].filter(offered).map((name) => ({
       name,
       description: TOOL_DESCRIPTIONS[name],
       shape: ToolInputs[name],
@@ -1381,6 +1622,14 @@ export class Engine {
         return this.toolAsk(ctx, input as ToolInput<"ask">);
       case "grade":
         return transaction(this.repo.db, () => this.toolGrade(ctx, input as ToolInput<"grade">));
+      case "add_facts":
+        return transaction(this.repo.db, () => this.toolAddFacts(ctx, input as ToolInput<"add_facts">));
+      case "settle_recall": {
+        const settled = input as ToolInput<"settle_recall">;
+        if (settled.attemptId !== ctx.disputeId) throw new ToolError(`Settle attempt ${ctx.disputeId}.`);
+        ctx.settled = settled;
+        return "Saved. Tell them the decision and why in one sentence, then end your turn.";
+      }
       case "propose_premise":
         return transaction(this.repo.db, () => this.toolPropose(ctx, input as ToolInput<"propose_premise">));
     }
@@ -1412,13 +1661,16 @@ export class Engine {
     ].filter(Boolean);
     if (notes.length > 0) this.repo.insertMessage(ctx.chat.id, "system", [{ type: "notice", tone: "info", text: `Updated for this thread: ${notes.join(" · ")}.` }]);
     if (ctx.pendingPreferences.replaceOpenCard && !ctx.planChange?.leaves && !ctx.transcript.cardId) ctx.replaceAfter = this.retireForReplacement(ctx.chat.id);
+    this.recall.refresh(ctx.chat.id);
   }
 
   private toolSearch(ctx: JobCtx, input: ToolInput<"search_claims">): string {
     const found = this.repo.searchClaims(input.query, 10, ctx.jobId);
-    if (found.length === 0) return "No similar claims in the learner's graph.";
+    const facts = this.repo.facts.lines(this.repo.facts.search(input.query, 20, ctx.jobId).map((f) => f.id), ctx.jobId);
+    const saved = facts.length > 0 ? `\n\nSaved facts:\n${formatFacts(facts)}` : "";
+    if (found.length === 0) return `No similar claims in the learner's graph.${saved}`;
     const status = this.repo.status(found.map((c) => c.id), null, ctx.jobId);
-    return formatClaims(found.map((c) => ({ id: c.id, name: c.name, statement: c.statement, status: status.get(c.id) ?? "unknown" })));
+    return formatClaims(found.map((c) => ({ id: c.id, name: c.name, statement: c.statement, status: status.get(c.id) ?? "unknown" }))) + saved;
   }
 
   private toolGetClaim(ctx: JobCtx, input: ToolInput<"get_claim">): string {
@@ -1456,6 +1708,8 @@ export class Engine {
   private checkBeforeCommit(ctx: JobCtx): void {
     const twin = this.repo.committedTwinOfJobClaim(ctx.jobId);
     if (twin) throw new ToolError(`Another chat just added “${twin}”. Retry, and Lati will reuse it.`);
+    const twinFact = this.repo.facts.committedTwinOfJob(ctx.jobId);
+    if (twinFact) throw new ToolError(`Another chat just saved the fact “${twinFact}”. Retry, and Lati will reuse it.`);
     if (!ctx.goalId) return;
     if (ctx.proposal && !ctx.touchedClaims.has(ctx.proposal.parentId)) {
       const { states, edges } = this.current(ctx.goalId, ctx.jobId);
@@ -1575,13 +1829,100 @@ export class Engine {
       if (this.repo.addGoalClaim(goalId, id, "draft", depths.get(id) ?? 0, ctx.jobId)) this.repo.setBranch(goalId, id, milestoneId, created.has(id));
     }
     ctx.draftSubmitted = true;
+    ctx.draftKeys = idByKey;
     ctx.transcript.release();
     const lines = this.lines(goalId, ctx.jobId);
-    const saved = `Branch saved: ${ids.length - 1} ideas (${reused} reused), ${linked} links.`;
+    const planned = ctx.factsAdded ? null : this.plannedFacts(ctx);
+    const saved = `Branch saved: ${ids.length - 1} ideas (${reused} reused), ${linked} links.${planned ? ` Now save its facts (${planned.name}) with add_facts.` : ""}`;
     if (this.plan(goalId, ctx.jobId).done) {
       return `${saved} In a sentence or two, say what this milestone is about, without listing the ideas it rests on. Nothing needs asking first; Lati takes it from here.`;
     }
     return `${saved} In a sentence or two, say what this milestone is about and that a few quick questions come first, without listing the ideas it rests on. Then: ${this.measureNext(goalId, ctx.jobId, lines, this.choicesOnly(ctx))}`;
+  }
+
+  private toolAddFacts(ctx: JobCtx, input: ToolInput<"add_facts">): string {
+    const goalId = ctx.goalId!;
+    const goal = this.repo.goal(goalId)!;
+    const store = this.repo.facts;
+    const milestoneId = goal.currentMilestoneId;
+    if (!milestoneId || milestoneId === goal.capstoneClaimId) throw new ToolError("Facts belong to a milestone, and none is being learned now.");
+    if (input.shown && ctx.kind !== "teach") throw new ToolError("shown is for a fact you just told the learner in a lesson.");
+    const inGoal = new Set(this.repo.goalClaims(goalId).map((r) => r.claimId));
+    const ideaIds = (refs: readonly string[] | undefined, cue: string) =>
+      (refs ?? [ctx.kind === "teach" ? (ctx.currentClaimId ?? milestoneId) : milestoneId]).map((ref) => {
+        const id = ctx.draftKeys.get(ref) ?? ref;
+        if (!inGoal.has(id)) throw new ToolError(`usedIn for "${cue}" names "${ref}", which isn't an idea in this goal. Use a draft key or a claim id${ctx.kind === "draft" && !ctx.draftSubmitted && !this.draftsFacts(ctx) ? ", after add_draft_tree" : ""}.`);
+        return id;
+      });
+
+    const sets = store.sets(goalId, milestoneId, ctx.jobId);
+    const asksSame = (s: FactSet) => store.facts(s.factIds.slice(0, 1), ctx.jobId)[0]?.ask === input.ask;
+    const existing = sets.find((s) => s.name.toLowerCase() === input.name.toLowerCase()) ?? (input.shown && !input.askBack ? sets.find(asksSame) : undefined);
+    const both = input.askBack !== undefined || existing?.both === true;
+    let reused = 0;
+    const entries = input.facts.map((f) => {
+      if ("existingId" in f) {
+        const fact = store.fact(f.existingId, ctx.jobId);
+        if (!fact) throw new ToolError(`No saved fact with id ${f.existingId}.`);
+        if (both && !fact.askBack && !input.askBack) throw new ToolError(`"${fact.cue}" has no question the other way round. Give askBack.`);
+        reused++;
+        return { fact, id: fact.id, ideas: ideaIds(f.usedIn, fact.cue) };
+      }
+      const twin = store.twin({ ask: input.ask, cue: f.cue, answer: f.answer }, ctx.jobId);
+      if (twin && !twin.same) {
+        throw new ToolError(`"${f.cue} → ${f.answer}" is already saved as ${twin.fact.id}, asked as "${twin.fact.ask}". If it's the same fact, reuse it with existingId. If not, make the cue say what's different.`);
+      }
+      if (twin) reused++;
+      const fact = twin?.fact ?? {
+        ask: input.ask,
+        askBack: input.askBack ?? null,
+        cue: f.cue,
+        answer: f.answer,
+        accept: f.accept ?? [],
+        cueAccept: f.cueAccept ?? [],
+        lookalikes: f.lookalikes ?? [],
+        note: f.note ?? null,
+        exact: input.exact ?? false,
+      };
+      return { fact, id: twin?.fact.id ?? null, ideas: ideaIds(f.usedIn, f.cue) };
+    });
+
+    const all = [...store.facts(existing?.factIds ?? [], ctx.jobId).filter((f) => !entries.some((e) => e.id === f.id)), ...entries.map((e) => e.fact)];
+    const clash = (key: (f: (typeof all)[number]) => string) => {
+      const seen = new Map<string, (typeof all)[number]>();
+      for (const f of all) {
+        const other = seen.get(key(f));
+        if (other) return [other, f] as const;
+        seen.set(key(f), f);
+      }
+      return null;
+    };
+    const twice = clash((f) => `${f.ask}\u0000${answerKey(f.cue, f.exact)}`);
+    if (twice) throw new ToolError(`"${twice[1].cue}" is in the set twice (${twice[0].answer}, ${twice[1].answer}). Merge them, using accept for a second right answer, or make the cues tell them apart.`);
+    const unclear = both ? clash((f) => answerKey(f.answer, f.exact)) : null;
+    if (unclear) throw new ToolError(`Asked the other way round, "${unclear[0].answer}" fits both "${unclear[0].cue}" and "${unclear[1].cue}". Leave askBack out, or make each answer fit one cue.`);
+    const answers = new Set(all.map((f) => answerKey(f.answer, f.exact)));
+    const thin = answers.size < 3 ? all.find((f) => new Set([...answers, ...f.lookalikes.map((l) => answerKey(l, f.exact))]).size < 3) : undefined;
+    if (thin) throw new ToolError(`The set has fewer than three different answers, so a learner on multiple choice has nothing to choose between. Give "${thin.cue}" lookalikes: at least two plausible wrong answers.`);
+    if (both && all.length < 3) throw new ToolError("A two-way set needs at least three pairs. Leave askBack out.");
+    const total = sets.reduce((n, s) => n + s.factIds.length, 0) + entries.length;
+    if (total > MAX_FACTS_PER_MILESTONE) throw new ToolError(`A milestone holds at most ${MAX_FACTS_PER_MILESTONE} facts. Split the rest into another milestone.`);
+
+    const set: FactSet = existing ?? store.insertSet({ goalId, claimId: milestoneId, name: input.name, source: input.source ?? null, both }, ctx.jobId);
+    if (existing && both && !existing.both) throw new ToolError(`"${existing.name}" is asked one way. Give the two-way facts a set of their own.`);
+    for (const [i, e] of entries.entries()) {
+      const id = e.id ?? store.insert(e.fact, ctx.jobId);
+      if (both && e.id && input.askBack) store.setAskBack(id, input.askBack);
+      store.addToSet(set.id, id, (existing?.factIds.length ?? 0) + i, ctx.jobId);
+      for (const claimId of e.ideas) store.link(id, claimId, ctx.jobId);
+      if (input.shown) ctx.shownFacts.push(id);
+    }
+    ctx.factsAdded = true;
+    if (this.draftsFacts(ctx)) {
+      ctx.transcript.release();
+      return `Saved ${entries.length} facts (${reused} already known to Lati). Add any that are missing. Then say in a sentence or two what the set covers, without the answers, and end your turn.`;
+    }
+    return `Saved ${entries.length} facts (${reused} already known to Lati). ${input.shown ? "Lati asks them tomorrow. Go on with the reasoning." : "Lati asks them when the ideas that use them come up. Go on with this step."}`;
   }
 
   private toolAsk(ctx: JobCtx, input: ToolInput<"ask">): string {
@@ -1593,6 +1934,8 @@ export class Engine {
     if (ctx.goalReached) throw new ToolError("The goal is reached. Don't ask anything; wrap up.");
     if (ctx.moveOn) throw new ToolError("They asked to move on. End your turn.");
     if (ctx.stuck) throw new ToolError("This milestone pauses here. Don't ask anything.");
+    if (ctx.recallNext) throw new ToolError("Lati asks a few facts first. End your turn with no card.");
+    if (ctx.draftSubmitted && !ctx.factsAdded && this.plannedFacts(ctx)) throw new ToolError("Save this milestone's facts with add_facts first.");
     if (ctx.kind === "draft" && !ctx.draftSubmitted) throw new ToolError("Submit the draft tree first, then ask the first question.");
     if (ctx.answered && ctx.answered.kind !== "predict" && ctx.kind !== "practice" && !ctx.called.has("grade")) {
       throw new ToolError(`Grade card ${ctx.answered.id} first.`);
@@ -1804,6 +2147,9 @@ export class Engine {
       return "No grade. Acknowledge briefly and end the turn. Lati handles the next step.";
     }
     const confidence = answer.dontKnow ? null : answer.confidence;
+    const lapses = [...new Set(input.missedFacts)];
+    const strange = lapses.filter((id) => !this.repo.facts.fact(id, ctx.jobId));
+    if (strange.length > 0) throw new ToolError(`These aren't saved facts: ${strange.join(", ")}. Use the ids from the job, or add_facts for a new one.`);
 
     if ((card.kind === "check" || card.kind === "measure" || card.kind === "probe") && ctx.goalId) {
       const parked = this.repo.parkedSet(ctx.goalId, null);
@@ -1861,6 +2207,7 @@ export class Engine {
       const held = r.verdict === "correct" && (graded !== null || !isGuess(confidence));
       if (felt === "easy" && held && ctx.kind === "teach" && (card.kind === "check" || card.kind === "probe")) ctx.optInSources.push(evidenceId);
     }
+    ctx.missedFacts.push(...lapses);
     this.repo.insertJobEvent(ctx.chat.id, ctx.jobId, "grade");
     const overall = graded ? graded.card : results.every((r) => r.verdict === "correct") ? "correct" : results.some((r) => r.verdict !== "wrong") ? "partial" : "wrong";
     ctx.cardUpdates.set(card.id, { verdict: overall, feedback: input.feedback ?? null, ...(graded ? { rubric: graded.rubric } : {}) });
@@ -1991,6 +2338,10 @@ export class Engine {
       return `${lead} Nothing is left to teach. Wrap up briefly.`;
     }
     this.moveTo(ctx, next);
+    if (next.kind === "teach" && this.untried(goalId, next.claimId).length > 0) {
+      ctx.recallNext = true;
+      return `${lead} Before ${lines.get(next.claimId)!.name}, Lati asks a few facts it uses. Close this step in a sentence, without naming those facts, and end your turn with no card.`;
+    }
     return next.kind === "probe"
       ? `${lead}${next.reason === "easy" ? " They marked that one too easy, so the next idea tests out first." : ""} Next, probe this claim${this.choicesOnly(ctx) ? "" : " in writing"} before any teaching: one fresh case that needs it (ask, kind "probe", ${this.choicesOnly(ctx) ? CHOICES_CARD : "no choices, with a modelSolution"}).\n${formatClaims([lines.get(next.claimId)!])}`
       : `${lead} Next claim:\n${formatClaims([lines.get(next.claimId)!])}\nStart teaching it.${
@@ -2116,7 +2467,7 @@ export class Engine {
     let next: PathChange["next"] = null;
     if (leaves) {
       const { kept: left, ready } = milestoneProgress({ ...goal.outline!, milestones }, rows);
-      const m = input.start ? byKey.get(input.start) : left.find((x) => ready.has(x.key) && !x.row.stuck);
+      const m = input.start ? byKey.get(input.start) : left.find((x) => ready.has(x.key) && !x.row.stuck && !x.row.coveredAt);
       if (m) next = { claimId: m.claimId, name: nameOf(m.key) };
     }
     return { milestones, dropped, leaves, next };
@@ -2139,6 +2490,7 @@ export class Engine {
     if (change.leaves) {
       const open = this.repo.openCard(ctx.chat.id);
       if (open) this.repo.removeCard(ctx.chat.id, open.id);
+      this.recall.later(ctx.chat.id);
       this.repo.retireFailedJobs(ctx.chat.id);
       if (change.dropped.some((m) => m.claimId === goal.currentMilestoneId)) this.repo.updateGoal(goal.id, { currentMilestoneId: null, currentClaimId: null, checkDue: null });
     }
@@ -2225,7 +2577,7 @@ export class Engine {
       const outline: GoalOutline = {
         subject: input.subject,
         capstone: input.milestones.length >= 2 ? input.capstone : null,
-        milestones: input.milestones.map((m) => ({ key: m.key, name: m.name, statement: m.statement, canDo: m.canDo, preview: m.preview, after: m.after })),
+        milestones: input.milestones.map((m) => ({ key: m.key, name: m.name, statement: m.statement, canDo: m.canDo, preview: m.preview, after: m.after, ...(m.facts ? { facts: m.facts } : {}) })),
         ...(input.insight ? { insight: input.insight } : {}),
         ...(input.reading ? { reading: input.reading } : {}),
         ...(input.question ? { question: input.question } : {}),
@@ -2259,7 +2611,7 @@ export class Engine {
         continue;
       }
       const claimId = this.materialise(goal, ctx.chat, m, order++);
-      const entry = { key: m.key, name: m.name, statement: m.statement, canDo: m.canDo, preview: m.preview, after, claimId };
+      const entry = { key: m.key, name: m.name, statement: m.statement, canDo: m.canDo, preview: m.preview, after, claimId, ...(m.facts ? { facts: m.facts } : {}) };
       if (back) Object.assign(back, entry, { dropped: false });
       else milestones.push(entry);
     }
@@ -2305,7 +2657,7 @@ export class Engine {
       const milestones = outline.milestones.map((m) => (keys.has(m.key) ? { ...m, after: m.after.filter((k) => keys.has(k)) } : { ...m, dropped: true }));
       let order = 0;
       for (const m of milestones) if (!m.dropped) m.claimId = this.materialise(goal, this.mustChat(goal.chatId), m, order++);
-      const capstone = keys.size >= 2 ? outline.capstone : null;
+      const capstone = keys.size >= 2 && milestones.some((m) => !m.dropped && !isFactsOnly(m)) ? outline.capstone : null;
       const capstoneClaimId = capstone ? this.materialise(goal, this.mustChat(goal.chatId), { ...capstone }, null) : null;
       const brief = this.shapingBrief(goal);
       const now = nowIso();
@@ -2358,6 +2710,7 @@ export class Engine {
         if (goal.currentMilestoneId === m.claimId) {
           const open = this.repo.openCard(goal.chatId);
           if (open) this.repo.removeCard(goal.chatId, open.id);
+          this.recall.later(goal.chatId);
           this.repo.updateGoal(goal.id, { currentMilestoneId: null, currentClaimId: null, checkDue: null });
           this.repo.retireFailedJobs(goal.chatId);
         }
@@ -2375,6 +2728,7 @@ export class Engine {
           if (r.branch === m.claimId && r.claimId !== m.claimId && parked.has(r.claimId) && lastAttempt.has(r.claimId)) this.repo.logGoalChange(goal.id, r.claimId, "unparked", null);
         }
         this.repo.setMilestone(goal.id, m.claimId!, { stuck: false, attemptFrom: nowIso(), checkPending: false });
+        this.recall.later(goal.chatId);
         this.repo.retireFailedJobs(goal.chatId);
         this.repo.insertMessage(goal.chatId, "user", [{ type: "text", text: `Try again: ${m.name}.` }]);
         this.beginMilestone(goal.id, m.claimId!);
@@ -2384,8 +2738,10 @@ export class Engine {
       if (row.stuck) throw new Error("That milestone is stuck: try it again, or drop it.");
       if (!ready.has(key)) throw new Error("That milestone comes after others that aren't reached yet.");
       if (goal.currentMilestoneId === m.claimId && goal.stage !== "paused") throw new Error("You're already learning it.");
+      if (isFactsOnly(m) && row.expanded && this.repo.facts.askable(this.milestoneItems(goal.id, m.claimId)).length === 0) throw new Error("Nothing here is due yet. These facts come back on their own days.");
       if (this.openCard(goal.chatId)) throw new Error("Answer the open question first (or skip it), then switch.");
       transaction(this.repo.db, () => {
+        this.recall.later(goal.chatId);
         this.repo.retireFailedJobs(goal.chatId);
         this.repo.insertMessage(goal.chatId, "user", [{ type: "text", text: `Start: ${m.name}.` }]);
         this.beginMilestone(goal.id, m.claimId!);
@@ -2396,15 +2752,16 @@ export class Engine {
     this.deps.emit({ type: "chat.changed", chatId: goal.chatId });
   }
 
-  private milestoneReached(goal: Goal, chatId: string): void {
-    const id = goal.currentMilestoneId!;
+  private milestoneReached(goal: Goal, chatId: string, id = goal.currentMilestoneId!): void {
     if (id === goal.capstoneClaimId) {
       this.closeTree(goal, chatId, "reached");
       return;
     }
     const row = this.milestoneRow(goal.id, id);
     if (row && !row.reachedAt) this.repo.setMilestone(goal.id, id, { reachedAt: nowIso() });
-    this.repo.updateGoal(goal.id, { currentMilestoneId: null, currentClaimId: null, checkDue: null });
+    // A facts-only milestone can be finished by a review long after its goal closed.
+    if (goal.stage === "done") return;
+    if (goal.currentMilestoneId === id) this.repo.updateGoal(goal.id, { currentMilestoneId: null, currentClaimId: null, checkDue: null });
     const { goal: after, progress: { kept, reached } } = this.snapshot(goal.id);
     if (!after.capstoneClaimId && kept.length > 0 && reached.size === kept.length) {
       this.closeTree(after, chatId, "reached");
@@ -2435,8 +2792,10 @@ export class Engine {
     if (!this.milestoneRow(goal.id, goal.capstoneClaimId)) throw new Error("The final task's idea was deleted from your map.");
     if (!this.idle(goal.chatId)) throw new Error("Wait for the tutor to finish first.");
     if (this.openCard(goal.chatId)) throw new Error("Answer the open question first.");
-    const { kept, reached } = this.snapshot(goal.id).progress;
-    if (reached.size === 0 || reached.size < kept.length) throw new Error("The final task opens once every milestone is reached.");
+    const { kept: all, waiting } = this.snapshot(goal.id).progress;
+    if (all.length === 0 || waiting.size > 0) throw new Error("The final task opens once every milestone is reached.");
+    const reasoned = all.filter((m) => !this.factsOnly(goal, m.claimId));
+    const kept = reasoned.length > 0 ? reasoned : all;
     transaction(this.repo.db, () => {
       const names = new Map(goal.outline!.milestones.map((m) => [m.key, m.canDo]));
       const old = new Map((goal.capstoneRubric ?? []).map((r) => [r.id, r]));
@@ -2532,6 +2891,7 @@ export class Engine {
     transaction(this.repo.db, () => {
       const open = this.repo.openCard(goal.chatId);
       if (open) this.repo.removeCard(goal.chatId, open.id);
+      this.recall.later(goal.chatId);
       this.closeTree(goal, goal.chatId, "wrapped");
     });
     this.deps.emit({ type: "chats.changed" });
@@ -2571,6 +2931,27 @@ export class Engine {
     );
   }
 
+  private commitFacts(ctx: JobCtx, now: Date): void {
+    const store = this.repo.facts;
+    const about = { form: "typed" as const, response: null, chatId: ctx.chat.id, goalId: ctx.goalId };
+    const told = new Set(ctx.shownFacts);
+    for (const factId of told) {
+      if (store.lines([factId])[0]?.state === "new") store.record({ factId, direction: "forward" }, { ...about, kind: "first", outcome: "shown" }, now);
+    }
+    for (const factId of new Set(ctx.missedFacts)) {
+      if (!told.has(factId) && store.fact(factId)) store.record({ factId, direction: "forward" }, { ...about, kind: "used", outcome: "missed" }, now);
+    }
+    if (!ctx.settled) return;
+    const attempt = store.attempt(ctx.settled.attemptId);
+    if (!attempt) return;
+    if (ctx.settled.counts) {
+      store.countAsRecalled(attempt.id);
+      if (ctx.settled.accept && attempt.response) store.acceptAlso(attempt.factId, attempt.direction, attempt.response);
+      this.settleFacts(attempt.factId);
+    } else store.dispute(attempt.id, false);
+    this.recall.setDispute(ctx.chat.id, attempt.id, ctx.settled.counts ? "counted" : "stands");
+  }
+
   private afterCommit(ctx: JobCtx): void {
     const now = new Date();
     this.commitPreferences(ctx);
@@ -2588,6 +2969,7 @@ export class Engine {
     for (const [cardId, update] of ctx.cardUpdates) {
       this.repo.updateCard(ctx.chat.id, cardId, (c) => ({ ...c, ...update }));
     }
+    this.commitFacts(ctx, now);
     if (ctx.kind === "teach" && ctx.goalId) this.repo.updateGoal(ctx.goalId, { currentClaimId: ctx.currentClaimId });
     for (const [claimId, touch] of ctx.touchedClaims) {
       const current = this.repo.schedule(claimId);
@@ -2618,6 +3000,11 @@ export class Engine {
     if (ctx.kind === "teach" && ctx.currentClaimId && this.isTarget(goal.id, ctx.currentClaimId)) {
       if (ctx.askedKind === "check") this.repo.updateGoal(goal.id, { checkDue: null });
       else if (this.targetLessonDone(ctx) && !this.openCard(ctx.chat.id)) this.repo.updateGoal(goal.id, { checkDue: ctx.currentClaimId });
+    }
+    if (this.draftsFacts(ctx)) {
+      this.repo.setMilestone(goal.id, goal.currentMilestoneId!, { expanded: true, measuredAt: nowIso() });
+      ctx.continueAfter = true;
+      return;
     }
     if (ctx.kind === "draft" && ctx.draftSubmitted) {
       this.repo.setMilestone(goal.id, goal.currentMilestoneId!, { expanded: true });

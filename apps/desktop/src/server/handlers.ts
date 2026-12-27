@@ -2,6 +2,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { RpcInput, RpcMethod, RpcOutputs, ServerEvent } from "@lati/contracts";
 import { Effect } from "effect";
+import { ROUND_SIZE } from "@lati/learning-core";
 import type { AppHost } from "./app.ts";
 import { nowIso, transaction } from "./db.ts";
 import type { Engine } from "./engine.ts";
@@ -12,7 +13,7 @@ import type { Prompts } from "./prompts.ts";
 import type { Repo } from "./repo.ts";
 import { annotate, library, notes, studySummary } from "./study.ts";
 import type { Tutor } from "./tutor.ts";
-import { chatSummaries, chatView, claimDetail, graphView, topicClaimIds } from "./views.ts";
+import { chatSummaries, chatView, claimDetail, factDetail, graphView, topicClaimIds, topicFactIds } from "./views.ts";
 
 /** Who's calling: the host machine, or a connected browser. */
 export type Caller = "owner" | "device";
@@ -82,6 +83,7 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
       transaction(repo.db, () => {
         repo.saveStudyPreferences(chatId, patch);
         if (replaceOpenCard) engine.replaceOpenCard(chatId);
+        engine.refreshRecall(chatId);
       });
       emit({ type: "chat.changed", chatId });
       return studySummary(repo, chatId);
@@ -95,8 +97,9 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
     },
     "study.review": () => {
       const claimIds = repo.dueClaims(nowIso(), 3);
-      if (!claimIds.length) throw new Error("No reviews are due right now.");
-      return { chatId: engine.createPractice({ claimIds, title: "Today's review" }) };
+      const factIds = repo.facts.due(nowIso()).slice(0, ROUND_SIZE).map((f) => f.factId);
+      if (!claimIds.length && !factIds.length) throw new Error("No reviews are due right now.");
+      return { chatId: engine.createPractice({ claimIds, factIds, title: "Today's review" }) };
     },
     "study.library": () => library(repo),
     "study.notes": ({ chatId }) => notes(repo, chatId),
@@ -145,7 +148,29 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
     "chats.get": ({ chatId }) => chatView(repo, engine, chatId),
     "chats.createGoal": ({ text, material }) => ({ chatId: engine.createGoal(text, material) }),
     "chats.createFree": () => ({ chatId: engine.createFree() }),
-    "chats.createPractice": ({ claimIds, topicId, title }) => ({ chatId: engine.createPractice({ claimIds: topicId ? topicClaimIds(repo, topicId) : claimIds, title }) }),
+    "chats.createPractice": ({ claimIds, factIds, topicId, title }) => ({
+      chatId: engine.createPractice(topicId ? { claimIds: topicClaimIds(repo, topicId), factIds: topicFactIds(repo, topicId), title } : { claimIds, factIds, title }),
+    }),
+    "recall.answer": ({ chatId, text, ...at }) => engine.answerRecall(chatId, at, text),
+    "recall.later": ({ chatId, roundId }) => {
+      engine.laterRecall(chatId, roundId);
+      return OK;
+    },
+    "recall.dispute": ({ chatId, roundId, itemId }) => {
+      engine.disputeRecall(chatId, roundId, itemId);
+      return OK;
+    },
+    "facts.get": ({ factId }) => factDetail(repo, factId),
+    "facts.delete": ({ factId }) => {
+      if (!repo.facts.fact(factId)) throw new Error("That fact isn't saved any more.");
+      transaction(repo.db, () => {
+        repo.facts.delete([factId]);
+        engine.factsDeleted([factId]);
+      });
+      graphChanged();
+      chatsChanged();
+      return OK;
+    },
     "chats.send": ({ chatId, text, shaping }) => {
       engine.send(chatId, text, shaping);
       return OK;
@@ -263,6 +288,7 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
       for (const id of gone) engine.forget(id);
       // Before any await: a message sent meanwhile would skip it.
       engine.ideasDeleted(touched);
+      engine.factsDeleted(work.facts.drop);
       await removeSessions(gone);
       chatsChanged();
       graphChanged();

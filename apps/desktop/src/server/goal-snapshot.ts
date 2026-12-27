@@ -17,6 +17,8 @@ export interface MilestoneProgress {
   /** Keys of kept milestones: reached, and able to start now. */
   reached: Set<string>;
   ready: Set<string>;
+  /** Keys that still hold later milestones up. Facts waiting for another day don't. */
+  waiting: Set<string>;
 }
 
 /** Which kept milestones are reached, and which wait on nothing that isn't. */
@@ -26,10 +28,12 @@ export function milestoneProgress(outline: GoalOutline, rows: ReadonlyMap<string
     return row ? [{ key: m.key, claimId: row.claimId, after: m.after, row }] : [];
   });
   const open = new Set(kept.filter((m) => !m.row.reachedAt).map((m) => m.key));
+  const waiting = new Set(kept.filter((m) => !m.row.reachedAt && !m.row.coveredAt).map((m) => m.key));
   return {
     kept,
     reached: new Set(kept.filter((m) => !open.has(m.key)).map((m) => m.key)),
-    ready: new Set(kept.filter((m) => open.has(m.key) && !m.after.some((k) => open.has(k))).map((m) => m.key)),
+    ready: new Set(kept.filter((m) => open.has(m.key) && !m.after.some((k) => waiting.has(k))).map((m) => m.key)),
+    waiting,
   };
 }
 
@@ -70,7 +74,7 @@ export class GoalSnapshot {
     this.rows = new Map(rows.map((r) => [r.claimId, r]));
     this.roots = new Set(rows.filter((r) => r.role === "target").map((r) => r.claimId));
     this.premiseLinks = links.filter((l) => !this.roots.has(l.premiseId) && this.rows.has(l.premiseId) && this.rows.has(l.claimId));
-    this.progress = isStarted(goal) ? milestoneProgress(goal.outline!, this.rows) : { kept: [], reached: new Set(), ready: new Set() };
+    this.progress = isStarted(goal) ? milestoneProgress(goal.outline!, this.rows) : { kept: [], reached: new Set(), ready: new Set(), waiting: new Set() };
     const parked = new Set<string>();
     for (const p of parkLog) if (p.parked) parked.add(p.claimId); else parked.delete(p.claimId);
     this.parked = parked;

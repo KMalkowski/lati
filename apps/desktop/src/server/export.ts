@@ -1,7 +1,7 @@
 import { Connection } from "./connection.ts";
 import { PENDING_TABLES, type Db } from "./db.ts";
 
-const TABLES = ["claims", "edges", "claim_sources", "claim_edits", "evidence", "schedule", "goals", "goal_claims", "goal_log", "chats", "messages", "study_notes", "study_sessions", "prompts", "settings", "imports"];
+const TABLES = ["claims", "edges", "claim_sources", "claim_edits", "evidence", "schedule", "facts", "fact_sets", "fact_set_items", "fact_links", "fact_attempts", "fact_schedule", "goals", "goal_claims", "goal_log", "chats", "messages", "study_notes", "study_sessions", "prompts", "settings", "imports"];
 
 /** Everything saved, as one JSON object. Secrets stay out, even encrypted. */
 export function exportAll(db: Db): Record<string, unknown> {

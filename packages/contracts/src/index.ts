@@ -80,6 +80,8 @@ export interface OutlineMilestone {
   canDo: string;
   preview: string[];
   after: string[];
+  /** A finite set of facts to recall. `only`: the milestone is nothing but those facts, with no idea to reason out. */
+  facts?: { name: string; only: boolean };
   claimId?: string;
   dropped?: boolean;
 }
@@ -172,12 +174,134 @@ export interface Card {
   canUndoKnown?: boolean;
 }
 
+/** Forward asks for the answer from the cue; back asks for the cue from the answer. */
+export const FactDirection = z.enum(["forward", "back"]);
+export type FactDirection = z.infer<typeof FactDirection>;
+
+/** Typed answers show recall. Picking from options only shows recognition, so the two are counted apart. */
+export type RecallForm = "typed" | "choice";
+
+/** aided: right, but the tutor had written since the question came up. shown: a new fact the learner asked to see. */
+export type RecallOutcome = "recalled" | "missed" | "aided" | "shown";
+
+/** first: counts. again: soon after the answer was on screen. used: a lapse the tutor saw while the learner used it. */
+export type RecallKind = "first" | "again" | "used";
+
+export interface FactScore {
+  recalled: number;
+  attempts: number;
+  recognized: number;
+  choiceAttempts: number;
+}
+
+export interface Fact {
+  id: string;
+  ask: string;
+  askBack: string | null;
+  cue: string;
+  answer: string;
+  accept: string[];
+  cueAccept: string[];
+  lookalikes: string[];
+  note: string | null;
+  /** Capitals and accents matter. */
+  exact: boolean;
+  createdAt: string;
+}
+
+export interface FactLine {
+  id: string;
+  ask: string;
+  cue: string;
+  answer: string;
+  score: FactScore;
+  state: "new" | "learning" | "held";
+  due: boolean;
+}
+
+export interface FactProgress {
+  total: number;
+  tried: number;
+  held: number;
+  /** Held, but shown only by picking from options. */
+  recognizedOnly: number;
+  due: number;
+  nextDue: string | null;
+}
+
+export interface FactSetView {
+  id: string;
+  name: string;
+  source: string | null;
+  both: boolean;
+  facts: (FactLine & { claimIds: string[] })[];
+}
+
+export interface FactDetail {
+  fact: Fact;
+  state: FactLine["state"];
+  directions: { direction: FactDirection; ask: string; from: string; to: string; score: FactScore; nextReview: string | null }[];
+  history: {
+    id: string;
+    at: string;
+    direction: FactDirection;
+    kind: RecallKind;
+    outcome: RecallOutcome;
+    form: RecallForm;
+    response: string | null;
+    disputed: boolean;
+  }[];
+  ideas: Claim[];
+  sets: { id: string; name: string; goal: string; chatId: string }[];
+}
+
+export interface RecallResult {
+  attemptId: string;
+  outcome: RecallOutcome;
+  kind: RecallKind;
+  form: RecallForm;
+  response: string | null;
+  answer: string;
+  note: string | null;
+  /** One or two letters off: still a miss, since Iran and Iraq are too. */
+  close?: boolean;
+  /** Their answer belongs to this other cue in the set. */
+  confusedWith?: string;
+  disputed?: "open" | "counted" | "stands";
+}
+
+export interface RecallItem {
+  id: string;
+  factId: string;
+  direction: FactDirection;
+  ask: string;
+  cue: string;
+  isNew: boolean;
+  choices?: string[];
+  askedAt?: string;
+  result?: RecallResult;
+  retry?: RecallResult;
+}
+
+export interface RecallRound {
+  id: string;
+  title: string;
+  /** All the facts in the round. The view leaves out the ones not asked yet: a cue can give another one's answer away. */
+  total: number;
+  items: RecallItem[];
+  queue: { itemId: string; retry: boolean }[];
+  closed: "done" | "later" | null;
+  // Server-only: the step this round put off.
+  resume?: unknown;
+}
+
 export type MessagePart =
   | { type: "text"; text: string; source?: string }
   | { type: "card"; card: Card }
   | { type: "notice"; tone: "info" | "progress" | "warning"; text: string; action?: "show-plan" }
   | { type: "outline"; revision: number; outline: GoalOutline }
-  | { type: "milestone"; event: "reached" | "stuck"; key: string };
+  | { type: "milestone"; event: "reached" | "stuck" | "covered"; key: string }
+  | { type: "recall"; round: RecallRound };
 
 export interface Message {
   id: string;
@@ -220,11 +344,13 @@ export interface GoalView {
   claimIds: string[];
   measure: { asked: number; more: number } | null;
   practicable: number;
+  factIds: string[];
   outcome: GoalOutcome | null;
   tree: TreeView | null;
 }
 
-export type MilestoneState = "reached" | "current" | "ready" | "waiting" | "stuck" | "dropped" | "unreached";
+/** covered: every fact in a facts-only milestone was tried, and some still have to be recalled on another day. */
+export type MilestoneState = "reached" | "current" | "ready" | "waiting" | "stuck" | "dropped" | "unreached" | "covered";
 
 export interface MilestoneView {
   key: string;
@@ -239,6 +365,10 @@ export interface MilestoneView {
   step: "expand" | "measure" | "teach" | null;
   ideas: number;
   known: number;
+  factsPlanned: string | null;
+  factsOnly: boolean;
+  facts: FactProgress | null;
+  factSets: FactSetView[];
   reachedAt: string | null;
   order: number;
 }
@@ -273,7 +403,7 @@ export interface TreeView {
 
 export interface GoalOutcome {
   closedReason: "reached" | "wrapped";
-  milestones: { key: string; name: string; skill: string; reachedAt: string | null }[];
+  milestones: { key: string; name: string; skill: string; reachedAt: string | null; factsOnly: boolean; facts: FactProgress | null }[];
   capstone: { name: string; skill: string; passed: boolean } | null;
   ideas: number;
   startedAt: string | null;
@@ -288,6 +418,7 @@ export interface ChatView {
   queued: number;
   resume: "retry" | "continue" | null;
   openCardId: string | null;
+  openRoundId: string | null;
   ended: boolean;
   undone: string[];
 }
@@ -314,6 +445,20 @@ export interface GraphNodeView {
   topicId: string | null;
   inGoal: boolean;
   target: boolean;
+  /** A facts-only milestone: it names a set of facts, not an idea to understand. */
+  factsOnly: boolean;
+}
+
+export interface GraphFactView extends FactLine {
+  collectionId: string;
+  claimIds: string[];
+}
+
+/** Facts that belong together, drawn as one node on the map. */
+export interface GraphCollectionView {
+  id: string;
+  name: string;
+  topicId: string | null;
 }
 
 export interface GraphTopicView {
@@ -327,12 +472,17 @@ export interface GraphTopicView {
   dueKnown: number;
   practicable: number;
   parked: number;
+  facts: number;
+  factsHeld: number;
+  factsDue: number;
 }
 
 export interface GraphView {
   topics: GraphTopicView[];
   nodes: GraphNodeView[];
   edges: { id: string; premiseId: string; claimId: string; pending: boolean }[];
+  facts: GraphFactView[];
+  collections: GraphCollectionView[];
   focusTopicId: string | null;
   goal: { id: string; title: string; claims: number } | null;
   totalClaims: number;
@@ -348,6 +498,8 @@ export interface ClaimDetail {
   sources: { kind: string; ref: string; label: string }[];
   nextReview: string | null;
   practicable: boolean;
+  facts: FactLine[];
+  factsOnly: boolean;
 }
 
 export const ProviderId = z.enum(["claude", "antigravity"]);
@@ -444,6 +596,7 @@ export interface PracticeSummary {
   available: number;
   fresh: number;
   nextDue: string | null;
+  facts: { due: number; fresh: number; total: number };
 }
 
 export const CardEvent = z.enum(["exposed", "answerable", "first_input", "submitted", "left", "returned", "verdict_rendered"]);
@@ -468,6 +621,7 @@ export interface StudySummary {
   target: number;
   questionFormat: QuestionFormat;
   explanationLength: ExplanationLength;
+  facts: { answered: number; recalled: number };
 }
 
 export interface LibraryEntry extends StudyNote {
@@ -528,8 +682,15 @@ export const RpcInputs = {
   "chats.createPractice": z.object({
     claimIds: z.array(Id).max(2_000).optional(),
     topicId: z.string().max(2_000).optional(),
+    factIds: z.array(Id).max(2_000).optional(),
     title: z.string().trim().max(120).optional(),
   }),
+  /** `text` null: "I don't know", or "Show me" on a new fact. */
+  "recall.answer": z.object({ chatId: Id, roundId: Id, itemId: Id, retry: z.boolean(), text: z.string().trim().min(1).max(500).nullable() }),
+  "recall.later": z.object({ chatId: Id, roundId: Id }),
+  "recall.dispute": z.object({ chatId: Id, roundId: Id, itemId: Id }),
+  "facts.get": z.object({ factId: Id }),
+  "facts.delete": z.object({ factId: Id }),
   "chats.send": z.object({
     chatId: Id,
     text: z.string().trim().min(1).max(20_000),
@@ -647,6 +808,11 @@ export interface RpcOutputs {
   "chats.createGoal": { chatId: string };
   "chats.createFree": { chatId: string };
   "chats.createPractice": { chatId: string };
+  "recall.answer": RecallResult;
+  "recall.later": { ok: true };
+  "recall.dispute": { ok: true };
+  "facts.get": FactDetail;
+  "facts.delete": { ok: true };
   "chats.send": { ok: true };
   "chats.answerCard": { ok: true };
   "chats.nextProblem": { ok: true };
@@ -692,6 +858,8 @@ export interface DeletePlan {
   orphanGoals: string[];
   chats: { id: string; title: string; open: boolean }[];
   goals: { id: string; title: string; lostTarget: boolean }[];
+  /** Facts nothing else uses, deleted with it. */
+  facts: number;
   blocked: string | null;
   token: string;
 }

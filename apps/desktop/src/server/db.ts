@@ -30,9 +30,10 @@ const SYNCED_TABLES = [
   "prompts",
   "settings",
 ] as const;
+const FACT_TABLES = ["facts", "fact_sets", "fact_set_items", "fact_links", "fact_attempts", "fact_schedule"] as const;
 
 // 16: pre-cleanup schema; 17: Mac schema with study tables; 18: Linux pre-merge schema; 19: unified schema.
-const SCHEMA_VERSION = 20;
+const SCHEMA_VERSION = 21;
 
 const SCHEMA = `
   CREATE TABLE claims (
@@ -102,6 +103,7 @@ const SCHEMA = `
     title TEXT NOT NULL,
     goal_id TEXT,
     focus TEXT,
+    fact_focus TEXT,
     provider_session_id TEXT,
     read_at TEXT,
     created_at TEXT NOT NULL,
@@ -153,6 +155,7 @@ const SCHEMA = `
     stuck INTEGER NOT NULL DEFAULT 0,
     attempt_from TEXT,
     check_pending INTEGER NOT NULL DEFAULT 0,
+    covered_at TEXT,
     job_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -299,6 +302,90 @@ const EXTRA_TABLES = `
   );
 `;
 
+const FACTS = `
+  CREATE TABLE IF NOT EXISTS facts (
+    id TEXT PRIMARY KEY,
+    ask TEXT NOT NULL,
+    ask_back TEXT,
+    cue TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    accept TEXT NOT NULL DEFAULT '[]',
+    cue_accept TEXT NOT NULL DEFAULT '[]',
+    lookalikes TEXT NOT NULL DEFAULT '[]',
+    note TEXT,
+    exact INTEGER NOT NULL DEFAULT 0,
+    norm TEXT NOT NULL,
+    pair_norm TEXT NOT NULL,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS facts_norm ON facts(norm);
+  CREATE INDEX IF NOT EXISTS facts_pair_norm ON facts(pair_norm);
+
+  CREATE TABLE IF NOT EXISTS fact_sets (
+    id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    source TEXT,
+    both INTEGER NOT NULL DEFAULT 0,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS fact_sets_goal ON fact_sets(goal_id, claim_id);
+
+  CREATE TABLE IF NOT EXISTS fact_set_items (
+    set_id TEXT NOT NULL REFERENCES fact_sets(id) ON DELETE CASCADE,
+    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (set_id, fact_id)
+  );
+  CREATE INDEX IF NOT EXISTS fact_set_items_fact ON fact_set_items(fact_id);
+
+  CREATE TABLE IF NOT EXISTS fact_links (
+    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+    claim_id TEXT NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (fact_id, claim_id)
+  );
+  CREATE INDEX IF NOT EXISTS fact_links_claim ON fact_links(claim_id);
+
+  CREATE TABLE IF NOT EXISTS fact_attempts (
+    id TEXT PRIMARY KEY,
+    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+    direction TEXT NOT NULL CHECK (direction IN ('forward', 'back')),
+    kind TEXT NOT NULL CHECK (kind IN ('first', 'again', 'used')),
+    outcome TEXT NOT NULL CHECK (outcome IN ('recalled', 'missed', 'aided', 'shown')),
+    form TEXT NOT NULL CHECK (form IN ('typed', 'choice')),
+    response TEXT,
+    disputed INTEGER NOT NULL DEFAULT 0,
+    prev_step INTEGER,
+    chat_id TEXT,
+    goal_id TEXT,
+    round_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS fact_attempts_fact ON fact_attempts(fact_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS fact_schedule (
+    fact_id TEXT NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+    direction TEXT NOT NULL CHECK (direction IN ('forward', 'back')),
+    step INTEGER NOT NULL,
+    due_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (fact_id, direction)
+  );
+`;
+
 const FROM_16 = `
   UPDATE goal_claims SET role = 'draft' WHERE role = 'remediation';
   UPDATE evidence SET type = 'checked_correct' WHERE type = 'explained_back';
@@ -316,16 +403,23 @@ const FROM_16 = `
 `;
 
 function changeLogTriggers(table: string): string {
-  const key = table === "goal_claims" ? "NEW.goal_id || ':' || NEW.claim_id" : table === "schedule" ? "NEW.claim_id" : "NEW.id";
+  const composite: Record<string, string> = {
+    goal_claims: "NEW.goal_id || ':' || NEW.claim_id",
+    schedule: "NEW.claim_id",
+    fact_set_items: "NEW.set_id || ':' || NEW.fact_id",
+    fact_links: "NEW.fact_id || ':' || NEW.claim_id",
+    fact_schedule: "NEW.fact_id || ':' || NEW.direction",
+  };
+  const key = composite[table] ?? "NEW.id";
   const oldKey = key.replaceAll("NEW.", "OLD.");
   return `
-  CREATE TRIGGER ${table}_log_i AFTER INSERT ON ${table} BEGIN
+  CREATE TRIGGER IF NOT EXISTS ${table}_log_i AFTER INSERT ON ${table} BEGIN
     INSERT INTO change_log(table_name, row_id, op, at) VALUES ('${table}', ${key}, 'insert', strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   END;
-  CREATE TRIGGER ${table}_log_u AFTER UPDATE ON ${table} BEGIN
+  CREATE TRIGGER IF NOT EXISTS ${table}_log_u AFTER UPDATE ON ${table} BEGIN
     INSERT INTO change_log(table_name, row_id, op, at) VALUES ('${table}', ${key}, 'update', strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   END;
-  CREATE TRIGGER ${table}_log_d AFTER DELETE ON ${table} BEGIN
+  CREATE TRIGGER IF NOT EXISTS ${table}_log_d AFTER DELETE ON ${table} BEGIN
     INSERT INTO change_log(table_name, row_id, op, at) VALUES ('${table}', ${oldKey}, 'delete', strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   END;`;
 }
@@ -345,7 +439,7 @@ export function openDb(file: string): Db {
 function migrate(db: Db): void {
   const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
   if (version === SCHEMA_VERSION) return;
-  if (version !== 0 && version !== 16 && version !== 17 && version !== 18 && version !== 19) {
+  if (version !== 0 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20) {
     throw new Error(`This database has schema version ${version}; this build of Lati opens versions 16–${SCHEMA_VERSION}.`);
   }
   transaction(db, () => {
@@ -362,11 +456,19 @@ function migrate(db: Db): void {
         renormalize(db);
       }
       db.exec(EXTRA_TABLES);
-      const study = new Set((db.prepare("PRAGMA table_info(study_sessions)").all() as { name: string }[]).map((c) => c.name));
-      for (const column of ["question_format", "explanation_length"]) if (!study.has(column)) db.exec(`ALTER TABLE study_sessions ADD COLUMN ${column} TEXT`);
+      for (const column of ["question_format", "explanation_length"]) addTextColumn(db, "study_sessions", column);
+      addTextColumn(db, "goal_claims", "covered_at");
+      addTextColumn(db, "chats", "fact_focus");
     }
+    db.exec(FACTS);
+    for (const t of FACT_TABLES) db.exec(changeLogTriggers(t));
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   });
+}
+
+function addTextColumn(db: Db, table: string, column: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
 }
 
 /** The key duplicates are found by, once its rules change. */
@@ -593,4 +695,4 @@ export function transaction<T>(db: Db, fn: () => T): T {
 }
 
 // Rows a job writes stay pending (job_id set) until it commits.
-export const PENDING_TABLES = ["claims", "edges", "claim_sources", "evidence", "goal_claims", "goal_log"] as const;
+export const PENDING_TABLES = ["claims", "edges", "claim_sources", "evidence", "goal_claims", "goal_log", "facts", "fact_sets", "fact_set_items", "fact_links"] as const;

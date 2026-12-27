@@ -1,5 +1,6 @@
 import { CardKind, ExplanationLength, type JobKind, QuestionFormat, Verdict } from "@lati/contracts";
 import { z } from "zod";
+import { MAX_FACTS_PER_CALL } from "./facts.ts";
 import { MAX_MILESTONES } from "./outline.ts";
 
 const claimText = {
@@ -23,7 +24,7 @@ export const ToolInputs = {
         canDo: z.string().trim().min(3).max(200).describe("What they'll be able to do at the end, in a line."),
       })
       .nullable()
-      .describe("The goal's top claim, learned last through one written task. null for a narrow goal (one milestone)."),
+      .describe("The goal's top claim, learned last through one written task. null for a narrow goal (one milestone), and for a goal made only of facts."),
     milestones: z
       .array(
         z.object({
@@ -33,6 +34,13 @@ export const ToolInputs = {
           canDo: z.string().trim().min(3).max(200).describe("What they'll be able to do once it's reached."),
           preview: z.array(z.string().trim().min(2).max(120)).min(2).max(3).describe("Two or three short lines on what it covers."),
           after: z.array(z.string().min(1)).max(MAX_MILESTONES - 1).describe("Keys of milestones it comes after (order only)."),
+          facts: z
+            .object({
+              name: z.string().trim().min(2).max(60).describe("The set as the learner would say it, with its size and scope: '20 element symbols from your notes'."),
+              only: z.boolean().describe("true: the milestone is nothing but these facts (capitals, vocabulary, dates), with no idea to reason out. false: it also teaches ideas that use them."),
+            })
+            .optional()
+            .describe("Only when the learner must produce agreed names, symbols, dates or values from memory. Leave it out when they'd have a reference at hand."),
         }),
       )
       .min(1)
@@ -75,6 +83,34 @@ export const ToolInputs = {
         }),
       )
       .max(120),
+  },
+  add_facts: {
+    name: z.string().trim().min(2).max(60).describe("The set's name: 'Element symbols'. The same name again adds to that set."),
+    ask: z.string().trim().min(3).max(120).describe("The question every cue answers, without the cue: 'What is the chemical symbol?'"),
+    askBack: z.string().trim().min(3).max(120).optional().describe("Only if the goal needs the other direction too: the question asked when the answer is shown and the cue is wanted ('Which element is this?'). Doubles the reviews."),
+    exact: z.boolean().optional().describe("true when capitals or accents matter (Co is not CO)."),
+    source: z.string().trim().max(200).optional().describe("Where the list and its scope come from: the learner's notes, a named reference and its date."),
+    shown: z.boolean().optional().describe("Teach only: you just told the learner these, so Lati first asks them tomorrow."),
+    facts: z
+      .array(
+        z.union([
+          z.object({
+            cue: z.string().trim().min(1).max(160).describe("What's shown: 'Iron'. Specific enough that only one answer fits."),
+            answer: z.string().trim().min(1).max(160).describe("What they must produce: 'Fe'."),
+            accept: z.array(z.string().trim().min(1).max(160)).max(8).optional().describe("Other answers you'd count as fully right (agreed spellings, short forms). Never near misses."),
+            cueAccept: z.array(z.string().trim().min(1).max(160)).max(8).optional().describe("The same for the cue, when askBack is set."),
+            lookalikes: z.array(z.string().trim().min(1).max(160)).max(4).optional().describe("Plausible wrong answers, for learners on multiple choice. Needed when the set has fewer than three different answers."),
+            note: z.string().trim().max(240).optional().describe("One line of context shown after they answer: an origin, a contrast, a memory aid."),
+            usedIn: z.array(z.string().min(1)).max(12).optional().describe("The ideas that use it: draft keys or claim ids. Omit it for the milestone itself."),
+          }),
+          z.object({
+            existingId: z.string().min(1).describe("A fact search_claims returned that asks the same thing."),
+            usedIn: z.array(z.string().min(1)).max(12).optional(),
+          }),
+        ]),
+      )
+      .min(1)
+      .max(MAX_FACTS_PER_CALL),
   },
   ask: {
     kind: CardKind.describe("measure: a \"Where you are\" click. probe: a written question to settle what they hold, asked when Lati says so. predict / check: Teach cycle. problem: Practice."),
@@ -136,6 +172,17 @@ export const ToolInputs = {
       .max(10)
       .optional()
       .describe("A card with criteria: one result per criterion id. Lati works out the verdict from them."),
+    missedFacts: z
+      .array(z.string().min(1))
+      .min(1)
+      .max(10)
+      .optional()
+      .describe("Ids of listed facts they got wrong or had to be given. Lati brings those back on their own, so leave them out of the verdict: grade only the reasoning."),
+  },
+  settle_recall: {
+    attemptId: z.string().min(1),
+    counts: z.boolean().describe("true when their answer is right by any fair reading."),
+    accept: z.boolean().optional().describe("With counts: also accept this answer from now on."),
   },
   propose_premise: {
     claimId: z.string().min(1).describe("The claim the learner is stuck on."),
@@ -163,13 +210,16 @@ export type ToolName = keyof typeof ToolInputs;
 export type ToolInput<N extends ToolName> = z.infer<z.ZodObject<(typeof ToolInputs)[N]>>;
 
 export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
-  search_claims: "Search the learner's knowledge graph for claims with a similar meaning. Returns ids, names, statements and status.",
+  search_claims: "Search the learner's knowledge graph for claims with a similar meaning, and for saved facts. Returns ids, names, statements and status.",
   get_claim: "Read one claim with its premises, dependents and evidence.",
   set_outline: "Write the goal's outline: the subject, its final claim (capstone) and its milestones in order. Lati shows it to the learner to shape and start.",
   add_draft_tree:
     "Submit the whole draft tree in one call: target claims, the claims they rest on, and premise → claim edges. Reuse existing claims with existingId.",
   ask: "Show the learner a question card. They answer in the card with their confidence, and can think aloud in a box above the answer. End your turn after calling it.",
   grade: "Grade the learner's answer on a card. Lati records the evidence and replies with what to do next.",
+  add_facts:
+    "Save facts the learner should be able to recall, each a cue and its answer, linked to the ideas that use them. Lati asks them in short rounds, grades them itself and brings each back on its own schedule.",
+  settle_recall: "Decide a recall answer the learner says should have counted.",
   propose_premise:
     "Add a missing prerequisite under the current teaching claim when the learner identifies it, their reasoning shows it, or Lati requests it. Teach it next, then return.",
   change_plan:
@@ -180,11 +230,11 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
 
 export const TOOLS_BY_JOB: Record<JobKind, readonly ToolName[]> = {
   scope: ["search_claims", "set_outline", "set_study_preferences"],
-  draft: ["search_claims", "get_claim", "add_draft_tree", "ask", "set_study_preferences"],
+  draft: ["search_claims", "get_claim", "add_draft_tree", "add_facts", "ask", "set_study_preferences"],
   measure: ["search_claims", "get_claim", "ask", "grade", "change_plan", "set_study_preferences"],
-  teach: ["search_claims", "get_claim", "ask", "grade", "propose_premise", "change_plan", "set_study_preferences"],
+  teach: ["search_claims", "get_claim", "ask", "grade", "propose_premise", "add_facts", "change_plan", "set_study_preferences"],
   practice: ["get_claim", "ask", "grade", "set_study_preferences"],
-  chat: ["search_claims", "get_claim", "change_plan", "set_study_preferences"],
+  chat: ["search_claims", "get_claim", "change_plan", "settle_recall", "set_study_preferences"],
 };
 
 export const CARD_KINDS_BY_JOB: Record<JobKind, readonly CardKind[]> = {

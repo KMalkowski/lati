@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DeletePlan } from "@lati/contracts";
 import { OTHER_ISLAND } from "@lati/learning-core";
+import type { FactStore } from "./fact-store.ts";
 import type { Repo } from "./repo.ts";
 
 export type DeleteTarget = { claimId: string } | { topicId: string };
@@ -8,6 +9,7 @@ export type DeleteTarget = { claimId: string } | { topicId: string };
 export interface DeleteWork {
   plan: DeletePlan;
   detach: { claimId: string; topicKey: string }[];
+  facts: ReturnType<FactStore["afterDelete"]>;
 }
 
 export function planDelete(repo: Repo, target: DeleteTarget, busy: (chatId: string) => boolean): DeleteWork {
@@ -42,6 +44,7 @@ export function planDelete(repo: Repo, target: DeleteTarget, busy: (chatId: stri
     const links = cutLinks(gone);
     const cut = rows.filter((r) => repo.goal(r.goal_id)?.stage !== "done").map((r) => ({ title: title(r.goal_id), n: orphansOf(repo, r.goal_id, gone).length })).filter((g) => g.n > 0);
     const orphans = cut.reduce((n, g) => n + g.n, 0);
+    const facts = repo.facts.afterDelete(gone, new Set());
     return {
       plan: {
         claimIds: [claim.id],
@@ -52,10 +55,12 @@ export function planDelete(repo: Repo, target: DeleteTarget, busy: (chatId: stri
         orphanGoals: cut.map((g) => g.title),
         chats: [],
         goals,
+        facts: facts.drop.length,
         blocked,
-        token: token([claim.id], goals.toSorted((a, b) => a.id.localeCompare(b.id)), links, cut),
+        token: token([claim.id], goals.toSorted((a, b) => a.id.localeCompare(b.id)), links, cut, facts),
       },
       detach: [],
+      facts,
     };
   }
 
@@ -80,6 +85,7 @@ export function planDelete(repo: Repo, target: DeleteTarget, busy: (chatId: stri
     .map((m) => ({ claimId: m.claimId, topicKey: m.topicKey }))
     .toSorted((a, b) => `${a.claimId}${a.topicKey}`.localeCompare(`${b.claimId}${b.topicKey}`));
   const links = cutLinks(goneSet);
+  const facts = repo.facts.afterDelete(goneSet, new Set([...topics].filter((k) => k.startsWith("g:")).map((k) => k.slice(2))));
   return {
     plan: {
       claimIds: ids,
@@ -90,15 +96,19 @@ export function planDelete(repo: Repo, target: DeleteTarget, busy: (chatId: stri
       orphanGoals: [],
       chats,
       goals: [],
+      facts: facts.drop.length,
       blocked: blockedBusy,
-      token: token(ids.toSorted(), chats.toSorted((a, b) => a.id.localeCompare(b.id)), links, detach),
+      token: token(ids.toSorted(), chats.toSorted((a, b) => a.id.localeCompare(b.id)), links, detach, facts),
     },
     detach,
+    facts,
   };
 }
 
-export function runDelete(repo: Repo, { plan, detach }: DeleteWork): string[] {
+export function runDelete(repo: Repo, { plan, detach, facts }: DeleteWork): string[] {
   const ids = new Set(plan.claimIds);
+  for (const { factId, claimId } of facts.relink) repo.facts.link(factId, claimId, null);
+  repo.facts.delete(facts.drop);
   for (const c of plan.chats) repo.deleteChat(c.id);
   for (const d of detach) repo.detachSession(d.claimId, d.topicKey);
   const open = repo.goalIds().filter((id) => {

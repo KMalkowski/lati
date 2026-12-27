@@ -24,7 +24,7 @@ export interface Timing {
 
 export type JobInput =
   | { type: "start" }
-  | { type: "message"; text: string; messageId?: string; backgroundCardId?: string; shaping?: { revision: number; leftOut: string[] } }
+  | { type: "message"; text: string; messageId?: string; backgroundCardId?: string; disputeId?: string; shaping?: { revision: number; leftOut: string[] } }
   | { type: "answer"; cardId: string }
   | { type: "next"; after?: "dontKnow" | "known"; fromCard?: string }
   | { type: "continue"; fromCard?: string; note?: "hard" | "known" | "reformat" }
@@ -569,6 +569,11 @@ export class Runner {
           const o = p.outline;
           const words = [o.reading, o.question].filter(Boolean).join(" ");
           lines.push(`tutor outline: ${o.subject}: ${o.milestones.map((x) => x.name).join(", ")}.${words ? ` ${words}` : ""}`);
+        }
+        if (p.type === "recall") {
+          const { items } = p.round;
+          const named = (want: (o: string | undefined) => boolean) => items.filter((i) => want(i.result?.outcome)).map((i) => i.cue).join(", ") || "none";
+          lines.push(`Lati asked facts itself (${p.round.title || "quick recall"}): right: ${named((o) => o === "recalled")}; not yet: ${named((o) => o !== undefined && o !== "recalled")}`);
         }
         if (p.type === "card") {
           const a = p.card.answer;

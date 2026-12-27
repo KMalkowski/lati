@@ -1,4 +1,4 @@
-import type { CardAnswer, CardKind, ClaimStatus, GoalOutline, Stage, StudyPreferences } from "@lati/contracts";
+import type { CardAnswer, CardKind, ClaimStatus, FactLine, GoalOutline, Stage, StudyPreferences } from "@lati/contracts";
 
 export function formatPreferences(prefs?: Partial<StudyPreferences>): string {
   if (!prefs) return "";
@@ -22,6 +22,21 @@ export interface ClaimLine {
   target?: boolean;
   tag?: string;
   premiseIds?: string[];
+}
+
+export function formatFacts(facts: readonly FactLine[]): string {
+  return facts
+    .map(({ id, ask, cue, answer, score, state }) => {
+      const tried = score.attempts + score.choiceAttempts;
+      return `- [${id}] ${cue} → ${answer} (${ask}) — ${state === "new" ? "not tried yet" : `${tried ? `right ${score.recalled + score.recognized} of ${tried}` : "shown once"}${state === "learning" ? ", needs another go" : ""}`}`;
+    })
+    .join("\n");
+}
+
+/** What a missing name or symbol means for the lesson, whatever the editable prompts say. */
+export function factNote(facts: readonly FactLine[], lesson: boolean): string {
+  if (facts.length === 0) return "";
+  return `Facts used here, which Lati asks and brings back on its own:\n${formatFacts(facts)}\nIf the learner is missing one, tell them in a few words and go on with the reasoning. Forgetting one says nothing about whether they understand the idea: grade the reasoning alone, list the fact in missedFacts${lesson ? ", and never propose a premise for it" : ""}.`;
 }
 
 export interface AnsweredCard {
@@ -94,7 +109,7 @@ function formatOutline(outline: GoalOutline): string {
   const lines = outline.milestones.map((m) =>
     m.dropped
       ? `- ${m.key}: ${m.name} [dropped: name it again, with this key, to bring it back]`
-      : `- ${m.key}: ${m.name}: ${m.statement} (can do: ${m.canDo}; covers: ${m.preview.join("; ")})${m.after.length > 0 ? ` [after ${m.after.map((k) => names.get(k) ?? k).join(", ")}]` : ""}${m.claimId ? " [started]" : ""}`,
+      : `- ${m.key}: ${m.name}: ${m.statement} (can do: ${m.canDo}; covers: ${m.preview.join("; ")})${m.after.length > 0 ? ` [after ${m.after.map((k) => names.get(k) ?? k).join(", ")}]` : ""}${m.facts ? ` [facts to recall: ${m.facts.name}${m.facts.only ? "; nothing else" : ""}]` : ""}${m.claimId ? " [started]" : ""}`,
   );
   return [`Subject: ${outline.subject}`, outline.capstone ? `Capstone: ${outline.capstone.name}: ${outline.capstone.statement} (can do: ${outline.capstone.canDo})` : "Capstone: none (one milestone)", ...lines].join("\n");
 }
@@ -152,8 +167,18 @@ export function expandJob(input: {
   milestone: { id: string; name: string; statement: string; canDo: string; preview: readonly string[] };
   others: readonly string[];
   existing: readonly ClaimLine[];
+  facts?: { name: string; only: boolean };
 }): string {
   const m = input.milestone;
+  if (input.facts?.only) {
+    return job([
+      `Goal: ${input.goal}`,
+      `Subject: ${input.subject}`,
+      `The milestone to build now:\n[${m.id}] ${m.name}: ${m.statement}\nCan do: ${m.canDo}\nCovers: ${m.preview.join("; ")}`,
+      `It's facts only (${input.facts.name}): there are no ideas to draft and nothing to ask. Save the whole set with add_facts, in the order to learn them, in as many calls as it takes. Include every member its scope promises, and check any you doubt. Reuse a saved fact that asks the same thing by its id (search_claims finds them).`,
+      "Then say in a sentence or two what the set covers, without giving any of the answers, and end your turn: Lati asks them next.",
+    ]);
+  }
   return job([
     `Goal: ${input.goal}`,
     `Subject: ${input.subject}`,
@@ -161,6 +186,9 @@ export function expandJob(input: {
     input.others.length > 0 ? `The goal's other milestones (leave their material to them): ${input.others.join("; ")}` : "",
     input.existing.length > 0 ? `Ideas this goal already has (reuse by existingId where this branch rests on them; never add premises under them):\n${formatClaims(input.existing)}` : "",
     `Build this milestone's branch and submit it with add_draft_tree: include the milestone itself as { key: "milestone", existingId: "${m.id}" } and make it the only target (targets: ["milestone"]). At most 25 new ideas, at most 4 levels below the milestone. Every link must end at the milestone or at an idea new in this tree: a reused idea is only ever a premise here.`,
+    input.facts
+      ? `This milestone also has facts to recall (${input.facts.name}). After the tree, and before asking anything, save them with add_facts and give each the ideas that use it in usedIn (draft keys work). A name, symbol, date or value is a fact, never a claim in the tree.`
+      : "If the milestone turns out to need agreed names, symbols, dates or values from memory, save those with add_facts after the tree instead of drafting them as claims.",
   ]);
 }
 
@@ -196,6 +224,7 @@ export function teachJob(input: {
   milestone?: { canDo: string; preview: readonly string[]; remaining?: readonly string[] };
   capstone?: { criteria: readonly string[]; needTradeoff: boolean };
   path?: string | null;
+  facts?: readonly FactLine[];
   /** Thread is in multiple-choice-only mode: probes, milestones, and the final task use choices instead of free writing. */
   choicesOnly?: boolean;
 }): string {
@@ -246,6 +275,7 @@ export function teachJob(input: {
     `Goal: ${input.goal}`,
     `Claim to teach now:\n${formatClaims([input.current])}`,
     `It rests on:\n${formatClaims(input.premises)}`,
+    factNote(input.facts ?? [], true),
     input.attempt > 1 ? `This is check attempt ${input.attempt} for this claim.` : "",
     input.note ?? "",
     input.answered
@@ -279,8 +309,10 @@ export function practiceJob(input: {
   fresh: readonly ClaimLine[];
   answered: AnsweredCard | null;
   next: boolean;
+  facts?: readonly FactLine[];
 }): string {
   return job([
+    factNote(input.facts ?? [], false),
     input.review.length > 0
       ? `${input.due ? "Due for review (these come first)" : "To review (none due yet; practicing early is fine)"}:\n${formatClaims(input.review)}`
       : "",
@@ -313,7 +345,14 @@ function describeCard(card: OpenCardInfo): string {
   return `"${card.question}"${choices}${material}`;
 }
 
-export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: OpenCardInfo | null; path?: string | null; prefs?: Partial<StudyPreferences> }): string {
+export function chatJob(input: { stage: Stage | "practice" | "free"; message: string; openCard: OpenCardInfo | null; path?: string | null; prefs?: Partial<StudyPreferences>; recall?: { ask: string; cue: string } | null; dispute?: { attemptId: string; ask: string; cue: string; answer: string; response: string } | null }): string {
+  if (input.dispute) {
+    const d = input.dispute;
+    return job([
+      `The learner says a recall answer should have counted.\nQuestion: ${d.ask} — ${d.cue}\nExpected: ${d.answer}\nThey answered: ${d.response}`,
+      `Decide it with settle_recall (attemptId "${d.attemptId}"). It counts if it means the same thing and nothing the question asks for is missing or wrong; look it up if you doubt it. A misspelling counts only if it couldn't be another answer. Then tell them the decision and why in one sentence.`,
+    ]);
+  }
   const card = input.openCard;
   let rule = input.stage === "free"
     ? "Answer their message. Help them explore without a quiz or grade. Use a worked example or an interactive example when it clarifies the idea."
@@ -330,6 +369,8 @@ export function chatJob(input: { stage: Stage | "practice" | "free"; message: st
     rule = `An open card is waiting for their answer: ${describeCard(card)}\nIf they're unsure what it's asking, clarify only the question: what's given and what they have to work out. Don't teach the idea or hint at the answer. If they don't know it, tell them "I don't know" is a fine answer. Otherwise answer their message briefly. Then point them back to the card. Don't create a new card.${prefNote}`;
   } else if (card) {
     rule = `An open card is waiting for their answer: ${describeCard(card)}\nIf something is unclear, clarify or re-explain only that part, a different way (an example or a small table beats more words), in a few sentences. Don't answer the card or hint at its answer. Otherwise answer their message briefly. Then point them back to the card. Don't create a new card.${prefNote}`;
+  } else if (input.recall) {
+    rule = `A quick recall question is open: "${input.recall.ask}" — ${input.recall.cue}\nAnswer their message without giving that answer or hinting at it, then point them back to it.${prefNote}`;
   } else {
     rule += prefNote;
   }

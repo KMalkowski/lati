@@ -5,8 +5,11 @@ const MAX_CAPSTONE_CRITERIA = 6;
 
 interface OutlineDraft {
   capstone: { name: string } | null;
-  milestones: readonly { key: string; name: string; after: readonly string[] }[];
+  milestones: readonly { key: string; name: string; after: readonly string[]; facts?: { only: boolean } }[];
 }
+
+/** Facts-only milestones are finished by recalling them, so they put nothing in the final task. */
+export const isFactsOnly = (m: { facts?: { only: boolean } }): boolean => m.facts?.only === true;
 
 export function outlineProblem(outline: OutlineDraft, existing: readonly string[] | null = null): string | null {
   const ms = outline.milestones;
@@ -36,7 +39,9 @@ export function outlineProblem(outline: OutlineDraft, existing: readonly string[
     const [a, b] = loop;
     return `"${byKey.get(a)!.name}" can't come after "${byKey.get(b)!.name}": "${byKey.get(b)!.name}" already comes after "${byKey.get(a)!.name}".`;
   }
-  if (ms.length >= 2 && !outline.capstone) return "With two or more milestones, add a capstone: what holds the subject together.";
+  const ideas = ms.filter((m) => !isFactsOnly(m)).length;
+  if (ideas === 0 && outline.capstone) return "A goal made only of facts has no capstone: recalling them is the finish. Set it to null.";
+  if (ideas >= 2 && !outline.capstone) return "With two or more milestones, add a capstone: what holds the subject together.";
   if (ms.length === 1 && outline.capstone && !existing) return "A goal with one milestone has no capstone: drop it, or add milestones.";
   return null;
 }

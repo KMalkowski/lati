@@ -203,9 +203,16 @@ interface CardLike {
   modelSolution?: string | null;
 }
 
+interface RecallLike {
+  outcome: string;
+  kind: string;
+  form: string;
+  response: string | null;
+}
+
 function renderMessage(m: Row, nameOf: (id: string) => string): string {
   const head = `[${time(m.created_at)}] ${s(m.role).toUpperCase()}${m.job_id ? ` (job ${s(m.job_id)})` : ""}`;
-  let parts: { type: string; text?: string; tone?: string; card?: CardLike; outline?: { subject: string; milestones: OutlinedMilestone[]; reading?: string; question?: string }; event?: string; key?: string }[] = [];
+  let parts: { type: string; text?: string; tone?: string; card?: CardLike; outline?: { subject: string; milestones: OutlinedMilestone[]; reading?: string; question?: string }; event?: string; key?: string; round?: { title: string; closed: string | null; items: { cue: string; result?: RecallLike; retry?: RecallLike }[] } }[] = [];
   try {
     parts = JSON.parse(s(m.parts)) as typeof parts;
   } catch {
@@ -218,6 +225,10 @@ function renderMessage(m: Row, nameOf: (id: string) => string): string {
     if (p.type === "outline" && p.outline) {
       const { subject, milestones, reading, question } = p.outline;
       return `    (outline) ${subject}: ${milestones.map((x) => x.name).join(", ")}${[reading, question].filter(Boolean).map((t) => `\n    ${indent(s(t))}`).join("")}`;
+    }
+    if (p.type === "recall" && p.round) {
+      const said = (r: RecallLike | undefined) => (r ? `${r.outcome}${r.kind === "again" ? " (not counted: just seen)" : ""}${r.form === "choice" ? " from options" : ""}${r.response ? `: ${r.response}` : ""}` : "not asked yet");
+      return `    (recall ${s(p.round.title)}, ${p.round.closed ?? "open"})${p.round.items.map((i) => `\n      ${i.cue}: ${said(i.result)}${i.retry ? `; then ${said(i.retry)}` : ""}`).join("")}`;
     }
     if (p.type === "milestone") return `    (milestone ${s(p.key)} ${s(p.event)})`;
     return `    (${p.type})`;

@@ -72,11 +72,13 @@ export function studySummary(repo: Repo, chatId: string, now = new Date()): Stud
       }
     }
   }
+  const facts = repo.facts.answeredSince(chatId, since);
+  const due = goal && (goal.stage === "paused" || goal.stage === "done") ? repo.facts.askable(repo.facts.itemsOf(repo.facts.sets(goal.id)), now.toISOString()).length : 0;
   const names = new Map(repo.claims([...new Set([...latest.keys(), ...(last ? [last] : [])])]).map((c) => [c.id, c.name]));
   const list = (right: boolean) => [...latest].flatMap(([id, good]) => good === right && names.has(id) ? [names.get(id)!] : []);
   const current = goal?.outline?.milestones.find((m) => m.claimId === goal.currentMilestoneId);
   const focus = goal?.stage === "teach" && goal.currentClaimId && repo.openCard(chatId)?.kind === "check" ? repo.claims([goal.currentClaimId])[0]?.name : null;
-  const next = !goal ? "Recall ideas from your reviews" : goal.stage === "done" ? "Revisit what you learned"
+  const next = due > 0 ? `Recall ${due} ${due === 1 ? "fact" : "facts"}` : !goal ? "Recall ideas from your reviews" : goal.stage === "done" ? "Revisit what you learned"
     : goal.stage === "paused" ? "Choose your next milestone" : goal.stage === "measure" ? "Find your starting point"
     : focus ?? current?.canDo ?? (goal.currentMilestoneId && goal.currentMilestoneId === goal.capstoneClaimId ? goal.outline?.capstone?.canDo : null)
       ?? (goal.stage === "draft" ? "Shape your learning plan" : "Continue your lesson");
@@ -89,5 +91,6 @@ export function studySummary(repo: Repo, chatId: string, now = new Date()): Stud
     revisit: list(false),
     lastWin: last ? names.get(last) ?? null : null,
     next,
+    facts,
   };
 }

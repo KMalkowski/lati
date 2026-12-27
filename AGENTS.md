@@ -25,3 +25,4 @@ The goal logic, SQLite access and the rest of `learning-core` stay plain synchro
 ## Git
 
 - **Always commit and push verified changes to `main` on GitHub.** Do not leave completed work uncommitted on a machine; commit cleanly and push to `origin/main` so every machine stays in sync.
+- **Never discard work that isn't on `origin/main`.** Before `git reset --hard`, `git clean` or switching a checkout to match GitHub, run `git status` and `git log origin/main..HEAD`. Commit and push whatever they show first, or ask.

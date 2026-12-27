@@ -99,7 +99,7 @@ packages/learning-core  Pure learning rules: known/plan/outline, measure search,
 packages/providers      Provider interface, with two adapters: Claude Code (Agent SDK) and Antigravity (ACP)
 ```
 
-**Code steers, the agent fills in.** The engine holds each goal's stage (shaping its outline, then for each milestone draft, measure and teach, until done; Practice is its own session) and gives the tutor one job at a time. The tutor writes only through Lati's MCP tools: `search_claims`, `get_claim`, `set_outline`, `add_draft_tree`, `ask`, `grade`, `propose_premise` and `change_plan`. Every call is schema-checked. A job's graph writes stay pending until it finishes, then commit in one transaction. If the job fails or is cancelled, they are discarded.
+**Code steers, the agent fills in.** The engine holds each goal's stage (shaping its outline, then for each milestone draft, measure and teach, until done; Practice is its own session) and gives the tutor one job at a time. The tutor writes only through Lati's MCP tools: `search_claims`, `get_claim`, `set_outline`, `add_draft_tree`, `ask`, `grade`, `propose_premise`, `change_plan` and `set_study_preferences`. Every call is schema-checked. A job's graph writes stay pending until it finishes, then commit in one transaction. If the job fails or is cancelled, they are discarded.
 
 **Claude Code integration.** This follows T3 Code's approach: the Agent SDK drives the user's installed `claude` binary.
 - Lati's prompt replaces the system prompt.

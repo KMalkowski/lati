@@ -641,6 +641,9 @@ export interface DeviceStatus {
   clients: { id: string; name: string; connected: boolean; created: number }[];
 }
 
+/** One visual the tutor offered: the message it is in, and the idea it would show, word for word. */
+const VisualOffer = z.object({ chatId: Id, messageId: Id, idea: z.string().min(1).max(600) });
+
 export const RpcInputs = {
   "devices.control": z.discriminatedUnion("action", [
     z.object({ action: z.literal("status") }),
@@ -710,6 +713,8 @@ export const RpcInputs = {
   "cards.know": z.object({ chatId: Id, cardId: Id }),
   "cards.unknow": z.object({ chatId: Id, cardId: Id }),
   "asides.send": z.object({ chatId: Id, cardId: Id, text: z.string().trim().min(1).max(4_000) }),
+  "visuals.get": VisualOffer,
+  "visuals.make": VisualOffer,
   "goals.planAction": z.object({
     goalId: Id,
     claimId: Id,
@@ -827,6 +832,8 @@ export interface RpcOutputs {
   "cards.know": { ok: true };
   "cards.unknow": { ok: true };
   "asides.send": { ok: true };
+  "visuals.get": VisualView;
+  "visuals.make": { ok: true };
   "goals.planAction": { ok: true };
   "goals.skipMeasure": { ok: true };
   "goals.startOutline": { ok: true };
@@ -887,6 +894,7 @@ export type ServerEvent =
   | { type: "chats.changed" }
   | { type: "aside.changed"; chatId: string; cardId: string }
   | { type: "aside.delta"; chatId: string; cardId: string; text: string }
+  | { type: "visual.changed"; chatId: string; messageId: string }
   | { type: "graph.changed" }
   | { type: "providers.changed" };
 
@@ -899,6 +907,13 @@ export interface LatiBridge {
   platform: string;
   /** False on a signed-in device: it learns, and leaves settings, deleting and imports to the computer running Lati. */
   owner: boolean;
+}
+
+/** Where the visual a tutor offered stands: not asked for, being written, ready to show, or given up on. */
+export interface VisualView {
+  state: "none" | "making" | "ready" | "failed";
+  html: string | null;
+  error: string | null;
 }
 
 /** Something wrong with a tutor-written visual, in words its writer can act on. A fatal one means it must not be shown. */

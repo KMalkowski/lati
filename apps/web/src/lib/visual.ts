@@ -3,6 +3,8 @@ export type LessonVisual =
   | { type: "trials"; title: string; event: string; chance: number }
   | { type: "bars"; title: string; unit: string; items: [string, number][] }
   | { type: "pairs"; title: string }
+  /** Not a figure yet: the tutor's offer to draw one for this idea if the learner asks (components/VisualOffer.tsx). */
+  | { type: "show"; title: string; idea: string }
   | { type: "steps" | "compare"; title: string; steps: [string, string][] }
   | { type: "series"; title: string; x: string; y: string; points: [number, number][]; compare?: { name: string; values: number[] } }
   | HtmlVisual;
@@ -33,6 +35,7 @@ export function parseVisual(raw: string): LessonVisual | null {
     if (data.type === "bars" && label(data.unit) && Array.isArray(data.items) && data.items.length >= 2 && data.items.length <= 12 &&
         data.items.every((item: unknown) => Array.isArray(item) && item.length === 2 && label(item[0]) && numeric(item[1]))) return data;
     if (data.type === "pairs") return { type: "pairs", title: data.title };
+    if (data.type === "show") return label(data.idea) && data.idea.length <= 600 ? { type: "show", title: data.title, idea: data.idea } : null;
     if (data.type === "steps" || data.type === "compare" || data.type === "trace") {
       if (data.type === "trace") {
         const { frames, labels } = data;
@@ -109,5 +112,5 @@ export function barScale(items: [string, number][]) {
 
 export function lessonVisuals(text: string): LessonVisual[] {
   if (hasBirthdayExample(text)) return [{ type: "pairs", title: "Counting birthday pairs" }];
-  return lessonParts(text).filter((part): part is LessonVisual => typeof part !== "string");
+  return lessonParts(text).filter((part): part is LessonVisual => typeof part !== "string" && part.type !== "show");
 }

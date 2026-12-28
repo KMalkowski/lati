@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { visualFaults, visualFrom, visualRepairJob } from "./visuals.ts";
+import { visualFaults, visualFrom, visualOffers, visualRepairJob, withoutExamples } from "./visuals.ts";
 
 const VISUAL = `<figure class="k-fig">
   <figcaption class="k-title">Growth on growth</figcaption>
@@ -51,6 +51,20 @@ describe("what a visual's text gives away", () => {
     expect(texts(VISUAL.replace('fill="none"', 'fill="red"'))).toContain("colours");
     expect(texts(VISUAL.replace("</figure>", '<img src="https://example.com/a.png"></figure>'))).toMatch(/<img>[\s\S]*web address/);
     expect(texts(VISUAL.replace("p.draw(", 'fetch("/x"); p.draw('))).toContain("Remove fetch");
+  });
+});
+
+describe("what a lesson offers to show", () => {
+  const offer = { type: "show", title: "Growth on growth", idea: "Interest earns interest." };
+  const block = (data: unknown) => "```lati\n" + JSON.stringify(data) + "\n```";
+
+  it("finds each offer, and nothing in other examples or broken blocks", () => {
+    const text = ["Words.", block(offer), block({ type: "bars", title: "Time", unit: "min", items: [["A", 1], ["B", 2]] }), "```lati\n{not json\n```", block({ ...offer, idea: "x".repeat(601) })].join("\n\n");
+    expect(visualOffers(text)).toEqual([{ title: offer.title, idea: offer.idea }]);
+  });
+
+  it("hands the drawing model the lesson's words without its examples", () => {
+    expect(withoutExamples(["Before.", block(offer), "After."].join("\n\n"))).toBe("Before.\n\nAfter.");
   });
 });
 

@@ -998,6 +998,16 @@ export class Repo {
     return rows.map((r) => ({ id: str(r.id), role: str(r.role) as AsideMessage["role"], text: str(r.text), createdAt: str(r.created_at) }));
   }
 
+  /** The visual drawn for an idea a message offered to show, once the learner asked for it. */
+  lessonVisual(messageId: string, idea: string): string | null {
+    const row = this.db.prepare("SELECT html FROM lesson_visuals WHERE message_id = ? AND idea = ?").get(messageId, idea) as Row | undefined;
+    return row ? str(row.html) : null;
+  }
+
+  saveLessonVisual(messageId: string, idea: string, html: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO lesson_visuals (message_id, idea, html, created_at) VALUES (?, ?, ?, ?)").run(messageId, idea, html, nowIso());
+  }
+
   deleteChat(chatId: string): void {
     transaction(this.db, () => {
       this.db.prepare("DELETE FROM goals WHERE chat_id = ?").run(chatId);

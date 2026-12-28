@@ -225,6 +225,11 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
       engine.askAside(chatId, cardId, text);
       return OK;
     },
+    "visuals.get": ({ chatId, messageId, idea }) => engine.visual(chatId, messageId, idea),
+    "visuals.make": ({ chatId, messageId, idea }) => {
+      engine.makeVisual(chatId, messageId, idea);
+      return OK;
+    },
     "cards.event": ({ chatId, cardId, event, duringFinishing }) => engine.cardEvent(chatId, cardId, event, duringFinishing),
     "cards.background": ({ chatId, cardId, text }) => {
       engine.requestBackground(chatId, cardId, text);

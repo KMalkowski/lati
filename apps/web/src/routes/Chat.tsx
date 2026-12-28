@@ -22,6 +22,7 @@ import { TreePlan } from "../components/TreePlan.tsx";
 import { useAction } from "../lib/action.ts";
 import { cx } from "../lib/format.ts";
 import { Markdown } from "../lib/markdown.tsx";
+import { LessonPlace } from "../components/VisualOffer.tsx";
 import { revealReply, trackReply } from "../lib/replyScroll.ts";
 import { remote, rpc, useRpc, useServerEvent } from "../lib/rpc.ts";
 import { plural, selectedMilestone as pickMilestone } from "../lib/tree.ts";
@@ -699,7 +700,8 @@ function TutorPart(props: {
   lessonId: string;
   lessonStart: string | null;
 }) {
-  const { part, goal, lessonStart } = props;
+  const { part, goal, lessonStart, chatId, messageId } = props;
+  const place = useMemo(() => ({ chatId, messageId }), [chatId, messageId]);
   if (part.type === "text") {
     return (
       <div data-lesson-part={props.lessonId} data-current-lesson={props.lesson?.start === props.lessonId || undefined} tabIndex={props.lesson?.start === props.lessonId ? -1 : undefined}>
@@ -709,7 +711,9 @@ function TutorPart(props: {
             <h2 className="reading-title">{props.lesson.title}</h2>
           </div>
         )}
-        {props.lesson?.start === props.lessonId && hasBirthdayExample(part.text) ? <BirthdayLesson text={part.text} /> : <Markdown text={part.text} className={props.live ? "caret" : ""} />}
+        <LessonPlace.Provider value={props.live ? null : place}>
+          {props.lesson?.start === props.lessonId && hasBirthdayExample(part.text) ? <BirthdayLesson text={part.text} /> : <Markdown text={part.text} className={props.live ? "caret" : ""} />}
+        </LessonPlace.Provider>
       </div>
     );
   }

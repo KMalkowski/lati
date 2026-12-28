@@ -44,6 +44,30 @@ ${VISUAL_BRIEF}
 
 Reply with one fenced code block and nothing else. Its language is lati-html, and it holds the figure and then the script.`;
 
+export interface VisualOffer {
+  title: string;
+  idea: string;
+}
+
+const EXAMPLE = /^`{3}lati(?:-html)?[ \t]*\r?\n([\s\S]*?)^`{3}[ \t]*\r?$/gm;
+const short = (value: unknown, max: number): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= max;
+
+/** The visuals a tutor's text offers to draw: its lati blocks of type "show". */
+export function visualOffers(text: string): VisualOffer[] {
+  return [...text.matchAll(EXAMPLE)].flatMap(([, body]) => {
+    try {
+      const data: unknown = JSON.parse(body!);
+      if (data && typeof data === "object" && "type" in data && data.type === "show" && "title" in data && short(data.title, 500) && "idea" in data && short(data.idea, 600)) return [{ title: data.title, idea: data.idea }];
+    } catch {
+      /* Not JSON: some other block. */
+    }
+    return [];
+  });
+}
+
+/** A lesson's words alone, for the model that draws its visual. */
+export const withoutExamples = (text: string): string => text.replace(EXAMPLE, "").replace(/\n{3,}/g, "\n\n").trim();
+
 const MAX_LENGTH = 60_000;
 const FENCE = /^`{3}[\w-]*[ \t]*\r?\n([\s\S]*?)^`{3}[ \t]*\r?$/gm;
 

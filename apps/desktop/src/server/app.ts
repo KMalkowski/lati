@@ -13,6 +13,7 @@ import { Repo } from "./repo.ts";
 import type { Timing } from "./runner.ts";
 import { Tutor } from "./tutor.ts";
 import { goalView } from "./views.ts";
+import type { VisualCheck } from "./visuals.ts";
 
 export interface AppHost {
   pickFolder(title: string, defaultPath: string): Promise<string | null>;
@@ -23,6 +24,8 @@ export interface AppHost {
   copyText?(text: string): void;
   secrets?: SecretStore;
   openExternal?(url: string): Promise<void>;
+  /** Runs a tutor-written visual out of sight and lists what breaks. Without it, only the written rules are checked. */
+  checkVisual?: VisualCheck;
 }
 
 export interface LatiOptions {
@@ -79,7 +82,7 @@ export class LatiApp {
     const { antigravity, timing, parent } = options;
     if (parent) {
       this.tutor = parent.tutor;
-      this.engine = new Engine({ repo: this.repo, tutor: parent.tutor.clientRunner(), prompts: this.prompts, sessionsDir: path.join(dataDir, "sessions"), emit, timing });
+      this.engine = new Engine({ repo: this.repo, tutor: parent.tutor.clientRunner(), prompts: this.prompts, sessionsDir: path.join(dataDir, "sessions"), emit, timing, checkVisual: host.checkVisual });
       this.handlers = createHandlers({ dataDir, repo: this.repo, engine: this.engine, prompts: this.prompts, host, emit, tutor: this.tutor, client: true });
     } else {
       const broadcastProviders = (event: ServerEvent) => {
@@ -105,7 +108,7 @@ export class LatiApp {
           for (const c of this.clients.values()) c.app.repo.clearProviderSessions();
         },
       });
-      this.engine = new Engine({ repo: this.repo, tutor: this.tutor, prompts: this.prompts, sessionsDir: path.join(dataDir, "sessions"), emit, timing });
+      this.engine = new Engine({ repo: this.repo, tutor: this.tutor, prompts: this.prompts, sessionsDir: path.join(dataDir, "sessions"), emit, timing, checkVisual: host.checkVisual });
       this.handlers = createHandlers({ dataDir, repo: this.repo, engine: this.engine, prompts: this.prompts, host, emit, tutor: this.tutor });
     }
   }

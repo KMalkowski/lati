@@ -1,5 +1,6 @@
 import type {
   AsideView,
+  VisualView,
   Card,
   CardAnswer,
   CardEvent,
@@ -66,6 +67,7 @@ import {
 } from "@lati/learning-core";
 import type { ToolResult, TurnTool } from "@lati/providers";
 import { Asides } from "./asides.ts";
+import { type VisualCheck, Visuals } from "./visuals.ts";
 import { autoTitle, newId, nowIso, transaction } from "./db.ts";
 import { claimLines, GoalSnapshot, measurePlan, milestoneProgress, type GoalState, type MeasurePlan } from "./goal-snapshot.ts";
 import type { FactItem, FactSet } from "./fact-store.ts";
@@ -154,16 +156,18 @@ interface JobCtx {
 
 export interface EngineDeps extends Omit<RunnerDeps, "kindOf" | "prepare"> {
   prompts: Prompts;
+  checkVisual?: VisualCheck | undefined;
 }
 
 export class Engine {
   private readonly runner: Runner;
   private readonly asides: Asides;
+  private readonly visuals: Visuals;
   private readonly recall: Recall;
   private closed = false;
 
   constructor(private readonly deps: EngineDeps) {
-    const { prompts: _, ...shared } = deps;
+    const { prompts: _, checkVisual, ...shared } = deps;
     this.runner = new Runner({
       ...shared,
       kindOf: (chat, input) => this.jobKindFor(chat, input),
@@ -171,6 +175,7 @@ export class Engine {
     });
     this.recall = new Recall(deps.repo, deps.emit);
     this.asides = new Asides({ ...shared, describe: (chat, card) => this.openCardInfo(chat, card) });
+    this.visuals = new Visuals({ ...shared, check: checkVisual });
   }
 
   private get repo() {
@@ -987,16 +992,25 @@ export class Engine {
     this.asides.ask(this.mustChat(chatId), cardId, question);
   }
 
+  visual(chatId: string, messageId: string, idea: string): VisualView {
+    this.mustChat(chatId);
+    return this.visuals.view(messageId, idea);
+  }
+
+  makeVisual(chatId: string, messageId: string, idea: string): void {
+    this.visuals.make(this.mustChat(chatId), messageId, idea);
+  }
+
   anyRunning(): boolean {
-    return this.runner.anyRunning() || this.asides.running;
+    return this.runner.anyRunning() || this.asides.running || this.visuals.running;
   }
 
   anyBusy(): boolean {
-    return this.runner.anyBusy() || this.asides.running;
+    return this.runner.anyBusy() || this.asides.running || this.visuals.running;
   }
 
   async shutdown(timeoutMs = 2000): Promise<boolean> {
-    const done = await Promise.all([this.runner.shutdown(timeoutMs), this.asides.shutdown(timeoutMs)]);
+    const done = await Promise.all([this.runner.shutdown(timeoutMs), this.asides.shutdown(timeoutMs), this.visuals.shutdown(timeoutMs)]);
     return done.every(Boolean);
   }
 
@@ -1005,6 +1019,7 @@ export class Engine {
     if (this.closed) return;
     this.runner.resume();
     this.asides.resume();
+    this.visuals.resume();
   }
 
   close(): void {

@@ -11,6 +11,7 @@ import { Lati, type LatiApp, RpcError } from "./server/app.ts";
 import { Devices } from "./server/devices.ts";
 import { loadShellEnv } from "./server/shell-env.ts";
 import { VISUAL_FRAME_SCHEME, readVisualFrame, visualFrameHeaders } from "./server/visual-frame.ts";
+import { visualChecker } from "./visual-check.ts";
 
 const DEV_URL = app.isPackaged ? undefined : process.env.LATI_DEV_URL;
 const isDev = Boolean(DEV_URL);
@@ -44,9 +45,7 @@ function showWindow(): BrowserWindow | null {
 let lati: LatiApp | null = null;
 
 function emit(event: ServerEvent): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(IPC_EVENT, event);
-  }
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_EVENT, event);
 }
 
 function createWindow(): BrowserWindow {
@@ -190,6 +189,7 @@ if (isPrimary) app.whenReady().then(async () => {
           return devices.control(input);
         },
         homeDir: app.getPath("home"),
+        checkVisual: visualChecker(path.dirname(INDEX_FILE), path.join(import.meta.dirname, "preload.cjs")),
         copyText: (text) => clipboard.writeText(text),
         // Only Google's sign-in page (the Antigravity sign-in) may be opened.
         openExternal: async (url) => {
@@ -266,7 +266,8 @@ if (isPrimary) app.whenReady().then(async () => {
   });
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) showWindow();
+    // Not a count of windows: a visual being checked has a hidden one of its own.
+    if (!mainWindow || mainWindow.isDestroyed()) showWindow();
   });
 
   let quitting = false;

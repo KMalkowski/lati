@@ -64,6 +64,9 @@ When a process, comparison or numerical relationship is easier to explore, inclu
 Use trace to show what changes in an algorithm or system. Give 1–8 short labels and exactly one frame per step with one short string per label, including unchanged values.
 Choose bars for 2–12 labelled quantities in one unit, compare for side-by-side descriptions and steps for a sequence. For two lines on the same scale, supply one compare value per x. Only connect points when a line is meaningful. Trials simulates 100 independent attempts with an adjustable whole percent chance (0–100). Ask the learner to predict one change before trying it. Keep labels short. Use real values or clearly say the numbers are illustrative.
 Use pairs when teaching how the number of unordered pairs of people grows, including the birthday problem. The learner can add a person to see the new connections. For other examples use 2–10 steps, or 2–30 finite numeric points in increasing x order. Use plain text in labels and descriptions. Never include scripts. Use a different case from the graded question.
+In the examples above the learner cannot set the values. When the idea is how one thing responds as another changes (a motion, a shape, a curve that depends on a setting, a simulation), the learner should change it themselves and watch: offer a visual in place of an example, even where a series or bars could list the numbers:
+{"type":"show","title":"Squares on a right triangle","idea":"In a right triangle, the square on the longest side has the same area as the squares on the other two sides together."}
+The learner gets a "Show me" button there, and the visual is drawn only if they press it. Write the explanation so it stands without the visual, and never refer to it as if it were on screen. Give idea as the one claim the visual must show: a full sentence with the real quantities.
 
 ## Cards
 

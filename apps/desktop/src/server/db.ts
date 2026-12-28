@@ -300,6 +300,14 @@ const EXTRA_TABLES = `
   CREATE TABLE IF NOT EXISTS device_preferences (
     enabled INTEGER PRIMARY KEY CHECK (enabled = 1)
   );
+
+  CREATE TABLE IF NOT EXISTS lesson_visuals (
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    idea TEXT NOT NULL,
+    html TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, idea)
+  );
 `;
 
 const FACTS = `

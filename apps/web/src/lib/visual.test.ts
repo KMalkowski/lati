@@ -92,6 +92,14 @@ describe("interactive lesson data", () => {
   });
 
   const read = (data: unknown) => parseVisual(JSON.stringify(data));
+  it("takes an offer to draw an idea, and doesn't count it as a figure until it is drawn", () => {
+    const offer = { type: "show", title: "Growth on growth", idea: "Interest earns interest." };
+    expect(read(offer)).toEqual(offer);
+    expect(read({ ...offer, idea: "" })).toBeNull();
+    expect(read({ ...offer, idea: "x".repeat(601) })).toBeNull();
+    expect(lessonVisuals("```lati\n" + JSON.stringify(offer) + "\n```")).toEqual([]);
+  });
+
   it("keeps a second curve aligned to the first", () => {
     const data = { type: "series", title: "Rates", x: "Time", y: "A", points: [[0, 0], [1, 1]], compare: { name: "B", values: [0, 3] } };
     expect(read(data)).toEqual(data);

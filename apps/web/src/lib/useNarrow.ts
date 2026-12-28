@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useState } from "react";
 
 /** True while the window is at most `width` px wide. */
 export function useNarrow(width: number): boolean {
@@ -12,6 +12,20 @@ export function useNarrow(width: number): boolean {
     return () => mq.removeEventListener("change", on);
   }, [query]);
   return narrow;
+}
+
+/** The width of an element, measured before paint and kept current. */
+export function useWidth(ref: RefObject<HTMLElement | null>): number {
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    setWidth(el.clientWidth);
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
+  return width;
 }
 
 /** Phone-width layout: the sidebar becomes a drawer. Matches `max-md` and mobile.css (767px). */

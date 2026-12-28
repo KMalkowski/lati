@@ -10,6 +10,8 @@ import { Composer } from "../components/Composer.tsx";
 import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
 import { DoneCard } from "../components/DoneCard.tsx";
 import { GoalPanel } from "../components/GoalPanel.tsx";
+import { canAdaptLesson } from "../components/BackgroundDialog.tsx";
+import { LessonNote, noteFits } from "../components/LessonNote.tsx";
 import { PairFigure } from "../components/LessonFigure.tsx";
 import { anchorBelow, Menu, type MenuAnchor, type MenuItem } from "../components/Menu.tsx";
 import { RecallCard } from "../components/RecallCard.tsx";
@@ -20,13 +22,15 @@ import { SessionBar } from "../components/StudySession.tsx";
 import { startBlocked, useTreeActions, type TreeActions } from "../components/TreeActions.tsx";
 import { TreePlan } from "../components/TreePlan.tsx";
 import { useAction } from "../lib/action.ts";
+import { useDraft } from "../lib/drafts.ts";
 import { cx } from "../lib/format.ts";
+import { noteKey, useNoteOpen } from "../lib/note.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { LessonPlace } from "../components/VisualOffer.tsx";
 import { revealReply, trackReply } from "../lib/replyScroll.ts";
 import { remote, rpc, useRpc, useServerEvent } from "../lib/rpc.ts";
 import { plural, selectedMilestone as pickMilestone } from "../lib/tree.ts";
-import { useNarrow } from "../lib/useNarrow.ts";
+import { useNarrow, useWidth } from "../lib/useNarrow.ts";
 import { hasBirthdayExample } from "../lib/visual.ts";
 
 interface Streaming {
@@ -276,6 +280,20 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
       }),
     );
   };
+  const sendNote = (text: string) => {
+    stick.current = true;
+    return run(() => rpc("chats.note", { chatId: chat.id, text }));
+  };
+  const lessonArea = useRef<HTMLDivElement>(null);
+  const areaWidth = useWidth(lessonArea);
+  const noteOpen = useNoteOpen();
+  const [noteDraft] = useDraft(noteKey(chat.id));
+  const tutorBusy = Boolean(job) || view.queued > 0;
+  // The note is there from a lesson's first line until its answer is in.
+  const hasNote = chat.kind !== "free" && (chat.kind !== "goal" || started) && !finished && !view.ended && (asking || tutorBusy || noteDraft.trim() !== "");
+  const noteDocked = hasNote && noteOpen && !noteFits(areaWidth);
+  // Closed, the note is a button in the corner: on a narrow window the last lines need room to scroll clear of it.
+  const clearOfNote = hasNote && !noteOpen && areaWidth < 1080;
   const [focusSignal, setFocusSignal] = useState(0);
   const undone = new Set(view.undone);
   const lastUserIndex = messages.findLastIndex((m) => m.role === "user" && !undone.has(m.id));
@@ -438,8 +456,9 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
           ) : (
             <>
               {chat.kind !== "free" && !finished && !view.ended && <SessionBar chatId={chat.id} busy={!!job || view.queued > 0} card={lastCard?.id === openCardId ? lastCard : null} />}
+              <div ref={lessonArea} className="relative flex min-h-0 flex-1 flex-col">
               <div data-transcript ref={scroller} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto">
-                <div className="mx-auto max-w-[720px] px-6 pt-6 pb-10 max-md:px-4 max-md:pt-4">
+                <div className={cx("mx-auto max-w-[720px] px-6 pt-6 max-md:px-4 max-md:pt-4", clearOfNote ? "pb-24" : "pb-10")}>
                   {messages.length === 0 && !job && <EmptyChat kind={chat.kind} />}
                   {messages.map((m) => (
                     <div key={m.id} id={m.id} className="scroll-mt-4">
@@ -490,6 +509,18 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                   )}
                 </div>
               </div>
+              {hasNote && (
+                <LessonNote
+                  chatId={chat.id}
+                  cardId={active?.id ?? null}
+                  reworks={!!active && canAdaptLesson(active) && goal?.goal.stage === "teach"}
+                  busy={tutorBusy}
+                  sending={sendingFrom !== null}
+                  areaWidth={areaWidth}
+                  onSend={sendNote}
+                />
+              )}
+              </div>
 
               {writing && (
                 <ConfirmDialog
@@ -517,7 +548,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                   }
                 />
               )}
-              {asking && (job || view.queued > 0) && (
+              {(asking || noteDocked) && tutorBusy && (
                 <button
                   type="button"
                   className="mx-auto mb-4 rounded-lg border border-line bg-surface px-4 py-2 text-sm max-md:mb-[max(1rem,env(safe-area-inset-bottom))] max-md:min-h-11"
@@ -526,7 +557,7 @@ function ChatBody({ view, streaming }: { view: ChatView; streaming: Streaming | 
                   Stop
                 </button>
               )}
-              <div hidden={asking} className="shrink-0 px-6 pb-5 max-md:px-3 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+              <div hidden={asking || noteDocked} className="shrink-0 px-6 pb-5 max-md:px-3 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
                 <div className="mx-auto max-w-[720px]">
                   {showPausedBar && tree && <PausedBar tree={tree} actions={treeActions} blocked={blocked} onOpenPlan={() => openPlan()} />}
                   <Composer

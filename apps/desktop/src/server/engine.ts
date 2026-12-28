@@ -80,6 +80,7 @@ import { Transcript } from "./transcript.ts";
 
 export const MAX_BRANCH_IDEAS = 25;
 
+const NOTE_READING = "It is usually dictated: unedited, with misheard words. A line in “quotes” is the part of the lesson or question they mean.";
 const CHOICES_CARD = "with 3–4 choices — or 3–6 with multiple: true — and a modelSolution";
 
 type OutlineInput = ToolInput<"set_outline">;
@@ -445,18 +446,29 @@ export class Engine {
     if (!this.idle(chatId)) throw new Error("Wait for the tutor to finish.");
     const card = this.openCard(chatId);
     if (!card || card.id !== cardId) throw new Error("That question is no longer open.");
-    const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
-    const canTeach = goal?.stage === "teach" && (card.kind === "check" || card.kind === "predict") && !card.claimIds.includes(goal.capstoneClaimId ?? "");
     const text = `I’m missing some background.${detail ? ` ${detail}` : " Help me find the missing step."}`;
     // Practice and assessments stay open; normal chat rules keep their answers private.
-    this.queueMessage(chatId, text, undefined, canTeach ? cardId : undefined);
+    this.queueMessage(chatId, text, undefined, this.canStepBack(chat, card) ? { backgroundCardId: cardId } : undefined);
+  }
+
+  /** What the learner said while reading, sent before an answer. A lesson's own question pauses, so the lesson can change. */
+  sendNote(chatId: string, text: string): void {
+    const chat = this.mustChat(chatId);
+    if (!this.idle(chatId)) throw new Error("Wait for the tutor to finish.");
+    const card = this.openCard(chatId);
+    this.queueMessage(chatId, text, undefined, { note: true, ...(card && this.canStepBack(chat, card) ? { backgroundCardId: card.id } : {}) });
+  }
+
+  private canStepBack(chat: Chat, card: Card): boolean {
+    const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
+    return goal?.stage === "teach" && (card.kind === "check" || card.kind === "predict") && !card.claimIds.includes(goal.capstoneClaimId ?? "");
   }
 
   send(chatId: string, text: string, shaping?: { revision: number; leftOut: string[] }): void {
     this.queueMessage(chatId, text, shaping);
   }
 
-  private queueMessage(chatId: string, text: string, shaping?: { revision: number; leftOut: string[] }, backgroundCardId?: string): void {
+  private queueMessage(chatId: string, text: string, shaping?: { revision: number; leftOut: string[] }, from?: { backgroundCardId?: string; note?: boolean }): void {
     const chat = this.mustChat(chatId);
     const goal = chat.goalId ? this.repo.goal(chat.goalId) : null;
     const withShaping = goal && !goal.outline?.startedAt && goal.stage === "draft" ? (shaping ?? { revision: goal.outlineRevision, leftOut: [] }) : undefined;
@@ -469,7 +481,7 @@ export class Engine {
         type: "message",
         text,
         messageId: message.id,
-        ...(backgroundCardId ? { backgroundCardId } : {}),
+        ...from,
         ...(withShaping ? { shaping: withShaping } : {}),
       });
       this.repo.setMessageJob(message.id, jobId);
@@ -1545,9 +1557,18 @@ export class Engine {
           const asked = this.repo.asides(chat.id, card.id).filter((m) => m.role === "user").slice(-3).map((m) => m.text);
           note = [
             note,
-            "The learner paused this exercise for background. It was NOT an attempt. Do not grade or solve it.",
-            JSON.stringify({ exercise: this.openCardInfo(chat, card), request: input.text, earlierQuestions: asked }),
-            "Identify the smallest missing step, even outside the subject. If clear, call propose_premise with reason now.",
+            ...(input.note
+              ? [
+                  "The learner sent this note while reading your lesson, before answering the exercise. It was NOT an attempt. Do not grade or solve it.",
+                  JSON.stringify({ exercise: this.openCardInfo(chat, card), note: input.text, earlierQuestions: asked }),
+                  NOTE_READING,
+                  "Work out what it shows. If an idea they would need first is missing, even outside the subject, call propose_premise with reason now. If the explanation was unclear, too fast or looked wrong to them, explain that part again another way, starting from what the note shows they do hold, and say so plainly if you got something wrong.",
+                ]
+              : [
+                  "The learner paused this exercise for background. It was NOT an attempt. Do not grade or solve it.",
+                  JSON.stringify({ exercise: this.openCardInfo(chat, card), request: input.text, earlierQuestions: asked }),
+                  "Identify the smallest missing step, even outside the subject. If clear, call propose_premise with reason now.",
+                ]),
             card.diagnostic ? "They are already on a diagnostic. Explain the missing step directly." : "If unsure, ask one ungraded diagnostic using kind predict and diagnostic on the current claim.",
             "If the issue is the wording or a plan change is unavailable, explain with a simple example and resume with a fresh check.",
           ]
@@ -1584,6 +1605,9 @@ export class Engine {
         const open = this.openCard(chat.id);
         const stage = chat.kind === "goal" ? (goal?.stage ?? "draft") : chat.kind;
         const prompt = chatJob({ stage, message: input.type === "message" ? input.text : "", openCard: open ? this.openCardInfo(chat, open) : null, path: this.pathFor(ctx), prefs: this.preferences(ctx), recall: this.openRecall(chat.id), dispute: this.dispute(ctx) });
+        if (input.type === "message" && input.note) {
+          return `${prompt}\nThey sent this as a note while working, not as a question typed to you. ${NOTE_READING}${open ? " Clear up what it shows is unclear without giving the answer away, then point them back to the open card." : ""}`;
+        }
         if (stage === "teach" && open && (open.kind === "check" || open.kind === "predict") && goal?.capstoneClaimId !== open.claimIds[0]) {
           return `${prompt}\nIf they describe a missing prerequisite, name the specific step and point them to “I’m missing some background” on the card. That pauses the question and lets you adjust the plan without a grade.`;
         }

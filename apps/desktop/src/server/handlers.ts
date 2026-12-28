@@ -175,6 +175,10 @@ export function createHandlers({ dataDir, repo, engine, prompts, host, emit, tut
       engine.send(chatId, text, shaping);
       return OK;
     },
+    "chats.note": ({ chatId, text }) => {
+      engine.sendNote(chatId, text);
+      return OK;
+    },
     "chats.answerCard": ({ chatId, cardId, answer }) => {
       engine.answerCard(chatId, cardId, answer);
       return OK;

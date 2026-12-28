@@ -11,7 +11,7 @@ import { VISUAL_FRAME_PATH, readVisualFrame, servedIndex, visualFrameHeaders } f
 // New desktop methods stay private until explicitly reviewed here.
 const allowed = new Set<string>([
   "app.bootstrap", "study.library", "study.notes", "study.annotate", "study.summary", "study.review", "study.target", "study.preferences", "study.defaults", "study.finish",
-  "chats.list", "chats.get", "chats.createGoal", "chats.createFree", "chats.createPractice", "chats.send",
+  "chats.list", "chats.get", "chats.createGoal", "chats.createFree", "chats.createPractice", "chats.send", "chats.note",
   "chats.answerCard", "chats.nextProblem", "chats.cancel", "chats.retry", "chats.rename", "chats.delete", "chats.read",
   "recall.answer", "recall.later", "recall.dispute", "facts.get", "facts.delete",
   "asides.get", "asides.send", "cards.event", "cards.background", "cards.know", "cards.unknow",

@@ -22,9 +22,24 @@ export async function sendDraft(key: string, send: (text: string) => Promise<boo
   sending.add(key);
   write(key, "");
   const sent = await send(text).finally(() => sending.delete(key));
-  if (sent) return;
+  if (!sent) giveBackDraft(key, text);
+}
+
+/** Takes the draft out of its box, to send along with something else. */
+export function takeDraft(key: string): string {
+  const text = drafts.get(key)?.trim() ?? "";
+  if (text) write(key, "");
+  return text;
+}
+
+/** Puts back a draft that wasn't sent, before anything typed since. */
+export function giveBackDraft(key: string, text: string): void {
   const since = drafts.get(key);
   write(key, since ? `${text}\n\n${since}` : text);
+}
+
+export function editDraft(key: string, edit: (text: string) => string): void {
+  write(key, edit(drafts.get(key) ?? ""));
 }
 
 /** Text typed under `key`. It outlives the box it's typed in. */

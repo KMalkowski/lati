@@ -338,6 +338,57 @@ describe("engine: the learning loop", () => {
     expect(lastCard(app, chatId)).toMatchObject({ kind: "measure", claimIds: [ids.Base] });
   });
 
+  it("reworks the lesson from a note sent while reading: the question pauses with no grade", async () => {
+    const { app, provider } = setup();
+    const { chatId, ids } = seedTree(app.repo, { at: "teach", ideas: { LeafX: ["T"] } });
+    const x = ids.LeafX!;
+    provider.scripts.push(teachIdea(() => x, "Check X"));
+    app.engine.retry(chatId);
+    await idle(app, chatId);
+    const first = lastCard(app, chatId);
+
+    const note = "“explained from what you already hold”\nI don't hold any of that yet";
+    provider.scripts.push(async ({ call, say, input }) => {
+      expect(input.prompt).toContain("sent this note while reading your lesson");
+      expect(input.prompt).toContain("NOT an attempt");
+      expect(input.prompt).toContain("I don't hold any of that yet");
+      await expect(call("grade", { cardId: first.id, verdict: "wrong" })).rejects.toThrow();
+      await say("Here it is again, from one step further back.");
+      await call("ask", { kind: "check", question: "Check X afresh", claimIds: [x] });
+      return "";
+    });
+    app.engine.sendNote(chatId, note);
+    expect(() => app.engine.sendNote(chatId, "More")).toThrow(/Wait for the tutor/);
+    await idle(app, chatId);
+
+    expect(textsOf(app, chatId)).toContain(note);
+    expect(app.repo.findCard(chatId, first.id)!.card).toMatchObject({ answer: null, verdict: null, pausedForBackground: true });
+    expect(lastCard(app, chatId).question).toBe("Check X afresh");
+    expect(() => app.engine.answerCard(chatId, first.id, answer(5))).toThrow(/paused/);
+  });
+
+  it("sends a note on a question that can't pause as a message, and leaves the question open", async () => {
+    const { app, provider } = setup();
+    const { chatId, ids } = seedTree(app.repo, { at: "measure", ideas: { LeafX: ["T"] } });
+    provider.scripts.push(async ({ call }) => {
+      await call("ask", measureCard(ids.LeafX!));
+      return "";
+    });
+    app.engine.retry(chatId);
+    await idle(app, chatId);
+    const open = lastCard(app, chatId);
+
+    provider.scripts.push(async ({ input }) => {
+      expect(input.prompt).toContain("sent this as a note while working");
+      expect(input.prompt).toContain("without giving the answer away");
+      return "“Holds” here means it stays true in every case.";
+    });
+    app.engine.sendNote(chatId, "what does holds mean here");
+    await idle(app, chatId);
+    expect(lastCard(app, chatId)).toMatchObject({ id: open.id, answer: null });
+    expect(lastCard(app, chatId).pausedForBackground).toBeUndefined();
+  });
+
   it("after a proposed premise is held, returns to the original claim, not another ready branch", async () => {
     const { app, provider } = setup();
     const { chatId, goalId, ids } = seedTree(app.repo, { at: "teach", ideas: { LeafX: ["T"], LeafZ: ["T"] } });

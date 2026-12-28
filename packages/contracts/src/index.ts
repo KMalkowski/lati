@@ -700,6 +700,7 @@ export const RpcInputs = {
     text: z.string().trim().min(1).max(20_000),
     shaping: z.object({ revision: z.number().int().min(0), leftOut: z.array(Slug).max(30) }).optional(),
   }),
+  "chats.note": z.object({ chatId: Id, text: z.string().trim().min(1).max(20_000) }),
   "chats.answerCard": z.object({ chatId: Id, cardId: Id, answer: CardAnswer }),
   "chats.nextProblem": z.object({ chatId: Id }),
   "chats.cancel": z.object({ chatId: Id }),
@@ -819,6 +820,7 @@ export interface RpcOutputs {
   "facts.get": FactDetail;
   "facts.delete": { ok: true };
   "chats.send": { ok: true };
+  "chats.note": { ok: true };
   "chats.answerCard": { ok: true };
   "chats.nextProblem": { ok: true };
   "chats.cancel": { ok: true };

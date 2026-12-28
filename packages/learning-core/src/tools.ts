@@ -215,7 +215,7 @@ export const TOOL_DESCRIPTIONS: Record<ToolName, string> = {
   set_outline: "Write the goal's outline: the subject, its final claim (capstone) and its milestones in order. Lati shows it to the learner to shape and start.",
   add_draft_tree:
     "Submit the whole draft tree in one call: target claims, the claims they rest on, and premise → claim edges. Reuse existing claims with existingId.",
-  ask: "Show the learner a question card. They answer in the card with their confidence, and can think aloud in a box above the answer. End your turn after calling it.",
+  ask: "Show the learner a question card. They answer in the card with their confidence, and what they said aloud while reading comes with it. End your turn after calling it.",
   grade: "Grade the learner's answer on a card. Lati records the evidence and replies with what to do next.",
   add_facts:
     "Save facts the learner should be able to recall, each a cue and its answer, linked to the ideas that use them. Lati asks them in short rounds, grades them itself and brings each back on its own schedule.",

@@ -1,8 +1,10 @@
 import type { Card, CardAnswer, Confidence, Felt } from "@lati/contracts";
 import { CONFIDENCE_LEVELS, CONFIDENT, confidenceLabel, isGuess as guessed } from "@lati/contracts/confidence";
-import { ArrowUp, Check, ChevronRight, CircleHelp, Eye, Info, Keyboard, Lightbulb, MessageCircleQuestion, PenLine, Puzzle, Scale, X } from "lucide-react";
+import { ArrowUp, Check, ChevronRight, CircleHelp, Eye, Info, Keyboard, Lightbulb, MessageCircleQuestion, Speech, PenLine, Puzzle, Scale, X } from "lucide-react";
 import { type RefObject, useEffect, useId, useRef, useState } from "react";
+import { giveBackDraft, takeDraft, useDraft } from "../lib/drafts.ts";
 import { cx } from "../lib/format.ts";
+import { noteKey, setNoteOpen } from "../lib/note.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { carryMark, feltOnSubmit, KNOW_DESCRIPTION, KNOW_WAITING, MARK_DESCRIPTION, MARK_FOOTNOTE, MARK_LABEL, type PaceModel, paceModel, takeCarriedMark } from "../lib/pace.ts";
 import { rpc } from "../lib/rpc.ts";
@@ -12,6 +14,7 @@ import { unescapeNewlines } from "../lib/unescape.ts";
 import { AskDialog } from "./AskDialog.tsx";
 import { BackgroundDialog, canAdaptLesson } from "./BackgroundDialog.tsx";
 import { HelpPopover } from "./HelpPopover.tsx";
+import { Kbd } from "./LessonNote.tsx";
 import { anchorBelow, Menu, type MenuAnchor, type MenuItem } from "./Menu.tsx";
 import { toast } from "../lib/toast.ts";
 import { useCardEvents } from "./useCardEvents.ts";
@@ -34,8 +37,8 @@ const isGuess = (a: CardAnswer | null) => !!a && !a.dontKnow && guessed(a.confid
 const drafts = new Map<string, { picks: string[]; text: string; confidence: Confidence | null; revealed: boolean; felt: Felt | null }>();
 
 /**
- * Prototype: a card's choices start out of focus, in their place, so the thinking box comes first. They sharpen after a
- * moment in view, or at once on hover, a tap, a key or the first words. Never with reduced motion.
+ * Prototype: a card's choices start out of focus, in their place, so thinking comes first. They sharpen after a
+ * moment in view, or at once on hover, a tap or a key. Never with reduced motion.
  */
 const CHOICES_AFTER_THINKING = true;
 const CHOICES_SHARPEN_MS = 2500;
@@ -208,6 +211,7 @@ export function CardView(props: {
               )}
               <AnswerForm
                 card={card}
+                chatId={chatId}
                 onAnswer={props.onAnswer}
                 locked={locked}
                 scopeRef={scopeRef}
@@ -453,6 +457,7 @@ function Rubric({ items }: { items: NonNullable<Card["rubric"]> }) {
 
 function AnswerForm(props: {
   card: Card;
+  chatId: string | undefined;
   onAnswer: (a: CardAnswer) => Promise<unknown>;
   locked: boolean;
   scopeRef: RefObject<HTMLDivElement | null>;
@@ -525,22 +530,28 @@ function AnswerForm(props: {
     const plain = how === "answer";
     setBusy(true);
     try {
-      // One box: with choices it holds the thinking aloud; without, the answer and the thinking behind it.
+      // The box holds the answer and the thinking behind it; the Think aloud note goes along with it.
       // A hint request carries the work so far, so the hint can start where it stalled.
       // "I don't know" still carries what was said: it can show where the thinking stopped.
       const work = plain || how === "hint";
       const said = text.trim();
       const sentFelt = feltOnSubmit(card.kind, how, felt);
-      await onAnswer({
-        text: card.choices ? "" : work ? said : "",
-        choice: work && !card.multiple ? picks[0] ?? null : null,
-        ...(card.multiple && work && { selections: picks }),
-        confidence: plain ? confidence : null,
-        reasoning: card.choices ? (reveal ? "" : said) : how === "skip" ? said : "",
-        dontKnow,
-        ...(reveal ? { reveal: true } : {}),
-        ...(sentFelt ? { felt: sentFelt } : {}),
-      });
+      const noted = props.chatId && !reveal ? takeDraft(noteKey(props.chatId)) : "";
+      try {
+        await onAnswer({
+          text: work ? said : "",
+          choice: work && !card.multiple ? picks[0] ?? null : null,
+          ...(card.multiple && work && { selections: picks }),
+          confidence: plain ? confidence : null,
+          reasoning: [how === "skip" ? said : "", noted].filter(Boolean).join("\n\n"),
+          dontKnow,
+          ...(reveal ? { reveal: true } : {}),
+          ...(sentFelt ? { felt: sentFelt } : {}),
+        });
+      } catch (e) {
+        if (noted && props.chatId) giveBackDraft(noteKey(props.chatId), noted);
+        throw e;
+      }
       props.onSubmitted();
       // A mark on a prediction carries to its claim's check.
       if (card.kind === "predict") carryMark(card.claimIds[0], sentFelt);
@@ -561,7 +572,7 @@ function AnswerForm(props: {
 
   // The card takes focus when it opens, and again when the tutor finishes a reply (say to a side question), unless
   // the learner is typing something elsewhere. Only those two moments: a refetch mustn't pull focus out of the chat
-  // box. The text box takes it, so dictation lands there; Esc hands a choice card its keys.
+  // box. An open Think aloud note takes it, so dictation lands there; else the answer box, or the card for its keys.
   const wasLocked = useRef<boolean | null>(null);
   useEffect(() => {
     const opening = wasLocked.current === null || (wasLocked.current && !locked);
@@ -573,19 +584,22 @@ function AnswerForm(props: {
     if (el?.closest("[data-pace-menu]")) return;
     const typingElsewhere = el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value.trim().length > 0 : false;
     if (typingElsewhere) return;
-    // On a touch screen, focusing the answer box would pop the keyboard over the lesson: the card takes focus instead.
-    (isTouch() ? scopeRef.current : textRef.current)?.focus({ preventScroll: true });
+    // On a touch screen, focusing a text box would pop the keyboard over the lesson: the card takes focus instead.
+    const box = isTouch() ? null : (document.querySelector<HTMLElement>("[data-lesson-note] textarea") ?? textRef.current);
+    (box ?? scopeRef.current)?.focus({ preventScroll: true });
   }, [locked, scopeRef]);
 
   // Keys while focus is in this card: A–D pick a choice and 1–5 say how sure (not while typing), ⌘↵ answers.
+  // ⌘↵ answers from the Think aloud note too.
   const keys = useRef({ canSubmit, submit, missingConfidence, hidden });
   keys.current = { canSubmit, submit, missingConfidence, hidden };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
-      if (!el || !scopeRef.current?.contains(el)) return;
+      const answering = e.key === "Enter" && (e.metaKey || e.ctrlKey);
+      if (!el || !(scopeRef.current?.contains(el) || (answering && el.closest("[data-lesson-note]")))) return;
       const typing = el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.isContentEditable;
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      if (answering) {
         e.preventDefault();
         if (keys.current.canSubmit) void keys.current.submit("answer");
         else if (keys.current.missingConfidence) setTried(true);
@@ -607,68 +621,53 @@ function AnswerForm(props: {
     return () => window.removeEventListener("keydown", onKey);
   }, [card.choices, needsConfidence, scopeRef]);
 
-  const toCard = () => scopeRef.current?.focus({ preventScroll: true });
-
   return (
     <div className="mt-4 space-y-3">
-      <div>
-        <div className="mb-1 flex items-center gap-0.5">
-          <label htmlFor={boxId} className="text-[13px] font-medium text-ink">
-            {card.choices ? "Think aloud" : "Your answer"}
-          </label>
-          <HelpPopover label="About thinking aloud" icon={<Info size={13} />} className="size-5">
-            <div className="space-y-1.5">
-              <p>
-                <span className="font-medium text-ink">Say everything you’re thinking</span> as you work it out, half-formed parts included.
-              </p>
-              <p>Talking is the easiest way: click in the box and use your dictation app, such as Wispr Flow or Hex, or the mic on your keyboard. Typing works too.</p>
-              <p>It shows the tutor what you already hold and where a piece is missing, so it can skip the first and go back for the second.</p>
-              {card.choices && <p>Nothing to add, or can’t talk right now? Leave it empty and pick.</p>}
-            </div>
-          </HelpPopover>
-          {card.choices && <span className="ml-auto text-[12px] text-ink-3">Optional</span>}
-        </div>
-        <textarea
-          id={boxId}
-          ref={textRef}
-          value={text}
-          onKeyDown={(e) => {
-            // Esc leaves the box, so a choice card's keys (A–D, 1–5) work.
-            if (e.key === "Escape" && card.choices) {
-              e.preventDefault();
-              e.stopPropagation();
-              sharpen();
-              toCard();
-            }
-            // Tab goes on to the choices: they must be there to land on.
-            if (e.key === "Tab") sharpen();
-          }}
-          onChange={(e) => {
-            onInput();
-            setText(e.target.value);
-            if (e.target.value.trim()) sharpen();
-            // Starting over clears the "pick how sure" nudge until they try to answer again.
-            else setTried(false);
-          }}
-          rows={card.choices || card.shortAnswer ? 2 : isProblem ? 4 : 3}
-          placeholder={
-            card.choices
-              ? "What’s going through your head? Say it or type it."
-              : card.shortAnswer
+      {!card.choices && (
+        <div>
+          <div className="mb-1 flex items-center gap-0.5">
+            <label htmlFor={boxId} className="text-[13px] font-medium text-ink">
+              Your answer
+            </label>
+            <HelpPopover label="About your answer" icon={<Info size={13} />} className="size-5">
+              <div className="space-y-1.5">
+                <p>
+                  <span className="font-medium text-ink">Say everything you’re thinking</span> as you work it out, half-formed parts included.
+                </p>
+                <p>Talking is the easiest way: click in the box and use your dictation app, such as Wispr Flow or Hex, or the mic on your keyboard. Typing works too.</p>
+                <p>It shows the tutor what you already hold and where a piece is missing, so it can skip the first and go back for the second.</p>
+              </div>
+            </HelpPopover>
+          </div>
+          <textarea
+            id={boxId}
+            ref={textRef}
+            value={text}
+            onChange={(e) => {
+              onInput();
+              setText(e.target.value);
+              // Starting over clears the "pick how sure" nudge until they try to answer again.
+              if (!e.target.value.trim()) setTried(false);
+            }}
+            rows={card.shortAnswer ? 2 : isProblem ? 4 : 3}
+            placeholder={
+              card.shortAnswer
                 ? "Your answer in a phrase, and anything you thought on the way."
                 : isPredict
                   ? "Your guess, and what makes you think so."
                   : isProblem
                     ? "Work it through here. Say when it’s your final answer."
                     : "Your answer, and everything you thought on the way to it."
-          }
-          // Grows with what's said, where the browser can size a field to its content.
-          className={cx(
-            "block max-h-72 w-full resize-none rounded-lg border border-line-strong bg-canvas px-3 py-2.5 text-[15px] leading-relaxed [field-sizing:content] placeholder:text-ink-3 max-md:text-[16px]",
-            card.choices || card.shortAnswer ? "min-h-[4.5rem]" : isProblem ? "min-h-[7.5rem]" : "min-h-24",
-          )}
-        />
-      </div>
+            }
+            // Grows with what's said, where the browser can size a field to its content.
+            className={cx(
+              "block max-h-72 w-full resize-none rounded-lg border border-line-strong bg-canvas px-3 py-2.5 text-[15px] leading-relaxed [field-sizing:content] placeholder:text-ink-3 max-md:text-[16px]",
+              card.shortAnswer ? "min-h-[4.5rem]" : isProblem ? "min-h-[7.5rem]" : "min-h-24",
+            )}
+          />
+        </div>
+      )}
+      {props.chatId && <NoteSlip chatId={props.chatId} invite={!!card.choices} />}
       {card.choices && (
         <div ref={choicesRef} onPointerEnter={sharpen} onPointerDown={sharpen}>
           <div inert={hidden} className="grid gap-1.5" role={card.multiple ? "group" : "radiogroup"} aria-label={card.multiple ? "Select all that apply" : "Choices"}>
@@ -753,6 +752,40 @@ function AnswerForm(props: {
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * The Think aloud note, as it stands on the card it will be sent with. A card answered by a pick invites thinking
+ * aloud while the note is empty; a written answer has its own box for that.
+ */
+function NoteSlip({ chatId, invite }: { chatId: string; invite: boolean }) {
+  const [note] = useDraft(noteKey(chatId));
+  const touch = useTouch();
+  const said = note.trim();
+  if (!said) {
+    if (!invite) return null;
+    return (
+      <button
+        type="button"
+        onClick={() => setNoteOpen(true)}
+        className="tap -mx-1.5 inline-flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-[12.5px] text-ink-2 transition hover:bg-raised hover:text-ink max-md:text-[14px]"
+      >
+        <Speech size={13} /> Think aloud as you work it out
+        {!touch && <Kbd>⌘J</Kbd>}
+      </button>
+    );
+  }
+  return (
+    <div className="flex items-start gap-3 rounded-lg bg-raised py-2 pr-1.5 pl-3">
+      <div className="min-w-0 flex-1">
+        <div className="text-[11.5px] text-ink-2">Thought aloud · goes with this answer</div>
+        <div className="mt-0.5 line-clamp-2 text-[13px] leading-snug whitespace-pre-wrap text-ink">{said}</div>
+      </div>
+      <button type="button" onClick={() => setNoteOpen(true)} className="tap shrink-0 rounded-md px-2 py-1 text-[12.5px] text-ink-2 transition hover:bg-ink/5 hover:text-ink max-md:text-[14px]">
+        Edit
+      </button>
     </div>
   );
 }
@@ -877,21 +910,15 @@ function KeysHelp({ card }: { card: Card }) {
             <Kbd>1</Kbd>–<Kbd>5</Kbd> how sure{card.choices ? "" : " (outside the text box)"}
           </div>
         )}
-        {card.choices && (
-          <div>
-            <Kbd>Esc</Kbd> leave the text box, so those keys work
-          </div>
-        )}
+        <div>
+          <Kbd>⌘J</Kbd> think aloud · <Kbd>Esc</Kbd> back to the card
+        </div>
         <div>
           <Kbd>⌘↵</Kbd> {card.diagnostic ? "send without a grade" : card.kind === "predict" ? "commit your guess" : card.kind === "problem" ? "submit" : "answer"}
         </div>
       </div>
     </HelpPopover>
   );
-}
-
-function Kbd({ children }: { children: string }) {
-  return <kbd className="rounded border border-line bg-raised px-1 font-sans text-[10.5px] text-ink-2">{children}</kbd>;
 }
 
 /** What the question uses (a table, list, code or excerpt), inside the card above it. Open while the card is open. */

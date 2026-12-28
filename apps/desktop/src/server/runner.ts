@@ -24,7 +24,7 @@ export interface Timing {
 
 export type JobInput =
   | { type: "start" }
-  | { type: "message"; text: string; messageId?: string; backgroundCardId?: string; disputeId?: string; shaping?: { revision: number; leftOut: string[] } }
+  | { type: "message"; text: string; messageId?: string; backgroundCardId?: string; note?: boolean; disputeId?: string; shaping?: { revision: number; leftOut: string[] } }
   | { type: "answer"; cardId: string }
   | { type: "next"; after?: "dontKnow" | "known"; fromCard?: string }
   | { type: "continue"; fromCard?: string; note?: "hard" | "known" | "reformat" }

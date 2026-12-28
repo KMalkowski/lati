@@ -96,6 +96,17 @@ describe("openDb", () => {
     db.close();
   });
 
+  it("adds the table for drawn visuals to data that is already on the current version", () => {
+    const file = path.join(tempDir(), "current.db");
+    openDb(file).close();
+    const db = new DatabaseSync(file);
+    db.exec("DROP TABLE lesson_visuals");
+    db.close();
+    const reopened = openDb(file);
+    expect(columns(reopened, "lesson_visuals")).toContain("html");
+    reopened.close();
+  });
+
   it("upgrades version 18 by adding study and device tables", () => {
     const file = path.join(tempDir(), "v18.db");
     openDb(file).close();

@@ -300,7 +300,11 @@ const EXTRA_TABLES = `
   CREATE TABLE IF NOT EXISTS device_preferences (
     enabled INTEGER PRIMARY KEY CHECK (enabled = 1)
   );
+`;
 
+// Made on every open, outside the schema version: it holds only visuals that can be drawn again,
+// and a build from before it existed can still open the same data.
+const LESSON_VISUALS = `
   CREATE TABLE IF NOT EXISTS lesson_visuals (
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     idea TEXT NOT NULL,
@@ -438,6 +442,7 @@ export function openDb(file: string): Db {
   try {
     db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     migrate(db);
+    db.exec(LESSON_VISUALS);
     return db;
   } catch (error) {
     db.close();

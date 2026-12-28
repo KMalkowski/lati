@@ -27,6 +27,11 @@
       g.setAttribute("aria-label", g.dataset.label || "");
     }
     for (const p of $$(".k-say")) p.setAttribute("aria-live", "polite");
+    // The stylesheet prints "Predict first." before the question. One that brings its own would say it twice.
+    for (const p of $$(".k-ask")) {
+      const text = p.firstChild?.nodeType === 3 && p.firstChild;
+      if (text && /^\s*predict first\b/i.test(text.data)) text.data = text.data.replace(/^\s*predict first[.:,]?\s*/i, "").replace(/^./, (c) => c.toUpperCase());
+    }
     // Tell the host how tall the visual is. The height only grows at a given width, so the lesson never jumps.
     const fig = $(".k-fig") || d.body;
     let width = 0, tallest = 0;

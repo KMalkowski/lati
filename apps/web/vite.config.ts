@@ -19,6 +19,6 @@ export default defineConfig({
   // Relative, so the built app loads over file://.
   base: "./",
   plugins: [react(), tailwindcss(), csp()],
-  build: { outDir: "dist", emptyOutDir: true, target: ["chrome120", "safari17", "firefox121"] },
+  build: { outDir: "dist", emptyOutDir: true, target: ["chrome120", "safari17", "firefox121"], rollupOptions: { input: ["index.html", "visual-check.html"] } },
   server: { port: 5733 },
 });

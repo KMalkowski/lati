@@ -900,3 +900,9 @@ export interface LatiBridge {
   /** False on a signed-in device: it learns, and leaves settings, deleting and imports to the computer running Lati. */
   owner: boolean;
 }
+
+/** Something wrong with a tutor-written visual, in words its writer can act on. A fatal one means it must not be shown. */
+export interface VisualProblem {
+  text: string;
+  fatal: boolean;
+}

@@ -1,5 +1,6 @@
 import kitCss from "../visual-kit/kit.css?raw";
 import kitJs from "../visual-kit/kit.js?raw";
+import probeJs from "../visual-kit/probe.js?raw";
 
 /** Over file://, 'self' would match any file on disk, so the desktop gives the frame's page a scheme of its own. */
 export const frameUrl = () => location.protocol === "file:" ? "lati-visual://frame/" : new URL("visual-frame.html", document.baseURI).href;
@@ -79,10 +80,13 @@ const EMBED = "html{background:transparent;overflow:hidden}body{display:block;mi
   ":root[data-fullscreen] body{display:grid;align-content:center;min-height:100vh}" +
   ":root[data-fullscreen] .k-fig{max-width:880px;margin:0 auto}";
 
-/** The whole page written into the frame: theme, base styles, the kit and the bridge first, then the tutor's markup as it came. */
-export function frameDocument(html: string, theme: Record<string, string>): string {
+/**
+ * The whole page written into the frame: theme, base styles, the kit and the bridge first, then the tutor's markup as it came.
+ * With `probe`, the page also tries its own controls and reports what broke (lib/visual-check.ts).
+ */
+export function frameDocument(html: string, theme: Record<string, string>, probe = false): string {
   const vars = Object.entries(theme).map(([name, value]) => `${name}:${value}`).join(";");
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">` +
     `<style>:root{${vars}}${BASE}</style><style>${kitCss}</style><style>${EMBED}</style>` +
-    `<script>${BRIDGE}</script><script>${kitJs}</script></head><body>${html}`;
+    `<script>${BRIDGE}</script><script>${kitJs}</script>${probe ? `<script>${probeJs}</script>` : ""}</head><body>${html}`;
 }

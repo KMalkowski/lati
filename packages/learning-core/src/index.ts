@@ -8,3 +8,4 @@ export * from "./jobs.ts";
 export * from "./topics.ts";
 export * from "./outline.ts";
 export * from "./facts.ts";
+export * from "./visuals.ts";
